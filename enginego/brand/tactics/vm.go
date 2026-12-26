@@ -77,6 +77,33 @@ func parseInitSystem(data []byte) ([]spriteReg, []string) {
 	return sprites, ses
 }
 
+// extractOrderedMenuScripts extracts ordered OP 10 (LOAD_SCRIPT) targets matching prefix
+// (e.g. "Rec_" from RecollectionMenu.bin or "CG_" from CGModeMenu.bin) so menu thumbnails
+// in RecThum_000_00*.dds and CGThum_000_00*.dds match their exact native script entries 1-to-1.
+func extractOrderedMenuScripts(data []byte, prefix string) []string {
+	var out []string
+	seen := make(map[string]bool)
+	for p := 0xb00; p+8 <= len(data); p += 4 {
+		if binary.LittleEndian.Uint32(data[p:p+4]) != 10 {
+			continue
+		}
+		soff := binary.LittleEndian.Uint32(data[p+4 : p+8])
+		if int(soff) < p+8 || int(soff) >= len(data) {
+			continue
+		}
+		end := bytes.IndexByte(data[soff:], 0)
+		if end <= len(prefix) || end > 64 {
+			continue
+		}
+		s := string(data[soff : int(soff)+end])
+		if strings.HasPrefix(s, prefix) && strings.HasSuffix(s, ".bin") && !seen[s] {
+			seen[s] = true
+			out = append(out, s)
+		}
+	}
+	return out
+}
+
 // extractScriptPNGs scans a CG_*.bin script for referenced png\*.png assets (excluding bg_black/bg_white).
 func extractScriptPNGs(data []byte) []string {
 	var out []string

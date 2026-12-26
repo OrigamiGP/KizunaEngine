@@ -28,8 +28,8 @@ const (
 	screenWidth  = 800
 	screenHeight = 600
 	slotPages    = 5
-	slotsPerPage = 10
-	slotCount    = slotPages * slotsPerPage // 50 native slots (5 pages x 10 rows)
+	slotsPerPage = 20
+	slotCount    = slotPages * slotsPerPage // 100 native slots (5 pages x 20 rows, SaveDialog.bin)
 )
 
 type uiMode int
@@ -140,6 +140,7 @@ type Session struct {
 	ui              uiMode
 	uiPrev          uiMode
 	slotPage        int
+	slotHover       int
 	cgPage          int
 	cgGroupIdx      int
 	cgVarIdx        int
@@ -166,6 +167,7 @@ func New() *Session {
 		frame:            image.NewRGBA(image.Rect(0, 0, screenWidth, screenHeight)),
 		dirty:            true,
 		showMessageFrame: true,
+		slotHover:        -1,
 		musicPlayingIdx:  -1,
 		hoverIdx:         -1,
 	}
@@ -246,15 +248,23 @@ func (s *Session) Info() core.Info {
 }
 
 func (s *Session) buildCatalogs() {
-	names := s.binArc.Names()
-	sort.Strings(names)
 	var cgFiles []string
+	if menuData, err := s.loadScriptBytes("CGModeMenu.bin"); err == nil {
+		cgFiles = extractOrderedMenuScripts(menuData, "CG_")
+	}
 	var recFiles []string
-	for _, nm := range names {
-		if strings.HasPrefix(nm, "CG_") && strings.HasSuffix(nm, ".bin") {
-			cgFiles = append(cgFiles, nm)
-		} else if strings.HasPrefix(nm, "Rec_") && strings.HasSuffix(nm, ".bin") {
-			recFiles = append(recFiles, nm)
+	if menuData, err := s.loadScriptBytes("RecollectionMenu.bin"); err == nil {
+		recFiles = extractOrderedMenuScripts(menuData, "Rec_")
+	}
+	if len(cgFiles) == 0 || len(recFiles) == 0 {
+		names := s.binArc.Names()
+		sort.Strings(names)
+		for _, nm := range names {
+			if len(cgFiles) == 0 && strings.HasPrefix(nm, "CG_") && strings.HasSuffix(nm, ".bin") {
+				cgFiles = append(cgFiles, nm)
+			} else if len(recFiles) == 0 && strings.HasPrefix(nm, "Rec_") && strings.HasSuffix(nm, ".bin") {
+				recFiles = append(recFiles, nm)
+			}
 		}
 	}
 	s.cgGroups = nil
@@ -277,7 +287,6 @@ func (s *Session) buildCatalogs() {
 	for i, rf := range recFiles {
 		stem := strings.TrimSuffix(strings.TrimPrefix(rf, "Rec_"), ".bin")
 		thumb := ""
-		// Find first matching PNG in this replay script
 		if data, err := s.loadScriptBytes(rf); err == nil {
 			if pngs := extractScriptPNGs(data); len(pngs) > 0 {
 				thumb = pngs[0]
@@ -1327,19 +1336,44 @@ func (s *Session) handleCancel() (core.Step, error) {
 }
 
 func (s *Session) updateHover(px, py int) {
-	if s.ui != uiTitle {
-		return
-	}
-	prev := s.hoverIdx
-	s.hoverIdx = -1
-	for i, r := range titleButtonRects() {
-		if r.contains(px, py) {
-			s.hoverIdx = i
-			break
+	switch s.ui {
+	case uiTitle:
+		prev := s.hoverIdx
+		s.hoverIdx = -1
+		for i, r := range titleButtonRects() {
+			if r.contains(px, py) {
+				s.hoverIdx = i
+				break
+			}
 		}
-	}
-	if s.hoverIdx != prev {
-		s.dirty = true
+		if s.hoverIdx != prev {
+			s.dirty = true
+		}
+	case uiSave, uiLoad:
+		prev := s.slotHover
+		s.slotHover = -1
+		for i := 0; i < slotsPerPage; i++ {
+			if (rect{x: 196, y: 50 + i*25, w: 560, h: 25}).contains(px, py) {
+				s.slotHover = s.slotPage*slotsPerPage + i
+				break
+			}
+		}
+		if s.slotHover != prev {
+			s.dirty = true
+		}
+	case uiCGGrid, uiReplay:
+		prev := s.hoverIdx
+		s.hoverIdx = -1
+		for i := 0; i < 20; i++ {
+			col, row := i%5, i/5
+			if (rect{x: 52 + col*143, y: 52 + row*118, w: 124, h: 94}).contains(px, py) {
+				s.hoverIdx = i
+				break
+			}
+		}
+		if s.hoverIdx != prev {
+			s.dirty = true
+		}
 	}
 }
 
@@ -1409,15 +1443,16 @@ func (s *Session) handleGameplayClick(px, py int) (core.Step, error) {
 		}
 		return s.step, nil
 	}
-	// Right-side native icons on mes_chip (x=748..796, y=444..582)
+	// Right-side native icons on mes_chip q[4] (UIWindow.bin exact positions relative to y=406)
 	if s.showMessageFrame && s.msgVisible {
-		if (rect{x: 748, y: 444, w: 48, h: 28}).contains(px, py) {
+		// Hide message box (top icon: x=763, y=441)
+		if (rect{x: 754, y: 436, w: 42, h: 26}).contains(px, py) {
 			s.hideMsgBox = true
 			s.dirty = true
 			return s.step, nil
 		}
-		if (rect{x: 748, y: 474, w: 48, h: 26}).contains(px, py) {
-			// Replay last voice
+		// Replay last voice (2nd icon: x=764, y=464)
+		if (rect{x: 754, y: 462, w: 42, h: 25}).contains(px, py) {
 			if s.lastVoice != "" {
 				s.audioQueue = append(s.audioQueue, core.AudioEvent{
 					Kind:    2,
@@ -1428,8 +1463,8 @@ func (s *Session) handleGameplayClick(px, py int) (core.Step, error) {
 			}
 			return s.step, nil
 		}
-		if (rect{x: 748, y: 530, w: 48, h: 52}).contains(px, py) {
-			// Open native system menu (Save/Load/Title)
+		// Bottom icon (system menu: x=764, y=536)
+		if (rect{x: 754, y: 526, w: 42, h: 42}).contains(px, py) {
 			s.uiPrev = uiNone
 			s.ui = uiSystem
 			s.dirty = true
@@ -1440,29 +1475,31 @@ func (s *Session) handleGameplayClick(px, py int) (core.Step, error) {
 }
 
 func (s *Session) handleSlotClick(px, py int) (core.Step, error) {
-	// Page buttons at bottom: Prev / Next / Return
-	if (rect{x: 196, y: 552, w: 120, h: 36}).contains(px, py) {
+	// Native SaveDialog.bin bottom buttons: 前ページ(7,576), 次ページ(129,576), 戻る(317,576)
+	// Slightly expanded vertical touch zone (y=564..600) for mobile ergonomics.
+	if (rect{x: 0, y: 564, w: 124, h: 36}).contains(px, py) {
 		if s.slotPage > 0 {
 			s.slotPage--
 			s.dirty = true
 		}
 		return s.step, nil
 	}
-	if (rect{x: 340, y: 552, w: 120, h: 36}).contains(px, py) {
+	if (rect{x: 125, y: 564, w: 124, h: 36}).contains(px, py) {
 		if s.slotPage < slotPages-1 {
 			s.slotPage++
 			s.dirty = true
 		}
 		return s.step, nil
 	}
-	if (rect{x: 618, y: 552, w: 136, h: 36}).contains(px, py) {
+	if (rect{x: 310, y: 564, w: 160, h: 36}).contains(px, py) {
 		return s.handleCancel()
 	}
-	// 10 rows inside central dark box (x=196..756, y=54..544)
+	// 20 native rows inside central dark box (SaveDialog.bin: y = 50 + row*25)
 	for i := 0; i < slotsPerPage; i++ {
-		r := rect{x: 196, y: 56 + i*48, w: 560, h: 42}
+		r := rect{x: 196, y: 50 + i*25, w: 560, h: 25}
 		if r.contains(px, py) {
 			slot := uint32(s.slotPage*slotsPerPage + i)
+			s.slotHover = int(slot)
 			if s.ui == uiSave {
 				_ = s.Save(slot, "")
 				s.dirty = true
@@ -1516,26 +1553,27 @@ func (s *Session) handleSystemClick(px, py int) (core.Step, error) {
 }
 
 func (s *Session) handleCGGridClick(px, py int) (core.Step, error) {
-	const perPage = 12 // 4 cols x 3 rows
+	const perPage = 20 // Native CGModeMenu.bin: 5 cols x 4 rows (4 pages = 74 groups)
 	maxPage := (len(s.cgGroups) + perPage - 1) / perPage
 	if maxPage < 1 {
 		maxPage = 1
 	}
-	if (rect{x: 40, y: 544, w: 120, h: 38}).contains(px, py) {
+	// Native CGModeComn_000 bottom buttons: 前ページ(5,575), 次ページ(127,575), 戻る(315,575)
+	if (rect{x: 0, y: 564, w: 124, h: 36}).contains(px, py) {
 		if s.cgPage > 0 {
 			s.cgPage--
-			s.dirty = true
+		} else {
+			s.cgPage = maxPage - 1
 		}
+		s.dirty = true
 		return s.step, nil
 	}
-	if (rect{x: 180, y: 544, w: 120, h: 38}).contains(px, py) {
-		if s.cgPage < maxPage-1 {
-			s.cgPage++
-			s.dirty = true
-		}
+	if (rect{x: 125, y: 564, w: 124, h: 36}).contains(px, py) {
+		s.cgPage = (s.cgPage + 1) % maxPage
+		s.dirty = true
 		return s.step, nil
 	}
-	if (rect{x: 640, y: 544, w: 120, h: 38}).contains(px, py) {
+	if (rect{x: 308, y: 564, w: 164, h: 36}).contains(px, py) {
 		s.ui = uiTitle
 		s.step = core.StepAwaitTitle
 		s.dirty = true
@@ -1546,9 +1584,9 @@ func (s *Session) handleCGGridClick(px, py int) (core.Step, error) {
 		if idx >= len(s.cgGroups) {
 			break
 		}
-		col := i % 4
-		row := i / 4
-		r := rect{x: 46 + col*180, y: 76 + row*148, w: 164, h: 124}
+		col := i % 5
+		row := i / 5
+		r := rect{x: 52 + col*143, y: 52 + row*118, w: 124, h: 94}
 		if r.contains(px, py) {
 			s.cgGroupIdx = idx
 			s.cgVarIdx = 0
@@ -1575,26 +1613,27 @@ func (s *Session) advanceCGVariant() {
 }
 
 func (s *Session) handleReplayClick(px, py int) (core.Step, error) {
-	const perPage = 12
+	const perPage = 20 // Native RecollectionMenu.bin: 5 cols x 4 rows (3 pages = 57 replays)
 	maxPage := (len(s.replays) + perPage - 1) / perPage
 	if maxPage < 1 {
 		maxPage = 1
 	}
-	if (rect{x: 40, y: 544, w: 120, h: 38}).contains(px, py) {
+	// Native CGModeComn_000 bottom buttons: 前ページ(5,575), 次ページ(127,575), 戻る(315,575)
+	if (rect{x: 0, y: 564, w: 124, h: 36}).contains(px, py) {
 		if s.replayPage > 0 {
 			s.replayPage--
-			s.dirty = true
+		} else {
+			s.replayPage = maxPage - 1
 		}
+		s.dirty = true
 		return s.step, nil
 	}
-	if (rect{x: 180, y: 544, w: 120, h: 38}).contains(px, py) {
-		if s.replayPage < maxPage-1 {
-			s.replayPage++
-			s.dirty = true
-		}
+	if (rect{x: 125, y: 564, w: 124, h: 36}).contains(px, py) {
+		s.replayPage = (s.replayPage + 1) % maxPage
+		s.dirty = true
 		return s.step, nil
 	}
-	if (rect{x: 640, y: 544, w: 120, h: 38}).contains(px, py) {
+	if (rect{x: 308, y: 564, w: 164, h: 36}).contains(px, py) {
 		s.ui = uiTitle
 		s.step = core.StepAwaitTitle
 		s.dirty = true
@@ -1605,9 +1644,9 @@ func (s *Session) handleReplayClick(px, py int) (core.Step, error) {
 		if idx >= len(s.replays) {
 			break
 		}
-		col := i % 4
-		row := i / 4
-		r := rect{x: 46 + col*180, y: 76 + row*148, w: 164, h: 124}
+		col := i % 5
+		row := i / 5
+		r := rect{x: 52 + col*143, y: 52 + row*118, w: 124, h: 94}
 		if r.contains(px, py) {
 			s.startReplay(idx)
 			return s.Run(4096)
@@ -1617,22 +1656,21 @@ func (s *Session) handleReplayClick(px, py int) (core.Step, error) {
 }
 
 func (s *Session) handleMusicClick(px, py int) (core.Step, error) {
-	if (rect{x: 640, y: 540, w: 120, h: 40}).contains(px, py) {
+	// Native MusicMenu.bin buttons: 戻る(318,576,143x24), 停止(54,468,107x70), 12 tracks(534,42+i*44,189x41)
+	if (rect{x: 310, y: 564, w: 160, h: 36}).contains(px, py) {
 		s.ui = uiTitle
 		s.step = core.StepAwaitTitle
 		s.dirty = true
 		return s.step, nil
 	}
-	if (rect{x: 480, y: 540, w: 140, h: 40}).contains(px, py) {
+	if (rect{x: 54, y: 468, w: 107, h: 70}).contains(px, py) {
 		s.stopBGM()
 		s.musicPlayingIdx = -1
 		s.dirty = true
 		return s.step, nil
 	}
 	for i, bgm := range s.bgmNames {
-		col := i % 2
-		row := i / 2
-		r := rect{x: 70 + col*340, y: 96 + row*64, w: 316, h: 48}
+		r := rect{x: 522, y: 42 + i*44, w: 200, h: 41}
 		if r.contains(px, py) {
 			s.musicPlayingIdx = i
 			s.playBGM(bgm)
@@ -2009,36 +2047,35 @@ func (s *Session) renderGameplay() {
 		}
 	}
 
-	// 5. Native message frame (y = 406, dds\mes_chip.dds)
+	// 5. Native message frame (BeginNovel.bin y=406, UIWindow.bin + mes_chip.mesh q[3] & q[4])
 	if s.showMessageFrame && s.msgVisible && !s.hideMsgBox && (s.curText != "" || s.curSpeaker != "") {
-		// Translucent dark backdrop behind message frame for crisp legibility
-		fillRectAlpha(s.frame, rect{34, 448, 720, 134}, color.RGBA{16, 14, 22, 198})
-		if s.curSpeaker != "" {
-			fillRectAlpha(s.frame, rect{50, 412, 196, 36}, color.RGBA{22, 18, 30, 224})
-		}
+		// Native translucent dark interior strictly inside the dialogue box border (x=40..752, y=445..573).
+		// Note: speaker plate (x=40..168, y=410..438) already has its native translucent dark fill baked into mes_chip.dds!
+		fillRectAlpha(s.frame, rect{40, 445, 712, 128}, color.RGBA{23, 16, 22, 178})
 		if chip := s.loadImage("dds\\mes_chip.dds"); chip != nil {
-			// Left half of frame + speaker plate
-			blitAlpha(s.frame, chip, image.Rect(14, 24, 512, 198), 14, 406, 255)
-			// Right half of frame + 5 native side icons
-			blitAlpha(s.frame, chip, image.Rect(0, 243, 279, 381), 512, 444, 255)
+			// q[3]: 512x184 at (0, 406) -> left frame + ornate speaker nameplate
+			blitAlpha(s.frame, chip, image.Rect(0, 24, 512, 208), 0, 406, 255)
+			// q[4]: 288x184 at (512, 406) -> right frame + 5 native side icons
+			blitAlpha(s.frame, chip, image.Rect(0, 208, 288, 392), 512, 406, 255)
 		}
 		if s.curSpeaker != "" {
-			s.addCenteredText(s.curSpeaker, rect{x: 50, y: 412, w: 196, h: 36}, 21, 0xFFFFE6A8, true)
+			// Center speaker cleanly inside the exact native speaker interior (x=40..168, y=410..438)
+			s.addCenteredText(s.curSpeaker, rect{x: 40, y: 410, w: 128, h: 28}, 19, 0xFFFFE6A8, true)
 		}
-		// Wrap dialogue text into up to 4 lines tuned for mobile legibility
-		lines := wrapText(s.curText, 26)
+		// Wrap dialogue text inside the native dialogue box (UIWindow.bin starts at x=40, y=406+46=452)
+		lines := wrapText(s.curText, 28)
 		if len(lines) > 4 {
 			lines = lines[:4]
 		}
 		for i, line := range lines {
 			s.textRuns = append(s.textRuns, core.TextRun{
 				Text:    line,
-				X:       62,
-				Y:       int32(476 + i*31),
-				Size:    23,
+				X:       52,
+				Y:       int32(474 + i*31),
+				Size:    22,
 				Color:   0xFFF7F7FA,
 				Outline: 0xFF121018,
-				Width:   672,
+				Width:   692,
 			})
 		}
 	}
@@ -2052,37 +2089,72 @@ func (s *Session) renderSlots() {
 	if bg := s.loadImage(bgName); bg != nil {
 		blitAlpha(s.frame, bg, bg.Bounds(), 0, 0, 255)
 	}
-	slots := s.Slots()
+
+	// Read slot details for preview thumbnail and 20 native rows (SaveDialog.bin: y = 50 + row*25)
+	var previewBG string
+	if s.ui == uiSave && s.layers[0].Image != "" {
+		previewBG = s.layers[0].Image
+	}
 	for i := 0; i < slotsPerPage; i++ {
 		idx := s.slotPage*slotsPerPage + i
-		r := rect{x: 196, y: 56 + i*48, w: 560, h: 42}
-		fillRectAlpha(s.frame, r, color.RGBA{26, 28, 42, 195})
-		drawBorder(s.frame, r, color.RGBA{115, 120, 148, 220})
-		label := fmt.Sprintf("No.%02d   ----/--/--  --:--   (空档)", idx+1)
-		col := uint32(0xFFAEB4C8)
-		if idx < len(slots) && slots[idx].Exists {
-			sum := slots[idx].Summary
+		r := rect{x: 198, y: 50 + i*25, w: 556, h: 24}
+		if s.slotHover == idx {
+			fillRectAlpha(s.frame, r, color.RGBA{72, 66, 108, 130})
+		} else if i%2 == 1 {
+			fillRectAlpha(s.frame, r, color.RGBA{255, 255, 255, 12})
+		}
+		var sd saveData
+		exists := false
+		if b, err := os.ReadFile(s.savePath(uint32(idx))); err == nil && json.Unmarshal(b, &sd) == nil {
+			exists = true
+			if (s.slotHover == idx || previewBG == "") && sd.Layers[0].Image != "" {
+				previewBG = sd.Layers[0].Image
+			}
+		}
+		label := fmt.Sprintf("No:%03d   --/--  --:--", idx+1)
+		col := uint32(0xFF9EA6BC)
+		if exists {
+			sum := sd.Summary
 			if len([]rune(sum)) > 20 {
 				sum = string([]rune(sum)[:20]) + "…"
 			}
-			label = fmt.Sprintf("No.%02d  %s  %s", idx+1, slots[idx].SavedAt, sum)
+			label = fmt.Sprintf("No:%03d   %s   %s", idx+1, sd.SavedAt, sum)
 			col = 0xFFFFFFFF
 		}
 		s.textRuns = append(s.textRuns, core.TextRun{
 			Text:    label,
-			X:       int32(r.x + 14),
-			Y:       int32(r.y + 28),
-			Size:    19,
+			X:       int32(r.x + 12),
+			Y:       int32(r.y + 18),
+			Size:    17,
 			Color:   col,
 			Outline: 0xFF101018,
-			Width:   int32(r.w - 28),
+			Width:   int32(r.w - 20),
 		})
 	}
-	// Bottom buttons
-	s.drawPillButton(rect{196, 552, 120, 36}, "上一页")
-	s.drawPillButton(rect{340, 552, 120, 36}, "下一页")
-	s.addCenteredText(fmt.Sprintf("第 %d / %d 页", s.slotPage+1, slotPages), rect{476, 552, 126, 36}, 19, 0xFFE4E8F5, false)
-	s.drawPillButton(rect{618, 552, 136, 36}, "返回")
+
+	// Top-left native screenshot preview inside sav_save_base ornate frame (x=23..148, y=25..119)
+	if previewBG != "" {
+		if th := s.loadThumb(previewBG, 126, 95); th != nil {
+			blitAlpha(s.frame, th, th.Bounds(), 23, 25, 255)
+		}
+	}
+
+	// Native sav_chip.dds elements (exact SaveDialog.bin positions + sav_chip.mesh quads)
+	if chip := s.loadImage("dds\\sav_chip.dds"); chip != nil {
+		// Page badge page-1..page-5 at (673, 25)
+		pageRects := [5]image.Rectangle{
+			image.Rect(228, 48, 288, 72), // q[9] page-1
+			image.Rect(288, 48, 348, 72), // q[10] page-2
+			image.Rect(348, 48, 408, 72), // q[11] page-3
+			image.Rect(408, 48, 468, 72), // q[12] page-4
+			image.Rect(0, 72, 60, 96),    // q[13] page-5
+		}
+		blitAlpha(s.frame, chip, pageRects[s.slotPage%5], 673, 25, 255)
+		// Bottom buttons: 前ページ(7,576), 次ページ(129,576), 戻る(317,576)
+		blitAlpha(s.frame, chip, image.Rect(114, 0, 228, 24), 7, 576, 255)     // q[1] 前ページ
+		blitAlpha(s.frame, chip, image.Rect(0, 48, 114, 72), 129, 576, 255)    // q[7] 次ページ
+		blitAlpha(s.frame, chip, image.Rect(0, 24, 144, 48), 317, 576, 255)    // q[4] 戻る
+	}
 }
 
 func (s *Session) renderSystem() {
@@ -2098,53 +2170,40 @@ func (s *Session) renderSystem() {
 }
 
 func (s *Session) renderCGGrid() {
-	bgName := fmt.Sprintf("png\\CGModeBG_%03d.png", s.cgPage%4)
+	page := s.cgPage % 4
+	bgName := fmt.Sprintf("png\\CGModeBG_%03d.png", page)
 	if bg := s.loadImage(bgName); bg != nil {
 		blitAlpha(s.frame, bg, bg.Bounds(), 0, 0, 255)
 	}
-	const perPage = 12
-	maxPage := (len(s.cgGroups) + perPage - 1) / perPage
-	if maxPage < 1 {
-		maxPage = 1
-	}
-	s.textRuns = append(s.textRuns, core.TextRun{
-		Text:    fmt.Sprintf("CG 鉴赏  (%d / %d 页 · 共 %d 组)", s.cgPage+1, maxPage, len(s.cgGroups)),
-		X:       40,
-		Y:       44,
-		Size:    24,
-		Color:   0xFFFFF2D6,
-		Outline: 0xFF140C10,
-		Width:   720,
-		Bold:    true,
-	})
+	// Native CGThum_000_00<page>.dds (bright) & CGThum_001_00<page>.dds (dim) 4x5 atlas of 124x94 thumbnails
+	brightAtlas := s.loadImage(fmt.Sprintf("dds\\CGThum_000_%03d.dds", page))
+	dimAtlas := s.loadImage(fmt.Sprintf("dds\\CGThum_001_%03d.dds", page))
+	const perPage = 20
 	for i := 0; i < perPage; i++ {
-		idx := s.cgPage*perPage + i
+		idx := page*perPage + i
 		if idx >= len(s.cgGroups) {
 			break
 		}
-		col := i % 4
-		row := i / 4
-		r := rect{x: 46 + col*180, y: 76 + row*148, w: 164, h: 124}
-		g := s.cgGroups[idx]
-		if th := s.loadThumb(g.variants[0], r.w, r.h); th != nil {
-			blitAlpha(s.frame, th, th.Bounds(), r.x, r.y, 255)
-		} else {
-			fillRectAlpha(s.frame, r, color.RGBA{34, 30, 44, 220})
+		col, row := i%5, i/5
+		dx, dy := 52+col*143, 52+row*118
+		atlas := brightAtlas
+		if s.hoverIdx >= 0 && s.hoverIdx != i && dimAtlas != nil {
+			atlas = dimAtlas
 		}
-		drawBorder(s.frame, r, color.RGBA{185, 165, 140, 230})
-		s.textRuns = append(s.textRuns, core.TextRun{
-			Text:    fmt.Sprintf("%s (%d)", g.name, len(g.variants)),
-			X:       int32(r.x + 6),
-			Y:       int32(r.y + r.h - 8),
-			Size:    15,
-			Color:   0xFFFFFFFF,
-			Outline: 0xFF000000,
-			Width:   int32(r.w - 12),
-		})
+		if atlas != nil {
+			ac, ar := i%4, i/4
+			src := image.Rect(ac*124, ar*94, (ac+1)*124, (ar+1)*94)
+			blitAlpha(s.frame, atlas, src, dx, dy, 255)
+		} else if th := s.loadThumb(s.cgGroups[idx].variants[0], 124, 94); th != nil {
+			blitAlpha(s.frame, th, th.Bounds(), dx, dy, 255)
+		}
 	}
-	s.drawPillButton(rect{40, 544, 120, 38}, "上一页")
-	s.drawPillButton(rect{180, 544, 120, 38}, "下一页")
-	s.drawPillButton(rect{640, 544, 120, 38}, "返回标题")
+	// Native CGModeComn_000.dds bottom buttons: 前ページ(5,575), 次ページ(127,575), 戻る(315,575)
+	if comn := s.loadImage("dds\\CGModeComn_000.dds"); comn != nil {
+		blitAlpha(s.frame, comn, image.Rect(0, 0, 118, 25), 5, 575, 255)
+		blitAlpha(s.frame, comn, image.Rect(0, 25, 118, 50), 127, 575, 255)
+		blitAlpha(s.frame, comn, image.Rect(0, 50, 148, 75), 315, 575, 255)
+	}
 }
 
 func (s *Session) renderCGView() {
@@ -2162,98 +2221,67 @@ func (s *Session) renderCGView() {
 }
 
 func (s *Session) renderReplay() {
-	bgName := fmt.Sprintf("png\\RecModeBG_%03d.png", s.replayPage%3)
+	page := s.replayPage % 3
+	bgName := fmt.Sprintf("png\\RecModeBG_%03d.png", page)
 	if bg := s.loadImage(bgName); bg != nil {
 		blitAlpha(s.frame, bg, bg.Bounds(), 0, 0, 255)
 	}
-	const perPage = 12
-	maxPage := (len(s.replays) + perPage - 1) / perPage
-	if maxPage < 1 {
-		maxPage = 1
-	}
-	s.textRuns = append(s.textRuns, core.TextRun{
-		Text:    fmt.Sprintf("场景回想  (%d / %d 页 · 共 %d 个场景)", s.replayPage+1, maxPage, len(s.replays)),
-		X:       40,
-		Y:       44,
-		Size:    24,
-		Color:   0xFFFFF2D6,
-		Outline: 0xFF140C10,
-		Width:   720,
-		Bold:    true,
-	})
+	// Native RecThum_000_00<page>.dds (bright) & RecThum_001_00<page>.dds (dim) 4x5 atlas of 124x94 thumbnails
+	brightAtlas := s.loadImage(fmt.Sprintf("dds\\RecThum_000_%03d.dds", page))
+	dimAtlas := s.loadImage(fmt.Sprintf("dds\\RecThum_001_%03d.dds", page))
+	const perPage = 20
 	for i := 0; i < perPage; i++ {
-		idx := s.replayPage*perPage + i
+		idx := page*perPage + i
 		if idx >= len(s.replays) {
 			break
 		}
-		col := i % 4
-		row := i / 4
-		r := rect{x: 46 + col*180, y: 76 + row*148, w: 164, h: 124}
-		rep := s.replays[idx]
-		if rep.thumb != "" {
-			if th := s.loadThumb(rep.thumb, r.w, r.h); th != nil {
-				blitAlpha(s.frame, th, th.Bounds(), r.x, r.y, 255)
-			}
-		} else {
-			fillRectAlpha(s.frame, r, color.RGBA{34, 28, 42, 220})
+		col, row := i%5, i/5
+		dx, dy := 52+col*143, 52+row*118
+		atlas := brightAtlas
+		if s.hoverIdx >= 0 && s.hoverIdx != i && dimAtlas != nil {
+			atlas = dimAtlas
 		}
-		drawBorder(s.frame, r, color.RGBA{185, 165, 140, 230})
-		fillRectAlpha(s.frame, rect{r.x, r.y + r.h - 28, r.w, 28}, color.RGBA{12, 10, 18, 180})
-		s.textRuns = append(s.textRuns, core.TextRun{
-			Text:    rep.title,
-			X:       int32(r.x + 6),
-			Y:       int32(r.y + r.h - 8),
-			Size:    16,
-			Color:   0xFFFFFFFF,
-			Outline: 0xFF000000,
-			Width:   int32(r.w - 12),
-		})
+		if atlas != nil {
+			ac, ar := i%4, i/4
+			src := image.Rect(ac*124, ar*94, (ac+1)*124, (ar+1)*94)
+			blitAlpha(s.frame, atlas, src, dx, dy, 255)
+		} else if s.replays[idx].thumb != "" {
+			if th := s.loadThumb(s.replays[idx].thumb, 124, 94); th != nil {
+				blitAlpha(s.frame, th, th.Bounds(), dx, dy, 255)
+			}
+		}
 	}
-	s.drawPillButton(rect{40, 544, 120, 38}, "上一页")
-	s.drawPillButton(rect{180, 544, 120, 38}, "下一页")
-	s.drawPillButton(rect{640, 544, 120, 38}, "返回标题")
+	// Native CGModeComn_000.dds bottom buttons: 前ページ(5,575), 次ページ(127,575), 戻る(315,575)
+	if comn := s.loadImage("dds\\CGModeComn_000.dds"); comn != nil {
+		blitAlpha(s.frame, comn, image.Rect(0, 0, 118, 25), 5, 575, 255)
+		blitAlpha(s.frame, comn, image.Rect(0, 25, 118, 50), 127, 575, 255)
+		blitAlpha(s.frame, comn, image.Rect(0, 50, 148, 75), 315, 575, 255)
+	}
 }
 
 func (s *Session) renderMusic() {
 	if bg := s.loadImage("png\\BG_BGM.png"); bg != nil {
 		blitAlpha(s.frame, bg, bg.Bounds(), 0, 0, 255)
 	}
-	s.textRuns = append(s.textRuns, core.TextRun{
-		Text:    "音乐鉴赏 (BGM)",
-		X:       70,
-		Y:       56,
-		Size:    26,
-		Color:   0xFFFFF2D6,
-		Outline: 0xFF140C10,
-		Width:   660,
-		Bold:    true,
-	})
-	for i, bgm := range s.bgmNames {
-		col := i % 2
-		row := i / 2
-		r := rect{x: 70 + col*340, y: 96 + row*64, w: 316, h: 48}
-		bgCol := color.RGBA{24, 24, 36, 200}
-		if s.musicPlayingIdx == i {
-			bgCol = color.RGBA{64, 42, 74, 230}
+	// Native MusicMenu.bin layout using dds\BGMParts_000.dds (exact BGMParts_000.mesh quads)
+	if parts := s.loadImage("dds\\BGMParts_000.dds"); parts != nil {
+		for i := 0; i < len(s.bgmNames) && i < 12; i++ {
+			sx := 0
+			if s.musicPlayingIdx == i {
+				sx = 177 // gold active track graphic
+			}
+			src := image.Rect(sx, i*41, sx+177, (i+1)*41)
+			blitAlpha(s.frame, parts, src, 534, 42+i*44, 255)
 		}
-		fillRectAlpha(s.frame, r, bgCol)
-		drawBorder(s.frame, r, color.RGBA{175, 165, 190, 220})
-		label := fmt.Sprintf("BGM %02d - %s", i+1, filepath.Base(strings.ReplaceAll(bgm, "\\", "/")))
-		if s.musicPlayingIdx == i {
-			label = "▶ " + label
+		// 停止 button at (54, 468, 107x70)
+		stopSrc := image.Rect(354, 0, 461, 70)
+		if s.musicPlayingIdx < 0 {
+			stopSrc = image.Rect(354, 70, 461, 140)
 		}
-		s.textRuns = append(s.textRuns, core.TextRun{
-			Text:    label,
-			X:       int32(r.x + 14),
-			Y:       int32(r.y + 32),
-			Size:    20,
-			Color:   0xFFFFFFFF,
-			Outline: 0xFF101018,
-			Width:   int32(r.w - 28),
-		})
+		blitAlpha(s.frame, parts, stopSrc, 54, 468, 255)
+		// 戻る button at (318, 576, 143x24)
+		blitAlpha(s.frame, parts, image.Rect(354, 164, 497, 188), 318, 576, 255)
 	}
-	s.drawPillButton(rect{480, 540, 140, 40}, "停止播放")
-	s.drawPillButton(rect{640, 540, 120, 40}, "返回标题")
 }
 
 func (s *Session) addCenteredText(text string, r rect, size int32, clr uint32, bold bool) {

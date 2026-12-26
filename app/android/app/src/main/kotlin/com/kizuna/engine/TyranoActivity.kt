@@ -16,6 +16,7 @@ import android.view.WindowManager
 import android.webkit.JavascriptInterface
 import android.webkit.JsPromptResult
 import android.webkit.JsResult
+import android.webkit.RenderProcessGoneDetail
 import android.webkit.WebChromeClient
 import android.webkit.WebSettings
 import android.webkit.WebView
@@ -25,6 +26,7 @@ import android.widget.Toast
 import java.io.BufferedInputStream
 import java.io.BufferedReader
 import java.io.File
+import java.io.IOException
 import java.io.InputStreamReader
 import java.io.OutputStream
 import java.io.RandomAccessFile
@@ -155,7 +157,17 @@ class TyranoActivity : Activity() {
             settings.cacheMode = WebSettings.LOAD_NO_CACHE
             settings.mixedContentMode = WebSettings.MIXED_CONTENT_ALWAYS_ALLOW
             addJavascriptInterface(KizunaStorageBridge(saveDir), "KizunaStorage")
-            webViewClient = WebViewClient()
+            webViewClient = object : WebViewClient() {
+                override fun onRenderProcessGone(
+                    view: WebView?,
+                    detail: RenderProcessGoneDetail?,
+                ): Boolean {
+                    // Prevent app-level crash if Android reclaims WebView renderer; reload cleanly.
+                    val port = server?.port ?: return true
+                    view?.post { view.loadUrl("http://127.0.0.1:$port/index.html") }
+                    return true
+                }
+            }
             webChromeClient = object : WebChromeClient() {
                 override fun onJsAlert(view: WebView?, url: String?, message: String?, result: JsResult?): Boolean {
                     AlertDialog.Builder(this@TyranoActivity)
@@ -311,6 +323,13 @@ class TyranoActivity : Activity() {
         private val assetManager: AssetManager,
     ) {
         private val canonicalRoot: String = rootDir.canonicalPath
+        private val cachedFontBytes: ByteArray? by lazy {
+            try {
+                assetManager.open(KIZUNA_FONT_ASSET).use { it.readBytes() }
+            } catch (_: Exception) {
+                null
+            }
+        }
         private var socket: ServerSocket? = null
         private val pool: ExecutorService = Executors.newCachedThreadPool()
         @Volatile
@@ -330,7 +349,15 @@ class TyranoActivity : Activity() {
                     } catch (_: Exception) {
                         break
                     }
-                    pool.execute { handleClient(client) }
+                    pool.execute {
+                        // Chromium WebView routinely cancels in-flight HTTP 206 Range video
+                        // requests when switching scenes, causing Broken pipe / Connection reset.
+                        // Swallow socket I/O errors cleanly so worker threads never crash the app.
+                        try {
+                            handleClient(client)
+                        } catch (_: Throwable) {
+                        }
+                    }
                 }
             }, "kizuna-tyrano-http").start()
         }
@@ -380,10 +407,10 @@ class TyranoActivity : Activity() {
                 }
 
                 if (rawPath == KIZUNA_FONT_PATH) {
-                    try {
-                        val bytes = assetManager.open(KIZUNA_FONT_ASSET).use { it.readBytes() }
+                    val bytes = cachedFontBytes
+                    if (bytes != null) {
                         sendSimple(out, 200, "OK", if (method == "HEAD") ByteArray(0) else bytes, "font/ttf", bytes.size)
-                    } catch (_: Exception) {
+                    } else {
                         sendSimple(out, 404, "Not Found", ByteArray(0), "text/plain")
                     }
                     return
@@ -495,30 +522,37 @@ class TyranoActivity : Activity() {
             mime: String,
             lengthOverride: Int = body.size,
         ) {
-            val hdr = buildString {
-                append("HTTP/1.1 ").append(code).append(' ').append(reason).append("\r\n")
-                append("Content-Type: ").append(mime).append("\r\n")
-                append("Content-Length: ").append(lengthOverride).append("\r\n")
-                append("Cache-Control: no-store\r\n")
-                append("Connection: close\r\n\r\n")
+            try {
+                val hdr = buildString {
+                    append("HTTP/1.1 ").append(code).append(' ').append(reason).append("\r\n")
+                    append("Content-Type: ").append(mime).append("\r\n")
+                    append("Content-Length: ").append(lengthOverride).append("\r\n")
+                    append("Cache-Control: no-store\r\n")
+                    append("Connection: close\r\n\r\n")
+                }
+                out.write(hdr.toByteArray(Charsets.ISO_8859_1))
+                if (body.isNotEmpty()) out.write(body)
+                out.flush()
+            } catch (_: IOException) {
             }
-            out.write(hdr.toByteArray(Charsets.ISO_8859_1))
-            if (body.isNotEmpty()) out.write(body)
-            out.flush()
         }
 
         private fun streamFile(file: File, offset: Long, length: Long, out: OutputStream) {
-            RandomAccessFile(file, "r").use { raf ->
-                raf.seek(offset)
-                val buf = ByteArray(65536)
-                var remaining = length
-                while (remaining > 0L) {
-                    val toRead = if (remaining > buf.size) buf.size else remaining.toInt()
-                    val n = raf.read(buf, 0, toRead)
-                    if (n <= 0) break
-                    out.write(buf, 0, n)
-                    remaining -= n
+            try {
+                RandomAccessFile(file, "r").use { raf ->
+                    raf.seek(offset)
+                    val buf = ByteArray(65536)
+                    var remaining = length
+                    while (remaining > 0L) {
+                        val toRead = if (remaining > buf.size) buf.size else remaining.toInt()
+                        val n = raf.read(buf, 0, toRead)
+                        if (n <= 0) break
+                        out.write(buf, 0, n)
+                        remaining -= n
+                    }
                 }
+            } catch (_: IOException) {
+                // Client closed connection mid-stream (normal for HTML5 <video> seeking/switching).
             }
         }
 
