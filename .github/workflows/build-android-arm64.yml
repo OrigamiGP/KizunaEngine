@@ -72,13 +72,19 @@ jobs:
           channel: 'stable'
           cache: true
 
+      - name: Download Bundled Chinese VN Font (LXGW WenKai Lite Medium)
+        run: |
+          mkdir -p app/assets/fonts
+          curl -fL --retry 3 --retry-delay 2             -o app/assets/fonts/KizunaVN.ttf             https://github.com/lxgw/LxgwWenKai-Lite/releases/download/v1.530/LXGWWenKaiLite-Medium.ttf
+          ls -lh app/assets/fonts/KizunaVN.ttf
+
       - name: Build Signed Android arm64 APK
         working-directory: app
         run: |
           BUILD_NUM=$((2000 + ${{ github.run_number }}))
           echo "Building release APK with versionCode=$BUILD_NUM"
           flutter pub get
-          flutter analyze lib/features/player/player_screen.dart lib/features/player/message_box.dart
+          flutter analyze lib/features/player/player_screen.dart lib/features/player/message_box.dart lib/features/player/frame_painter.dart
           flutter build apk --release --target-platform android-arm64 --no-shrink --build-number="$BUILD_NUM"
           ls -lh build/app/outputs/flutter-apk/app-release.apk
           "$ANDROID_HOME/build-tools/36.0.0/apksigner" verify --print-certs build/app/outputs/flutter-apk/app-release.apk

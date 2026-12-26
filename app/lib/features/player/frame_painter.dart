@@ -179,9 +179,13 @@ class FramePainter extends CustomPainter {
 
     // 阴影/描边只是同一段文字换画笔，字号与折行宽度都一样，所以共用正文的
     // ascent 定位顶边，不必各测一次基线。
+    const nativeFontFamily = 'KizunaVN';
+    const nativeLocale = Locale('zh', 'Hans');
     final fill = _textLayoutCache.layout(
       run.text,
       TextStyle(
+        fontFamily: nativeFontFamily,
+        locale: nativeLocale,
         fontSize: fontSize,
         fontWeight: weight,
         color: Color(run.color),
@@ -200,6 +204,8 @@ class FramePainter extends CustomPainter {
       final painter = _textLayoutCache.layout(
         run.text,
         TextStyle(
+          fontFamily: nativeFontFamily,
+          locale: nativeLocale,
           fontSize: fontSize,
           fontWeight: weight,
           color: Color.fromARGB(alpha, 0, 0, 0),
@@ -210,17 +216,19 @@ class FramePainter extends CustomPainter {
       painter.paint(canvas, Offset(left + offset, baseline + offset - ascent));
     }
     if (((run.outline >> 24) & 0xFF) != 0) {
-      // 描边宽度按缩放比走：引擎的 edge 是 1 引擎像素，2 * scale 在当前画面
-      // 缩放下能盖住抗锯齿的半透明边；再窄会出现灰边，所以下限取 1 逻辑像素。
-      final strokeWidth = math.max(1.0, 2.0 * scale);
+      // 圆角描边并适度收窄线宽，兼顾中文楷体字形清晰度与浅色 CG 背景上的对比度。
+      final strokeWidth = math.max(1.0, 1.45 * scale);
       final painter = _textLayoutCache.layout(
         run.text,
         TextStyle(
+          fontFamily: nativeFontFamily,
+          locale: nativeLocale,
           fontSize: fontSize,
           fontWeight: weight,
           foreground: Paint()
             ..style = PaintingStyle.stroke
             ..strokeWidth = strokeWidth
+            ..strokeJoin = StrokeJoin.round
             ..color = Color(run.outline),
         ),
         maxWidth,

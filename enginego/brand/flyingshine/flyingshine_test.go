@@ -179,4 +179,35 @@ func TestLegacyPdAndNativeUIFlow(t *testing.T) {
 	if sess.ui != uiNone || sess.Text().Text != "你好，世界。" {
 		t.Fatalf("Native Load failed: ui=%v text=%q", sess.ui, sess.Text().Text)
 	}
+
+	// Verify RGBA color order (ComposeWritesBGRA=true keeps R/G/B intact for Flutter rgba8888)
+	if !sess.ComposeWritesBGRA() {
+		t.Fatalf("Expected ComposeWritesBGRA() == true so capi.go does not swap R/B on RGBA buffer")
+	}
+	sess.SetOption(0, false)
+	sess.dirty = true
+	if dirty, err := sess.Compose(unsafe.Pointer(&buf[0]), len(buf)); err != nil || !dirty {
+		t.Fatalf("Stage compose failed: dirty=%v err=%v", dirty, err)
+	}
+	// cy0001.png was created with RGBA(200, 100, 50, 255)
+	if buf[0] != 200 || buf[1] != 100 || buf[2] != 50 || buf[3] != 255 {
+		t.Fatalf("Expected true RGBA(200,100,50,255), got (%d,%d,%d,%d)", buf[0], buf[1], buf[2], buf[3])
+	}
+	// Verify ComposeImages pre-swaps to BGRA for capi.go's swapRB
+	galFrame, ok := sess.ComposeImages([]string{"cy0001"})
+	if !ok || galFrame.Pixels[0] != 50 || galFrame.Pixels[1] != 100 || galFrame.Pixels[2] != 200 {
+		t.Fatalf("Expected ComposeImages pre-swapped BGRA(50,100,200), got ok=%v (%d,%d,%d)", ok, galFrame.Pixels[0], galFrame.Pixels[1], galFrame.Pixels[2])
+	}
+
+	// Verify native NVL mode via SetOption(0, true)
+	sess.SetOption(0, true)
+	if !sess.State().EngineMessageWindow {
+		t.Fatalf("Expected EngineMessageWindow=true when showMessageFrame=true")
+	}
+	if dirty, err := sess.Compose(unsafe.Pointer(&buf[0]), len(buf)); err != nil || !dirty {
+		t.Fatalf("NVL compose failed: dirty=%v err=%v", dirty, err)
+	}
+	if len(sess.TextRuns()) == 0 {
+		t.Fatalf("Expected native NVL TextRuns when showMessageFrame=true")
+	}
 }

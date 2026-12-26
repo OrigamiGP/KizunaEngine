@@ -75,19 +75,26 @@ type cgGroupEntry struct {
 	variants []string
 }
 
+type nvlParagraph struct {
+	Text string `json:"text"`
+}
+
 type saveData struct {
-	SavedAt   string           `json:"saved_at"`
-	Summary   string           `json:"summary"`
-	Script    string           `json:"script"`
-	PC        int              `json:"pc"`
-	Stack     []callFrameState `json:"stack"`
-	Vars      map[string]int32 `json:"vars"`
-	Layers    [3]layerState    `json:"layers"`
-	ScreenOn  bool             `json:"screen_on"`
-	Bgm       string           `json:"bgm"`
-	LastVoice string           `json:"last_voice"`
-	Text      string           `json:"text"`
-	Speaker   string           `json:"speaker"`
+	SavedAt         string           `json:"saved_at"`
+	Summary         string           `json:"summary"`
+	Script          string           `json:"script"`
+	PC              int              `json:"pc"`
+	Stack           []callFrameState `json:"stack"`
+	Vars            map[string]int32 `json:"vars"`
+	Layers          [3]layerState    `json:"layers"`
+	ScreenOn        bool             `json:"screen_on"`
+	Bgm             string           `json:"bgm"`
+	LastVoice       string           `json:"last_voice"`
+	Text            string           `json:"text"`
+	Speaker         string           `json:"speaker"`
+	NVLParas        []nvlParagraph   `json:"nvl_paras,omitempty"`
+	ClearPageOnNext bool             `json:"clear_page_on_next,omitempty"`
+	NextParaBreak   bool             `json:"next_para_break,omitempty"`
 }
 
 type callFrameState struct {
@@ -133,12 +140,16 @@ type Session struct {
 	textRuns   []core.TextRun
 
 	// Dialogue & choice state
-	textBuf      []string
-	curText      string
-	curSpeaker   string
-	msgVisible   bool
-	choices      []core.Choice
-	choicePrompt string
+	textBuf          []string
+	curText          string
+	curSpeaker       string
+	msgVisible       bool
+	choices          []core.Choice
+	choicePrompt     string
+	showMessageFrame bool
+	nvlParas         []nvlParagraph
+	clearPageOnNext  bool
+	nextParaBreak    bool
 
 	// Audio state
 	bgm          string
@@ -388,6 +399,7 @@ func (s *Session) enterTitle() {
 	s.msgVisible = false
 	s.choices = nil
 	s.textBuf = nil
+	s.clearNVLPage()
 	s.stack = nil
 	s.step = core.StepAwaitTitle
 	s.screenOn = true
@@ -406,6 +418,7 @@ func (s *Session) startNewGame() (core.Step, error) {
 	s.msgVisible = false
 	s.choices = nil
 	s.textBuf = nil
+	s.clearNVLPage()
 	s.stack = nil
 	s.vars["$KAISOU"] = 0
 	s.vars["$B"] = 0
@@ -437,6 +450,7 @@ func (s *Session) startReplay(idx int) (core.Step, error) {
 	s.msgVisible = false
 	s.choices = nil
 	s.textBuf = nil
+	s.clearNVLPage()
 	s.stack = nil
 	s.layers = [3]layerState{}
 	s.screenOn = true
@@ -506,13 +520,27 @@ func (s *Session) Run(budget uint32) (core.Step, error) {
 			text := joinTextLines(s.textBuf)
 			s.textBuf = nil
 			if text != "" {
+				s.appendNVLText(text, op)
 				s.curSpeaker, s.curText = splitSpeakerText(text)
 				s.msgVisible = true
 				s.step = core.StepAwaitInput
 				s.dirty = true
 				return s.step, nil
 			}
-		case "TS", "TWS", "TC", "INIT", "WCLOSE", "MVP", "MVS":
+			if op == "TP" {
+				s.clearPageOnNext = true
+			}
+		case "TC":
+			s.clearNVLPage()
+			s.msgVisible = false
+			s.dirty = true
+		case "TS":
+			if len(fields) >= 2 && fields[1] == "0" {
+				s.clearNVLPage()
+				s.msgVisible = false
+				s.dirty = true
+			}
+		case "TWS", "INIT", "WCLOSE", "MVP", "MVS":
 		case "GL":
 			if len(fields) >= 3 {
 				lid, _ := strconv.Atoi(fields[1])
@@ -551,6 +579,8 @@ func (s *Session) Run(budget uint32) (core.Step, error) {
 			s.dirty = true
 		case "GO":
 			s.screenOn = false
+			s.clearNVLPage()
+			s.msgVisible = false
 			s.dirty = true
 		case "GD":
 			if len(fields) >= 2 {
@@ -689,8 +719,10 @@ func (s *Session) Run(budget uint32) (core.Step, error) {
 		case "CSQ":
 			prompt, opts := extractChoiceOptions(s.textBuf)
 			s.textBuf = nil
+			s.clearNVLPage()
 			s.choicePrompt = prompt
 			if prompt != "" {
+				s.appendNVLText(prompt, "TP")
 				s.curSpeaker = ""
 				s.curText = prompt
 				s.msgVisible = true
@@ -785,6 +817,18 @@ func (s *Session) Pointer(op uint32, x int32, y int32) (core.Step, error) {
 
 	switch s.ui {
 	case uiNone:
+		if s.showMessageFrame && s.msgVisible {
+			// Native NVL edge bar taps: top-left x0100 = backlog, bottom x0106 = system menu
+			if py < 32 && px < 310 {
+				s.emitHostRequest("backlog")
+				return s.step, nil
+			}
+			if py >= 450 {
+				s.ui = uiSystem
+				s.dirty = true
+				return s.step, nil
+			}
+		}
 		if s.step == core.StepAwaitInput {
 			return s.Advance()
 		}
@@ -1218,6 +1262,40 @@ func (s *Session) handleMusicTap(px, py int) (core.Step, error) {
 	return s.step, nil
 }
 
+// ComposeWritesBGRA skips capi.go's swapRB pass because s.frame.Pix is already
+// in the RGBA byte order expected by Flutter's ui.PixelFormat.rgba8888.
+func (s *Session) ComposeWritesBGRA() bool {
+	return true
+}
+
+func (s *Session) clearNVLPage() {
+	s.nvlParas = nil
+	s.clearPageOnNext = false
+	s.nextParaBreak = true
+}
+
+func (s *Session) appendNVLText(text string, op string) {
+	if s.clearPageOnNext {
+		s.nvlParas = nil
+		s.clearPageOnNext = false
+		s.nextParaBreak = true
+	}
+	if len(s.nvlParas) == 0 || s.nextParaBreak {
+		s.nvlParas = append(s.nvlParas, nvlParagraph{Text: text})
+	} else {
+		s.nvlParas[len(s.nvlParas)-1].Text += text
+	}
+	switch op {
+	case "TH":
+		s.nextParaBreak = false
+	case "TP":
+		s.clearPageOnNext = true
+		s.nextParaBreak = true
+	default: // "TL"
+		s.nextParaBreak = true
+	}
+}
+
 // Rendering
 func (s *Session) Compose(dst unsafe.Pointer, n int) (bool, error) {
 	need := screenWidth * screenHeight * 4
@@ -1235,6 +1313,9 @@ func (s *Session) Compose(dst unsafe.Pointer, n int) (bool, error) {
 	switch s.ui {
 	case uiNone:
 		s.drawStage()
+		if s.showMessageFrame && s.msgVisible && len(s.nvlParas) > 0 {
+			s.drawNativeNovelBox()
+		}
 	case uiTitle:
 		s.drawStage()
 		for _, b := range s.titleButtons {
@@ -1298,6 +1379,181 @@ func (s *Session) drawStage() {
 		}
 		draw.Draw(s.frame, dstRect, img, b.Min, op)
 	}
+}
+
+// drawColorKey draws an image onto s.frame treating pure green (#00FF00) as transparent,
+// matching yumi.exe's sub_401960(..., 0xFF00) chroma-key blitter for native UI frame bars.
+func (s *Session) drawColorKey(name string, dx, dy int) {
+	img := s.loadImage(name)
+	if img == nil {
+		return
+	}
+	b := img.Bounds()
+	w, h := b.Dx(), b.Dy()
+	for y := 0; y < h; y++ {
+		ty := dy + y
+		if ty < 0 || ty >= screenHeight {
+			continue
+		}
+		srcRow := (y + b.Min.Y - img.Rect.Min.Y) * img.Stride
+		dstRow := ty * s.frame.Stride
+		for x := 0; x < w; x++ {
+			tx := dx + x
+			if tx < 0 || tx >= screenWidth {
+				continue
+			}
+			si := srcRow + (x+b.Min.X-img.Rect.Min.X)*4
+			r, g, bl, a := img.Pix[si], img.Pix[si+1], img.Pix[si+2], img.Pix[si+3]
+			if a == 0 || (r <= 24 && g >= 235 && bl <= 24) {
+				continue
+			}
+			di := dstRow + tx*4
+			s.frame.Pix[di] = r
+			s.frame.Pix[di+1] = g
+			s.frame.Pix[di+2] = bl
+			s.frame.Pix[di+3] = 255
+		}
+	}
+}
+
+type nvlLine struct {
+	text   string
+	active bool
+	gapTop int
+}
+
+// drawNativeNovelBox renders yumi's native full-screen NOVEL (NVL) display mode
+// when KzOption.showMessageFrame is enabled, tuned for phone screen readability.
+func (s *Session) drawNativeNovelBox() {
+	// Full-screen translucent dark shade inside the native 20px border frame.
+	s.drawPanel(rect{18, 18, 604, 444}, color.RGBA{8, 10, 18, 152})
+
+	// Native metallic-blue edge frame bars from yumi.exe (sub_421870)
+	s.drawColorKey("x0102", 0, 0)
+	s.drawColorKey("x0103", 0, 240)
+	s.drawColorKey("x0104", 620, 0)
+	s.drawColorKey("x0105", 620, 240)
+	s.drawColorKey("x0100", 0, 0)
+	s.drawColorKey("x0101", 320, 0)
+	s.drawColorKey("x0106", 0, 460)
+
+	// Phone-adapted typography: 25px on 640x480 canvas (slightly larger than PC's 24px),
+	// generous padding inside x=34..606, y=38..446 (~22 CJK chars/line, up to 11 lines).
+	const (
+		fontSize = 25
+		textX    = 34
+		maxW     = 572
+		topY     = 40
+		bottomY  = 444
+		lineStep = 34
+		paraGap  = 8
+	)
+
+	var visual []nvlLine
+	lastPara := len(s.nvlParas) - 1
+	for pi, para := range s.nvlParas {
+		wrapped := wrapNVLText(para.Text, fontSize, maxW)
+		for li, line := range wrapped {
+			gap := 0
+			if pi > 0 && li == 0 {
+				gap = paraGap
+			}
+			visual = append(visual, nvlLine{
+				text:   line,
+				active: pi == lastPara,
+				gapTop: gap,
+			})
+		}
+	}
+	if len(visual) == 0 {
+		return
+	}
+	// Append subtle click/page indicator to the final active line.
+	if s.step == core.StepAwaitInput {
+		marker := " ▾"
+		if s.clearPageOnNext {
+			marker = " ▼"
+		}
+		visual[len(visual)-1].text += marker
+	}
+
+	// Keep the latest lines that fit comfortably within [topY, bottomY].
+	startIdx := len(visual)
+	usedH := 0
+	for i := len(visual) - 1; i >= 0; i-- {
+		add := lineStep
+		if i > 0 {
+			add += visual[i].gapTop
+		}
+		if usedH+add > bottomY-topY && startIdx < len(visual) {
+			break
+		}
+		usedH += add
+		startIdx = i
+	}
+	visible := visual[startIdx:]
+
+	y := topY + fontSize
+	for i, ln := range visible {
+		if i > 0 {
+			y += ln.gapTop
+		}
+		clr := uint32(0xFFD6DEE8)
+		outline := uint32(0xC0000000)
+		if ln.active {
+			clr = 0xFFFFFFFF
+			outline = 0xDC000000
+		}
+		s.textRuns = append(s.textRuns, core.TextRun{
+			Text:    ln.text,
+			X:       textX,
+			Y:       int32(y),
+			Size:    fontSize,
+			Color:   clr,
+			Outline: outline,
+			Shadow:  1,
+			Bold:    false,
+		})
+		y += lineStep
+	}
+}
+
+func wrapNVLText(text string, fontSize int, maxWidth int) []string {
+	var out []string
+	for _, rawLine := range strings.Split(text, "\n") {
+		runes := []rune(rawLine)
+		if len(runes) == 0 {
+			continue
+		}
+		var cur []rune
+		curW := 0
+		for _, r := range runes {
+			rw := fontSize
+			if r < 128 {
+				rw = (fontSize*56 + 50) / 100
+			}
+			// Avoid breaking right before a closing punctuation mark when close to edge.
+			if curW+rw > maxWidth && len(cur) > 0 && !isClosingPunct(r) {
+				out = append(out, string(cur))
+				cur = cur[:0]
+				curW = 0
+			}
+			cur = append(cur, r)
+			curW += rw
+		}
+		if len(cur) > 0 {
+			out = append(out, string(cur))
+		}
+	}
+	return out
+}
+
+func isClosingPunct(r rune) bool {
+	switch r {
+	case '。', '，', '、', '！', '？', '」', '』', '）', '”', '’', '…', '—', '.', ',', '!', '?', ')':
+		return true
+	}
+	return false
 }
 
 func (s *Session) drawSaveLoadScreen(isSave bool) {
@@ -1803,18 +2059,21 @@ func (s *Session) Save(slot uint32, title string) error {
 		summary = title
 	}
 	sd := saveData{
-		SavedAt:   time.Now().Format("2006.01.02 15:04"),
-		Summary:   summary,
-		Script:    s.curScript,
-		PC:        s.pc,
-		Stack:     st,
-		Vars:      varsCopy,
-		Layers:    s.layers,
-		ScreenOn:  s.screenOn,
-		Bgm:       s.bgm,
-		LastVoice: s.lastVoice,
-		Text:      s.curText,
-		Speaker:   s.curSpeaker,
+		SavedAt:         time.Now().Format("2006.01.02 15:04"),
+		Summary:         summary,
+		Script:          s.curScript,
+		PC:              s.pc,
+		Stack:           st,
+		Vars:            varsCopy,
+		Layers:          s.layers,
+		ScreenOn:        s.screenOn,
+		Bgm:             s.bgm,
+		LastVoice:       s.lastVoice,
+		Text:            s.curText,
+		Speaker:         s.curSpeaker,
+		NVLParas:        append([]nvlParagraph(nil), s.nvlParas...),
+		ClearPageOnNext: s.clearPageOnNext,
+		NextParaBreak:   s.nextParaBreak,
 	}
 	raw, err := json.MarshalIndent(sd, "", "  ")
 	if err != nil {
@@ -1849,6 +2108,17 @@ func (s *Session) Load(slot uint32) (core.Step, error) {
 	s.curText = sd.Text
 	s.curSpeaker = sd.Speaker
 	s.msgVisible = sd.Text != ""
+	if len(sd.NVLParas) > 0 {
+		s.nvlParas = append([]nvlParagraph(nil), sd.NVLParas...)
+		s.clearPageOnNext = sd.ClearPageOnNext
+		s.nextParaBreak = sd.NextParaBreak
+	} else if sd.Text != "" {
+		s.nvlParas = []nvlParagraph{{Text: sd.Text}}
+		s.clearPageOnNext = true
+		s.nextParaBreak = true
+	} else {
+		s.clearNVLPage()
+	}
 	s.choices = nil
 	s.textBuf = nil
 	s.lastVoice = sd.LastVoice
@@ -1903,11 +2173,10 @@ func (s *Session) Choices() []core.Choice {
 }
 
 func (s *Session) State() core.State {
-	// Native modal screens (Save/Load/System/Omake/CG/Replay/Music) set
-	// EngineMessageWindow=true so Flutter hides MessageBox & bottom toolbar and
-	// forwards taps directly to our native UI. During gameplay (uiNone), it is
-	// false so Flutter's large-font MessageBox renders dialogue cleanly.
-	inNativeUI := s.ui != uiNone && s.ui != uiTitle
+	// Native modal screens (Save/Load/System/Omake/CG/Replay/Music) AND gameplay
+	// when showMessageFrame is ON set EngineMessageWindow=true so Flutter hides
+	// its own MessageBox and forwards taps directly to our native UI / NVL view.
+	inNativeUI := (s.ui != uiNone && s.ui != uiTitle) || (s.ui == uiNone && s.showMessageFrame)
 	return core.State{
 		Bgm:                  s.bgm,
 		PC:                   uint32(s.pc),
@@ -1928,7 +2197,14 @@ func (s *Session) TextRuns() []core.TextRun {
 	return s.textRuns
 }
 
-func (s *Session) SetOption(key uint32, value bool) {}
+func (s *Session) SetOption(key uint32, value bool) {
+	if key == 0 {
+		if s.showMessageFrame != value {
+			s.showMessageFrame = value
+			s.dirty = true
+		}
+	}
+}
 
 func (s *Session) TextList() []core.TextUnit {
 	return nil
@@ -1960,7 +2236,13 @@ func (s *Session) ComposeImages(names []string) (core.Frame, bool) {
 		return core.Frame{}, false
 	}
 	b := img.Bounds()
-	return core.Frame{Width: b.Dx(), Height: b.Dy(), Pixels: append([]byte(nil), img.Pix...)}, true
+	// capi.go unconditionally calls swapRB() on ComposeImages pixels (converting
+	// BGRA -> RGBA for Flutter), so pre-swap our RGBA pixels to BGRA here.
+	pix := append([]byte(nil), img.Pix...)
+	for i := 0; i+3 < len(pix); i += 4 {
+		pix[i], pix[i+2] = pix[i+2], pix[i]
+	}
+	return core.Frame{Width: b.Dx(), Height: b.Dy(), Pixels: pix}, true
 }
 
 func (s *Session) SetPreview(f core.Frame) {}
@@ -1981,15 +2263,27 @@ func (s *Session) SceneUnlocked(index int) bool {
 }
 
 func joinTextLines(lines []string) string {
-	var cleaned []string
-	for _, l := range lines {
-		t := strings.TrimSpace(strings.Trim(l, "\u3000"))
-		if t == "" {
+	var out strings.Builder
+	for _, raw := range lines {
+		t := strings.TrimRight(raw, " \t\r")
+		if strings.TrimSpace(strings.Trim(t, "\u3000")) == "" {
 			continue
 		}
-		cleaned = append(cleaned, t)
+		if out.Len() == 0 {
+			out.WriteString(strings.TrimLeft(t, " \t"))
+			continue
+		}
+		// Preserve explicit new paragraph if line starts with full-width indent or quote;
+		// otherwise unwrap mid-word hard line breaks from original fixed-column .dsf lines.
+		trimmedLead := strings.TrimLeft(t, " \t")
+		if strings.HasPrefix(trimmedLead, "\u3000") || strings.HasPrefix(trimmedLead, "「") || strings.HasPrefix(trimmedLead, "『") {
+			out.WriteByte('\n')
+			out.WriteString(trimmedLead)
+		} else {
+			out.WriteString(strings.TrimSpace(t))
+		}
 	}
-	return strings.Join(cleaned, "\n")
+	return out.String()
 }
 
 func splitSpeakerText(text string) (string, string) {
