@@ -13,6 +13,8 @@ class BacklogView extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final l10n = AppLocalizations.of(context);
+    const vnFont = 'KizunaVN';
+    const vnLocale = Locale('zh', 'Hans');
     return Positioned.fill(
       child: Container(
         color: const Color(0xE6000000),
@@ -36,13 +38,11 @@ class BacklogView extends StatelessWidget {
                       child: Padding(
                         padding: const EdgeInsets.all(24),
                         child: Text(
-                          // 空回想有两种来源：还没读到任何对白、以及引擎根本不提供
-                          // 文本列表（Emon 的 TextList 恒为 nil）。都按"读取中无内容"
-                          // 处理已经是最中性的文案，单独加"不支持"的说明会让玩家
-                          // 误以为是故障；这里保持空状态文本，不区分来源。
                           l10n.commonEmpty,
                           textAlign: TextAlign.center,
                           style: const TextStyle(
+                              fontFamily: vnFont,
+                              locale: vnLocale,
                               color: Color(0xFFFFFFFF)),
                         ),
                       ),
@@ -64,16 +64,22 @@ class BacklogView extends StatelessWidget {
                                   overflow: TextOverflow.ellipsis,
                                   style: Theme.of(context)
                                       .textTheme
-                                      .titleSmall
+                                      .titleMedium
                                       ?.copyWith(
+                                          fontFamily: vnFont,
+                                          locale: vnLocale,
+                                          fontWeight: FontWeight.bold,
                                           color: const Color(0xFFFFFFFF)),
                                 ),
                               Text(
                                 entry.text,
                                 style: Theme.of(context)
                                     .textTheme
-                                    .bodyMedium
+                                    .bodyLarge
                                     ?.copyWith(
+                                        fontFamily: vnFont,
+                                        locale: vnLocale,
+                                        height: 1.35,
                                         color: const Color(0xFFFFFFFF)),
                               ),
                             ],

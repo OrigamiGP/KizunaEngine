@@ -16,6 +16,8 @@ class ChoicesOverlay extends StatelessWidget {
       return const SizedBox.shrink();
     }
     final l10n = AppLocalizations.of(context);
+    const vnFont = 'KizunaVN';
+    const vnLocale = Locale('zh', 'Hans');
     return Positioned.fill(
       child: Container(
         color: const Color(0x66000000),
@@ -32,10 +34,11 @@ class ChoicesOverlay extends StatelessWidget {
                 child: Text(
                   l10n.playerChoices,
                   textAlign: TextAlign.center,
-                  style: Theme.of(context)
-                      .textTheme
-                      .titleMedium
-                      ?.copyWith(color: const Color(0xFFFFFFFF)),
+                  style: Theme.of(context).textTheme.titleMedium?.copyWith(
+                        fontFamily: vnFont,
+                        locale: vnLocale,
+                        color: const Color(0xFFFFFFFF),
+                      ),
                 ),
               ),
               for (var i = 0; i < choices.length; i++)
@@ -50,6 +53,10 @@ class ChoicesOverlay extends StatelessWidget {
                       choices[i].name,
                       maxLines: 2,
                       overflow: TextOverflow.ellipsis,
+                      style: const TextStyle(
+                        fontFamily: vnFont,
+                        locale: vnLocale,
+                      ),
                     ),
                   ),
                 ),

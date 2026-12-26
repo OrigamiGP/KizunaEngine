@@ -16,6 +16,8 @@ class MessageBox extends StatelessWidget {
     if (!visible || text.isEmpty) {
       return const SizedBox.shrink();
     }
+    const vnFont = 'KizunaVN';
+    const vnLocale = Locale('zh', 'Hans');
     return Positioned(
       left: 12,
       right: 12,
@@ -38,6 +40,8 @@ class MessageBox extends StatelessWidget {
                   maxLines: 1,
                   overflow: TextOverflow.ellipsis,
                   style: Theme.of(context).textTheme.titleMedium?.copyWith(
+                        fontFamily: vnFont,
+                        locale: vnLocale,
                         color: const Color(0xFFFFFFFF),
                         fontWeight: FontWeight.bold,
                       ),
@@ -46,6 +50,8 @@ class MessageBox extends StatelessWidget {
             Text(
               text,
               style: Theme.of(context).textTheme.bodyLarge?.copyWith(
+                    fontFamily: vnFont,
+                    locale: vnLocale,
                     color: const Color(0xFFFFFFFF),
                     height: 1.35,
                   ),
