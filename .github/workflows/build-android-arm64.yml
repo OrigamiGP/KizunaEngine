@@ -39,6 +39,81 @@ jobs:
           echo "ANDROID_NDK_ROOT=$ANDROID_HOME/ndk/27.3.13750724" >> "$GITHUB_ENV"
           echo "ANDROID_NDK_LATEST_HOME=$ANDROID_HOME/ndk/27.3.13750724" >> "$GITHUB_ENV"
 
+      - name: Cache static FFmpeg for Android arm64 (Artemis video)
+        id: cache-ffmpeg
+        uses: actions/cache@v4
+        with:
+          path: /tmp/ffmpeg-android-arm64
+          key: ffmpeg-6.1.2-android-arm64-ndk27-v1
+
+      - name: Build static FFmpeg for Android arm64 (ogv/mp4 decode)
+        if: steps.cache-ffmpeg.outputs.cache-hit != 'true'
+        run: |
+          set -e
+          TOOLCHAIN="$ANDROID_NDK_ROOT/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          mkdir -p /tmp/ffmpeg-src
+          curl -fL --retry 3 --retry-delay 2 \
+            -o /tmp/ffmpeg.tar.xz \
+            https://ffmpeg.org/releases/ffmpeg-6.1.2.tar.xz
+          tar -xf /tmp/ffmpeg.tar.xz -C /tmp/ffmpeg-src --strip-components=1
+          cd /tmp/ffmpeg-src
+          ./configure \
+            --prefix=/tmp/ffmpeg-android-arm64 \
+            --enable-cross-compile \
+            --target-os=android \
+            --arch=aarch64 \
+            --cc="$TOOLCHAIN/aarch64-linux-android21-clang" \
+            --cxx="$TOOLCHAIN/aarch64-linux-android21-clang++" \
+            --ar="$TOOLCHAIN/llvm-ar" \
+            --ranlib="$TOOLCHAIN/llvm-ranlib" \
+            --nm="$TOOLCHAIN/llvm-nm" \
+            --strip="$TOOLCHAIN/llvm-strip" \
+            --enable-static \
+            --disable-shared \
+            --enable-pic \
+            --disable-programs \
+            --disable-doc \
+            --disable-asm \
+            --disable-everything \
+            --disable-network \
+            --disable-autodetect \
+            --enable-zlib \
+            --enable-protocol=file \
+            --enable-demuxer=ogg,mov,matroska,avi,mpegps,mpegvideo \
+            --enable-decoder=theora,h264,mpeg4,mpeg1video,mpeg2video,vp8,vp9,vorbis,aac,mp3,pcm_s16le,pcm_f32le \
+            --enable-parser=h264,mpeg4video,mpegvideo,vp8,vp9,vorbis,aac,mpegaudio \
+            --enable-swscale \
+            --enable-swresample
+          make -j"$(nproc)"
+          make install
+          ls -lh /tmp/ffmpeg-android-arm64/lib/
+
+      - name: Build Artemis native runtime (artemis-compat + FFmpeg, android-arm64)
+        run: |
+          set -e
+          rm -rf /tmp/artemis-compat
+          git clone https://github.com/SIRENA-Core/artemis-compat.git /tmp/artemis-compat
+          git -C /tmp/artemis-compat checkout f5b0c73ab23d8403294e73a4a35e0d4d8e3db026
+          FFMPEG_LIBS="/tmp/ffmpeg-android-arm64/lib/libavformat.a;/tmp/ffmpeg-android-arm64/lib/libavcodec.a;/tmp/ffmpeg-android-arm64/lib/libswresample.a;/tmp/ffmpeg-android-arm64/lib/libswscale.a;/tmp/ffmpeg-android-arm64/lib/libavutil.a;z;m"
+          cmake -S /tmp/artemis-compat -B /tmp/artemis-build \
+            -DCMAKE_TOOLCHAIN_FILE="$ANDROID_NDK_ROOT/build/cmake/android.toolchain.cmake" \
+            -DANDROID_ABI=arm64-v8a \
+            -DANDROID_PLATFORM=android-21 \
+            -DANDROID_STL=c++_static \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_SHARED_LINKER_FLAGS="-Wl,-z,max-page-size=16384" \
+            -DARTC_BUILD_JNI=ON \
+            -DARTC_BUILD_CLI=OFF \
+            -DARTC_ENABLE_FFMPEG=ON \
+            -DFFMPEG_FOUND=TRUE \
+            -DFFMPEG_INCLUDE_DIRS=/tmp/ffmpeg-android-arm64/include \
+            -DFFMPEG_LIBRARIES="$FFMPEG_LIBS"
+          cmake --build /tmp/artemis-build -j"$(nproc)"
+          mkdir -p app/android/app/src/main/jniLibs/arm64-v8a
+          cp /tmp/artemis-build/libartemis.so app/android/app/src/main/jniLibs/arm64-v8a/libartemis.so
+          "$ANDROID_NDK_ROOT/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-readelf" -d app/android/app/src/main/jniLibs/arm64-v8a/libartemis.so | grep NEEDED
+          ls -lh app/android/app/src/main/jniLibs/arm64-v8a/libartemis.so
+
       - name: Build Go native libraries (android-arm64)
         run: |
           make -C enginego android-arm64
@@ -75,7 +150,9 @@ jobs:
       - name: Download Bundled Chinese VN Font (LXGW WenKai Lite Medium)
         run: |
           mkdir -p app/assets/fonts
-          curl -fL --retry 3 --retry-delay 2             -o app/assets/fonts/KizunaVN.ttf             https://github.com/lxgw/LxgwWenKai-Lite/releases/download/v1.530/LXGWWenKaiLite-Medium.ttf
+          curl -fL --retry 3 --retry-delay 2 \
+            -o app/assets/fonts/KizunaVN.ttf \
+            https://github.com/lxgw/LxgwWenKai-Lite/releases/download/v1.530/LXGWWenKaiLite-Medium.ttf
           ls -lh app/assets/fonts/KizunaVN.ttf
 
       - name: Build Signed Android arm64 APK
@@ -84,7 +161,12 @@ jobs:
           BUILD_NUM=$((2000 + ${{ github.run_number }}))
           echo "Building release APK with versionCode=$BUILD_NUM"
           flutter pub get
-          flutter analyze lib/features/player/player_screen.dart lib/features/player/message_box.dart lib/features/player/frame_painter.dart
+          flutter analyze \
+            lib/features/library/viewmodel/library_notifier.dart \
+            lib/features/library/view/library_screen.dart \
+            lib/features/player/player_screen.dart \
+            lib/features/player/message_box.dart \
+            lib/features/player/frame_painter.dart
           flutter build apk --release --target-platform android-arm64 --no-shrink --build-number="$BUILD_NUM"
           ls -lh build/app/outputs/flutter-apk/app-release.apk
           "$ANDROID_HOME/build-tools/36.0.0/apksigner" verify --print-certs build/app/outputs/flutter-apk/app-release.apk

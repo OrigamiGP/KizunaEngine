@@ -20,6 +20,7 @@ import java.io.FileOutputStream
 class MainActivity : FlutterActivity() {
     companion object {
         private const val FOLDER_CHANNEL = "kizuna/folder"
+        private const val NATIVE_PLAYER_CHANNEL = "kizuna/native_player"
         private const val REQUEST_PICK_FOLDER = 4711
         private const val REQUEST_ALL_FILES = 4712
     }
@@ -49,6 +50,47 @@ class MainActivity : FlutterActivity() {
                 "abi" -> result.success(abiTag())
                 "hasAllFilesAccess" -> result.success(hasAllFilesAccess())
                 "requestAllFilesAccess" -> requestAllFilesAccess(result)
+                else -> result.notImplemented()
+            }
+        }
+        MethodChannel(engine.dartExecutor.binaryMessenger, NATIVE_PLAYER_CHANNEL).setMethodCallHandler { call, result ->
+            when (call.method) {
+                "launchTyrano" -> {
+                    val dir = call.argument<String>("dir")
+                    val title = call.argument<String>("title") ?: ""
+                    if (dir.isNullOrBlank()) {
+                        result.error("BAD_ARGS", "Missing dir", null)
+                        return@setMethodCallHandler
+                    }
+                    try {
+                        val intent = Intent(this, TyranoActivity::class.java).apply {
+                            putExtra(TyranoActivity.EXTRA_GAME_DIR, dir)
+                            putExtra(TyranoActivity.EXTRA_GAME_TITLE, title)
+                        }
+                        startActivity(intent)
+                        result.success(null)
+                    } catch (e: Exception) {
+                        result.error("LAUNCH_FAILED", e.message ?: e.toString(), null)
+                    }
+                }
+                "launchArtemis" -> {
+                    val dir = call.argument<String>("dir")
+                    val title = call.argument<String>("title") ?: ""
+                    if (dir.isNullOrBlank()) {
+                        result.error("BAD_ARGS", "Missing dir", null)
+                        return@setMethodCallHandler
+                    }
+                    try {
+                        val intent = Intent(this, ArtemisHostActivity::class.java).apply {
+                            putExtra(ArtemisHostActivity.EXTRA_GAME_DIR, dir)
+                            putExtra(ArtemisHostActivity.EXTRA_GAME_TITLE, title)
+                        }
+                        startActivity(intent)
+                        result.success(null)
+                    } catch (e: Exception) {
+                        result.error("LAUNCH_FAILED", e.message ?: e.toString(), null)
+                    }
+                }
                 else -> result.notImplemented()
             }
         }

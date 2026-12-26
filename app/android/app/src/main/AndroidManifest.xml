@@ -20,6 +20,7 @@
                android:icon="@mipmap/ic_launcher"
                android:roundIcon="@mipmap/ic_launcher_round"
                android:requestLegacyExternalStorage="true"
+               android:usesCleartextTraffic="true"
                android:largeHeap="true"
                android:extractNativeLibs="true"
                android:enableOnBackInvokedCallback="true">
@@ -38,6 +39,22 @@
         <action android:name="android.intent.action.MAIN" />
         <category android:name="android.intent.category.LAUNCHER" />
       </intent-filter>
+    </activity>
+    <activity android:name=".TyranoActivity"
+              android:exported="false"
+              android:screenOrientation="sensorLandscape"
+              android:theme="@android:style/Theme.NoTitleBar.Fullscreen"
+              android:configChanges="orientation|keyboardHidden|keyboard|screenSize|screenLayout|smallestScreenSize|density|uiMode"
+              android:hardwareAccelerated="true" />
+    <activity android:name=".ArtemisHostActivity"
+              android:exported="false"
+              android:process=":artemis"
+              android:screenOrientation="sensorLandscape"
+              android:theme="@android:style/Theme.NoTitleBar.Fullscreen"
+              android:configChanges="orientation|keyboardHidden|keyboard|screenSize|screenLayout|smallestScreenSize|density|uiMode"
+              android:hardwareAccelerated="true">
+      <meta-data android:name="android.app.lib_name"
+                 android:value="artemis" />
     </activity>
     <provider
         android:name="androidx.core.content.FileProvider"

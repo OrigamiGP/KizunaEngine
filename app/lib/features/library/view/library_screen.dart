@@ -1,6 +1,7 @@
 import 'dart:async';
 
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 import 'package:kizuna_engine/l10n/app_localizations.dart';
@@ -38,6 +39,9 @@ class LibraryScreen extends ConsumerStatefulWidget {
 }
 
 class _LibraryScreenState extends ConsumerState<LibraryScreen> {
+  static const MethodChannel _nativePlayerChannel =
+      MethodChannel('kizuna/native_player');
+
   /// 搜索条占用的高度（含上下留白）。
   ///
   /// 折叠判定与 SliverPersistentHeader 的 maxExtent 必须用同一个值，
@@ -157,6 +161,33 @@ class _LibraryScreenState extends ConsumerState<LibraryScreen> {
     // 只写设置：LibraryNotifier.build 里 watch 了 gameRootProvider，
     // 根目录一变它自己就会重扫。这里再 invalidate 一次只会多扫一遍。
     await ref.read(appSettingsProvider.notifier).setGameRoot(value);
+  }
+
+  Future<void> _openGame(ScanEntry entry) async {
+    if (entry.brandId == 'tyrano' || entry.brandId == 'artemis') {
+      final method =
+          entry.brandId == 'tyrano' ? 'launchTyrano' : 'launchArtemis';
+      try {
+        await _nativePlayerChannel.invokeMethod<void>(
+          method,
+          <String, Object>{
+            'dir': entry.directory,
+            'title': entry.name,
+          },
+        );
+      } catch (error) {
+        if (mounted) {
+          ScaffoldMessenger.of(context).showSnackBar(
+            SnackBar(content: Text('启动失败: $error')),
+          );
+        }
+      }
+      return;
+    }
+    context.push(
+      '/player/${Uri.encodeComponent(entry.directory)}',
+      extra: entry,
+    );
   }
 
   @override
@@ -396,12 +427,7 @@ class _LibraryScreenState extends ConsumerState<LibraryScreen> {
                       padding: const EdgeInsets.only(bottom: 12),
                       child: GameCard(
                         entry: entry,
-                        onTap: () {
-                          context.push(
-                            '/player/${Uri.encodeComponent(entry.directory)}',
-                            extra: entry,
-                          );
-                        },
+                        onTap: () => unawaited(_openGame(entry)),
                       ),
                     ),
                   );

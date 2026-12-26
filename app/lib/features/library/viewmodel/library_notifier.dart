@@ -1,6 +1,8 @@
 import 'dart:async';
+import 'dart:io';
 
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:path/path.dart' as p;
 
 import '../../../core/bridge/engine_bridge.dart';
 import '../../../core/settings/settings_snapshot.dart';
@@ -39,7 +41,119 @@ class LibraryNotifier extends AsyncNotifier<List<ScanEntry>> {
       return const <ScanEntry>[];
     }
     final bridge = await ref.watch(libraryEngineProvider.future);
-    return bridge.scan(root);
+    final goEntries = await bridge.scan(root);
+    final extras = await _scanNativeHostGames(root, goEntries);
+    if (extras.isEmpty) {
+      return goEntries;
+    }
+    return <ScanEntry>[...goEntries, ...extras];
+  }
+
+  /// 补充扫描由 Android 原生宿主直接运行的游戏（TyranoScript / Artemis）。
+  Future<List<ScanEntry>> _scanNativeHostGames(
+    String rootPath,
+    List<ScanEntry> existing,
+  ) async {
+    final rootDir = Directory(rootPath);
+    if (!await rootDir.exists()) {
+      return const <ScanEntry>[];
+    }
+    final knownDirs = <String>{
+      for (final e in existing) p.normalize(e.directory),
+    };
+    final found = <ScanEntry>[];
+
+    Future<void> inspect(Directory dir, int depth) async {
+      final norm = p.normalize(dir.path);
+      if (knownDirs.contains(norm)) {
+        return;
+      }
+      final entry = await _detectNativeHostDir(dir);
+      if (entry != null) {
+        knownDirs.add(norm);
+        found.add(entry);
+        return;
+      }
+      if (depth >= 2) {
+        return;
+      }
+      try {
+        await for (final entity in dir.list(followLinks: false)) {
+          if (entity is Directory) {
+            final base = p.basename(entity.path);
+            if (base.startsWith('.')) {
+              continue;
+            }
+            await inspect(entity, depth + 1);
+          }
+        }
+      } catch (_) {
+        // 忽略无权限或不可读子目录。
+      }
+    }
+
+    await inspect(rootDir, 0);
+    found.sort((a, b) => a.name.toLowerCase().compareTo(b.name.toLowerCase()));
+    return found;
+  }
+
+  Future<ScanEntry?> _detectNativeHostDir(Directory dir) async {
+    final dirPath = dir.path;
+    final dirName = p.basename(dirPath);
+
+    // 1) TyranoScript: index.html + tyrano/
+    final indexFile = File(p.join(dirPath, 'index.html'));
+    final tyranoDir = Directory(p.join(dirPath, 'tyrano'));
+    if (await indexFile.exists() && await tyranoDir.exists()) {
+      final cover = await _findCover(dirPath);
+      return (
+        brandId: 'tyrano',
+        brandName: 'TyranoScript',
+        name: dirName,
+        directory: dirPath,
+        dataDirectory: dirPath,
+        coverPath: cover,
+        extraDirs: const <String>[],
+        scriptPath: indexFile.path,
+        hasScript: true,
+      );
+    }
+
+    // 2) Artemis Engine: root.pfs (or *.pfs)
+    final rootPfs = File(p.join(dirPath, 'root.pfs'));
+    if (await rootPfs.exists()) {
+      final cover = await _findCover(dirPath);
+      return (
+        brandId: 'artemis',
+        brandName: 'Artemis',
+        name: dirName,
+        directory: dirPath,
+        dataDirectory: dirPath,
+        coverPath: cover,
+        extraDirs: const <String>[],
+        scriptPath: rootPfs.path,
+        hasScript: true,
+      );
+    }
+
+    return null;
+  }
+
+  Future<String> _findCover(String dirPath) async {
+    for (final name in const <String>[
+      'cover.png',
+      'cover.jpg',
+      'cover.jpeg',
+      'cover.webp',
+      '封面.png',
+      '封面.jpg',
+    ]) {
+      final f = File(p.join(dirPath, name));
+      if (await f.exists()) {
+        return f.path;
+      }
+    }
+    return '';
   }
 
   /// 重新扫描。
