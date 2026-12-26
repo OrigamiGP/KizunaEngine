@@ -4,6 +4,7 @@ import android.annotation.SuppressLint
 import android.app.Activity
 import android.app.AlertDialog
 import android.content.pm.ActivityInfo
+import android.content.res.AssetManager
 import android.graphics.Color
 import android.os.Build
 import android.os.Bundle
@@ -47,6 +48,9 @@ class TyranoActivity : Activity() {
         const val EXTRA_GAME_DIR = "kizuna.tyrano.game_dir"
         const val EXTRA_GAME_TITLE = "kizuna.tyrano.game_title"
         private const val BRIDGE_SCRIPT_PATH = "/__kizuna_bridge.js"
+        private const val KIZUNA_FONT_PATH = "/__kizuna_font.ttf"
+        private const val KIZUNA_FONT_ASSET = "flutter_assets/assets/fonts/KizunaVN.ttf"
+        private const val KIZUNA_FONT_STYLE = "<style>@font-face{font-family:'KizunaVN';src:url('/__kizuna_font.ttf') format('truetype');font-display:swap;}body,.tyrano_base,.message_inner,.message_outer,.chara_name_area,.glink_button,.button_menu,.menu_item,.log_body,.save_list_item_text{font-family:'KizunaVN',sans-serif !important;}</style>\n"
         private val BRIDGE_JS = """
 (function() {
   if (!window.KizunaStorage) return;
@@ -130,7 +134,7 @@ class TyranoActivity : Activity() {
         }
 
         val saveDir = File(gameDir, "savedata").apply { mkdirs() }
-        val http = LocalGameHttpServer(gameDir)
+        val http = LocalGameHttpServer(gameDir, assets)
         try {
             http.start()
         } catch (e: Exception) {
@@ -302,7 +306,10 @@ class TyranoActivity : Activity() {
         }
     }
 
-    private class LocalGameHttpServer(private val rootDir: File) {
+    private class LocalGameHttpServer(
+        private val rootDir: File,
+        private val assetManager: AssetManager,
+    ) {
         private val canonicalRoot: String = rootDir.canonicalPath
         private var socket: ServerSocket? = null
         private val pool: ExecutorService = Executors.newCachedThreadPool()
@@ -372,6 +379,16 @@ class TyranoActivity : Activity() {
                     return
                 }
 
+                if (rawPath == KIZUNA_FONT_PATH) {
+                    try {
+                        val bytes = assetManager.open(KIZUNA_FONT_ASSET).use { it.readBytes() }
+                        sendSimple(out, 200, "OK", if (method == "HEAD") ByteArray(0) else bytes, "font/ttf", bytes.size)
+                    } catch (_: Exception) {
+                        sendSimple(out, 404, "Not Found", ByteArray(0), "text/plain")
+                    }
+                    return
+                }
+
                 val decoded = try {
                     URLDecoder.decode(rawPath, "UTF-8")
                 } catch (_: Exception) {
@@ -394,10 +411,10 @@ class TyranoActivity : Activity() {
                     return
                 }
 
-                // Inject KizunaStorage bridge right before </head> of index.html
+                // Inject unified KizunaVN font style & KizunaStorage bridge right before </head> of index.html
                 if (rel.equals("index.html", ignoreCase = true)) {
                     val html = file.readText(Charsets.UTF_8)
-                    val tag = "<script src=\"$BRIDGE_SCRIPT_PATH\"></script>\n"
+                    val tag = "$KIZUNA_FONT_STYLE<script src=\"$BRIDGE_SCRIPT_PATH\"></script>\n"
                     val injected = when {
                         html.contains("</head>", ignoreCase = true) -> {
                             val idx = html.indexOf("</head>", ignoreCase = true)
