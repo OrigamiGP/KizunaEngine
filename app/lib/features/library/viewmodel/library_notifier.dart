@@ -41,12 +41,21 @@ class LibraryNotifier extends AsyncNotifier<List<ScanEntry>> {
       return const <ScanEntry>[];
     }
     final bridge = await ref.watch(libraryEngineProvider.future);
+    final nativeEntries = await _scanNativeHostGames(root, const <ScanEntry>[]);
+    final nativeDirs = <String>{
+      for (final e in nativeEntries) p.normalize(e.directory),
+    };
     final goEntries = await bridge.scan(root);
-    final extras = await _scanNativeHostGames(root, goEntries);
-    if (extras.isEmpty) {
-      return goEntries;
+    final filteredGo = <ScanEntry>[
+      for (final e in goEntries)
+        if (!nativeDirs.contains(p.normalize(e.directory))) e,
+    ];
+    if (nativeEntries.isEmpty) {
+      return filteredGo;
     }
-    return <ScanEntry>[...goEntries, ...extras];
+    final merged = <ScanEntry>[...filteredGo, ...nativeEntries];
+    merged.sort((a, b) => a.name.toLowerCase().compareTo(b.name.toLowerCase()));
+    return merged;
   }
 
   /// 补充扫描由 Android 原生宿主直接运行的游戏（TyranoScript / Artemis）。

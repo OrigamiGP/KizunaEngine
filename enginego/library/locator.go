@@ -195,7 +195,18 @@ func hasKiriKiriDataArchive(directory string) bool {
 // isKrkrDirectory 识别 KiriKiri 的数据目录：任意 *.xp3，或 start.tjs /
 // first.ks / scenario/*.ks 这类散装脚本。规则与 enginec 的 krkr::detect 对齐，
 // 避免库扫描显示的 brand 与真正打开时的识别结果不同。
+func isTyranoDirectory(directory string) bool {
+	check := func(d string) bool {
+		return core.FileExists(filepath.Join(d, "index.html")) &&
+			core.DirExists(filepath.Join(d, "tyrano"))
+	}
+	return check(directory) || check(filepath.Dir(directory))
+}
+
 func isKrkrDirectory(directory string) bool {
+	if isTyranoDirectory(directory) {
+		return false
+	}
 	if hasXP3(directory) {
 		return true
 	}
@@ -238,6 +249,9 @@ func hasKrkrScriptName(name string) bool {
 // hasScenarioScript 检查 scenario/ 子目录里是否有 .ks。目录名按大小写不敏感
 // 匹配：解包出来的移植版常见 "Scenario" 这一层大小写差异。
 func hasScenarioScript(directory string) bool {
+	if isTyranoDirectory(directory) {
+		return false
+	}
 	entries, err := os.ReadDir(directory)
 	if err != nil {
 		return false
