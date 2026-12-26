@@ -10,7 +10,7 @@ import '../../settings/viewmodel/settings_notifier.dart';
 
 /// 当前游戏根目录的只读派生值。
 ///
-/// 以前这里是个 Notifier<String>，`build()` 里 watch 设置、`set()` 里再写回
+/// 以前这里是个 `Notifier<String>`，`build()` 里 watch 设置、`set()` 里再写回
 /// 设置——两个 provider 互为源，谁先刷新取决于调用顺序，很容易出现"界面已经
 /// 显示新目录、扫描还用旧值"的窗口。现在根目录只有一个来源（设置），
 /// 这里只做投影，写入统一走 `SettingsNotifier.setGameRoot`。
