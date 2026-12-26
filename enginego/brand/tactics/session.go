@@ -1411,12 +1411,12 @@ func (s *Session) handleGameplayClick(px, py int) (core.Step, error) {
 	}
 	// Right-side native icons on mes_chip (x=748..796, y=444..582)
 	if s.showMessageFrame && s.msgVisible {
-		if rect{x: 748, y: 444, w: 48, h: 28}.contains(px, py) {
+		if (rect{x: 748, y: 444, w: 48, h: 28}).contains(px, py) {
 			s.hideMsgBox = true
 			s.dirty = true
 			return s.step, nil
 		}
-		if rect{x: 748, y: 474, w: 48, h: 26}.contains(px, py) {
+		if (rect{x: 748, y: 474, w: 48, h: 26}).contains(px, py) {
 			// Replay last voice
 			if s.lastVoice != "" {
 				s.audioQueue = append(s.audioQueue, core.AudioEvent{
@@ -1428,7 +1428,7 @@ func (s *Session) handleGameplayClick(px, py int) (core.Step, error) {
 			}
 			return s.step, nil
 		}
-		if rect{x: 748, y: 530, w: 48, h: 52}.contains(px, py) {
+		if (rect{x: 748, y: 530, w: 48, h: 52}).contains(px, py) {
 			// Open native system menu (Save/Load/Title)
 			s.uiPrev = uiNone
 			s.ui = uiSystem
@@ -1441,21 +1441,21 @@ func (s *Session) handleGameplayClick(px, py int) (core.Step, error) {
 
 func (s *Session) handleSlotClick(px, py int) (core.Step, error) {
 	// Page buttons at bottom: Prev / Next / Return
-	if rect{x: 196, y: 552, w: 120, h: 36}.contains(px, py) {
+	if (rect{x: 196, y: 552, w: 120, h: 36}).contains(px, py) {
 		if s.slotPage > 0 {
 			s.slotPage--
 			s.dirty = true
 		}
 		return s.step, nil
 	}
-	if rect{x: 340, y: 552, w: 120, h: 36}.contains(px, py) {
+	if (rect{x: 340, y: 552, w: 120, h: 36}).contains(px, py) {
 		if s.slotPage < slotPages-1 {
 			s.slotPage++
 			s.dirty = true
 		}
 		return s.step, nil
 	}
-	if rect{x: 618, y: 552, w: 136, h: 36}.contains(px, py) {
+	if (rect{x: 618, y: 552, w: 136, h: 36}).contains(px, py) {
 		return s.handleCancel()
 	}
 	// 10 rows inside central dark box (x=196..756, y=54..544)
@@ -1521,21 +1521,21 @@ func (s *Session) handleCGGridClick(px, py int) (core.Step, error) {
 	if maxPage < 1 {
 		maxPage = 1
 	}
-	if rect{x: 40, y: 544, w: 120, h: 38}.contains(px, py) {
+	if (rect{x: 40, y: 544, w: 120, h: 38}).contains(px, py) {
 		if s.cgPage > 0 {
 			s.cgPage--
 			s.dirty = true
 		}
 		return s.step, nil
 	}
-	if rect{x: 180, y: 544, w: 120, h: 38}.contains(px, py) {
+	if (rect{x: 180, y: 544, w: 120, h: 38}).contains(px, py) {
 		if s.cgPage < maxPage-1 {
 			s.cgPage++
 			s.dirty = true
 		}
 		return s.step, nil
 	}
-	if rect{x: 640, y: 544, w: 120, h: 38}.contains(px, py) {
+	if (rect{x: 640, y: 544, w: 120, h: 38}).contains(px, py) {
 		s.ui = uiTitle
 		s.step = core.StepAwaitTitle
 		s.dirty = true
@@ -1580,21 +1580,21 @@ func (s *Session) handleReplayClick(px, py int) (core.Step, error) {
 	if maxPage < 1 {
 		maxPage = 1
 	}
-	if rect{x: 40, y: 544, w: 120, h: 38}.contains(px, py) {
+	if (rect{x: 40, y: 544, w: 120, h: 38}).contains(px, py) {
 		if s.replayPage > 0 {
 			s.replayPage--
 			s.dirty = true
 		}
 		return s.step, nil
 	}
-	if rect{x: 180, y: 544, w: 120, h: 38}.contains(px, py) {
+	if (rect{x: 180, y: 544, w: 120, h: 38}).contains(px, py) {
 		if s.replayPage < maxPage-1 {
 			s.replayPage++
 			s.dirty = true
 		}
 		return s.step, nil
 	}
-	if rect{x: 640, y: 544, w: 120, h: 38}.contains(px, py) {
+	if (rect{x: 640, y: 544, w: 120, h: 38}).contains(px, py) {
 		s.ui = uiTitle
 		s.step = core.StepAwaitTitle
 		s.dirty = true
@@ -1617,13 +1617,13 @@ func (s *Session) handleReplayClick(px, py int) (core.Step, error) {
 }
 
 func (s *Session) handleMusicClick(px, py int) (core.Step, error) {
-	if rect{x: 640, y: 540, w: 120, h: 40}.contains(px, py) {
+	if (rect{x: 640, y: 540, w: 120, h: 40}).contains(px, py) {
 		s.ui = uiTitle
 		s.step = core.StepAwaitTitle
 		s.dirty = true
 		return s.step, nil
 	}
-	if rect{x: 480, y: 540, w: 140, h: 40}.contains(px, py) {
+	if (rect{x: 480, y: 540, w: 140, h: 40}).contains(px, py) {
 		s.stopBGM()
 		s.musicPlayingIdx = -1
 		s.dirty = true
