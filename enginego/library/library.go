@@ -168,6 +168,26 @@ func describeDirectory(directory string) (GameEntry, bool) {
 	}
 	data, ok := FindDataDirectory(directory)
 	if !ok {
+		// Auto-discover any Go brand registered via core.Register(...) so new
+		// brand drivers appear in the library automatically without hardcoding.
+		for _, sub := range descend(directory) {
+			if b, matched := core.Detect(sub); matched {
+				weight := Measure(sub)
+				if weight < minimumWeight {
+					weight = minimumWeight + 1
+				}
+				return GameEntry{
+					BrandID:       b.ID(),
+					BrandName:     b.Name(),
+					Name:          name,
+					Directory:     directory,
+					DataDirectory: sub,
+					CoverPath:     FindCover(sub),
+					Weight:        weight,
+					HasScript:     true,
+				}, true
+			}
+		}
 		core.Logf("library: '%s' has no script, archive or cg.dat", name)
 		return GameEntry{}, false
 	}
@@ -272,7 +292,15 @@ func CompanionDataDirs(root, primary string) []string {
 // 的锚点存在）才跳过解包，避免残留的半成品解包目录把镜像挡掉。
 func HasPlayableData(root string) bool {
 	data, ok := FindDataDirectory(root)
-	if !ok || Measure(data) <= 0 {
+	if !ok {
+		for _, sub := range descend(root) {
+			if _, matched := core.Detect(sub); matched {
+				return true
+			}
+		}
+		return false
+	}
+	if Measure(data) <= 0 {
 		return false
 	}
 	if core.FileExists(FindScript(data)) {
