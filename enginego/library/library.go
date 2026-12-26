@@ -24,6 +24,7 @@ const (
 	KindOverdose
 	KindBlackPackage
 	KindTmrHiro
+	KindFlyingShine
 	KindKrkr
 )
 
@@ -45,6 +46,8 @@ func (k EngineKind) BrandID() string {
 		return "blackpackage"
 	case KindTmrHiro:
 		return "tmrhiro"
+	case KindFlyingShine:
+		return "flyingshine"
 	case KindKrkr:
 		return "krkr"
 	default:
@@ -70,6 +73,8 @@ func (k EngineKind) BrandName() string {
 		return "BLACKPACKAGE (FFA SYSTEM)"
 	case KindTmrHiro:
 		return "TMR-Hiro ADV System"
+	case KindFlyingShine:
+		return "FlyingShine (DSF)"
 	case KindKrkr:
 		return "KiriKiri"
 	default:
@@ -180,7 +185,7 @@ func describeDirectory(directory string) (GameEntry, bool) {
 	}
 	// Over-Dose 的数据目录只有若干 .arc + yui.exe，脚本锚点在归档内，
 	// FindScript 找不到散装脚本；它和 Emon 一样按 kind 直接放行。
-	if weight < minimumWeight && kind != KindEmon && kind != KindOverdose && kind != KindBlackPackage && kind != KindKrkr && kind != KindTmrHiro && !core.FileExists(FindScript(data)) {
+	if weight < minimumWeight && kind != KindEmon && kind != KindOverdose && kind != KindBlackPackage && kind != KindKrkr && kind != KindTmrHiro && kind != KindFlyingShine && !core.FileExists(FindScript(data)) {
 		return GameEntry{}, false
 	}
 	if data != directory {
@@ -207,7 +212,7 @@ func describeDirectory(directory string) (GameEntry, bool) {
 		Weight:        weight,
 	}
 	entry.ScriptPath = scriptPath(kind, data)
-	entry.HasScript = kind == KindTmrHiro || kind == KindLegacy || kind == KindGothic || kind == KindTj2 || kind == KindBdt || kind == KindEmon || kind == KindOverdose || kind == KindBlackPackage || kind == KindKrkr || core.FileExists(entry.ScriptPath)
+	entry.HasScript = kind == KindTmrHiro || kind == KindLegacy || kind == KindGothic || kind == KindTj2 || kind == KindBdt || kind == KindEmon || kind == KindOverdose || kind == KindBlackPackage || kind == KindFlyingShine || kind == KindKrkr || core.FileExists(entry.ScriptPath)
 	return entry, true
 }
 
@@ -472,6 +477,9 @@ func matchKind(data string) EngineKind {
 	// TMR-Hiro：srp.pac 是剧本归档，mus/se/vic 至少一个资源归档才认。
 	// 它的归档没有魔数，只能靠这组文件名；放在最前面是因为 srp.pac 不会
 	// 与其它引擎的锚点撞名，先判不会误伤。
+	if hasFile(data, "script.pd") && hasFile(data, "cg.pd") {
+		return KindFlyingShine
+	}
 	if hasTmrHiroAnchors(data) {
 		return KindTmrHiro
 	}
@@ -538,6 +546,8 @@ func scriptPath(kind EngineKind, data string) string {
 	case KindTmrHiro:
 		// 剧本在 srp.pac 里，这里同样只用于界面显示。
 		return filepath.Join(data, "srp.pac")
+	case KindFlyingShine:
+		return filepath.Join(data, "script.pd")
 	case KindKrkr:
 		// 真正的入口在 data.xp3 内部，扫描阶段读不到；这里给 KAG 约定的入口名，
 		// 和 krkr::detect 返回的 storage name 一致（相对数据根，'/' 分隔）。

@@ -22,9 +22,9 @@ var archiveSuffixes = []string{".bsa", ".snn"}
 
 // dataAnchors 是逐字 FileExists 匹配的表；data.xp3 的后缀/大小写变体由
 // isKrkrDirectory 统一处理，所以只把字面量放进 primaryAnchors（EqualFold 匹配）。
-var dataAnchors = []string{"cg.dat", "bsxx.dat", "bsx.dat", "bss.dat", "SCNFILE.PFT", "scnfile.pft", "MAINCON.SCS", "maincon.scs", "SCENE.PFT", "scene.pft", "scene00.bdt", "emecfg.ecf", "X0WIN.DAT", "X0WIN.LST", "x0win.dat", "x0win.lst", "srp.pac", "SRP.PAC"}
+var dataAnchors = []string{"cg.dat", "bsxx.dat", "bsx.dat", "bss.dat", "SCNFILE.PFT", "scnfile.pft", "MAINCON.SCS", "maincon.scs", "SCENE.PFT", "scene.pft", "scene00.bdt", "emecfg.ecf", "X0WIN.DAT", "X0WIN.LST", "x0win.dat", "x0win.lst", "srp.pac", "SRP.PAC", "script.pd", "SCRIPT.PD"}
 
-var primaryAnchors = []string{"SCENE.PFT", "SCNFILE.PFT", "MAINCON.SCS", "cg.dat", "bsxx.dat", "bsx.dat", "bss.dat", "scene00.bdt", "emecfg.ecf", "X0WIN.DAT", "x0win.dat", "data.xp3", "srp.pac", "SRP.PAC"}
+var primaryAnchors = []string{"SCENE.PFT", "SCNFILE.PFT", "MAINCON.SCS", "cg.dat", "bsxx.dat", "bsx.dat", "bss.dat", "scene00.bdt", "emecfg.ecf", "X0WIN.DAT", "x0win.dat", "data.xp3", "srp.pac", "SRP.PAC", "script.pd", "SCRIPT.PD"}
 
 var configurationPatterns = []string{"*.cfg", "*.cfg.txt"}
 
