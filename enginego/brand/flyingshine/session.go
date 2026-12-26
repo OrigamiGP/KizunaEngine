@@ -26,7 +26,9 @@ import (
 const (
 	screenWidth  = 640
 	screenHeight = 480
-	slotCount    = 20
+	slotPages    = 10
+	slotsPerPage = 10
+	slotCount    = slotPages * slotsPerPage // 100 native slots (10 pages x 10 rows)
 )
 
 type uiMode int
@@ -34,10 +36,14 @@ type uiMode int
 const (
 	uiNone uiMode = iota
 	uiTitle
+	uiSave
+	uiLoad
+	uiSystem
+	uiOmake
 	uiCGGrid
 	uiCGView
 	uiReplay
-	uiPause
+	uiMusic
 )
 
 type layerState struct {
@@ -55,10 +61,18 @@ func (r rect) contains(px, py int) bool {
 	return px >= r.x && py >= r.y && px < r.x+r.w && py < r.y+r.h
 }
 
-type uiButton struct {
-	key   string
-	label string
-	r     rect
+type nativeButton struct {
+	key      string
+	img      string
+	frames   int
+	fallback string
+	r        rect
+}
+
+type cgGroupEntry struct {
+	base     string
+	thumbImg string
+	variants []string
 }
 
 type saveData struct {
@@ -95,7 +109,9 @@ type Session struct {
 	scripts     map[string]*scriptFile
 	vars        map[string]int32
 	cgList      []string
+	cgGroups    []cgGroupEntry
 	replays     []replayScene
+	bgmNames    []string
 	allUnlocked bool
 	unlockedCG  map[string]bool
 
@@ -130,14 +146,19 @@ type Session struct {
 	audioQueue   []core.AudioEvent
 	audioMatPath map[string]string
 
-	// UI state
+	// Native UI state
 	ui            uiMode
 	uiReturn      uiMode
+	savePage      int
 	cgPage        int
-	cgIndex       int
+	cgGroupIdx    int
+	cgVarIdx      int
 	replayPage    int
-	titleButtons  []uiButton
-	pauseButtons  []uiButton
+	musicPlaying  int // -1 = stopped, 0..10 = bgm index
+	hoverX        int
+	hoverY        int
+	titleButtons  []nativeButton
+	omakeButtons  []nativeButton
 	hostReq       string
 	hostReqSerial uint32
 
@@ -153,6 +174,9 @@ func New() *Session {
 		thumbCache:   make(map[string]*image.RGBA),
 		audioMatPath: make(map[string]string),
 		frame:        image.NewRGBA(image.Rect(0, 0, screenWidth, screenHeight)),
+		musicPlaying: -1,
+		hoverX:       -1,
+		hoverY:       -1,
 		dirty:        true,
 	}
 }
@@ -199,9 +223,7 @@ func (s *Session) OpenExtras(dir string, extraDirs []string, cacheDir string) (c
 			}
 		}
 	}
-	// Reverse or sort cgList so cy0001 appears first
 	sort.Strings(s.cgList)
-	// Filter to CGs actually present in cg.pd
 	filtered := make([]string, 0, len(s.cgList))
 	seenCG := make(map[string]bool)
 	for _, nm := range s.cgList {
@@ -215,6 +237,17 @@ func (s *Session) OpenExtras(dir string, extraDirs []string, cacheDir string) (c
 		}
 	}
 	s.cgList = filtered
+	s.buildCGGroups()
+
+	// Discover BGM tracks in sorted order (bgm01 .. bgm11)
+	if s.bgmArc != nil {
+		var stems []string
+		for _, nm := range s.bgmArc.Names() {
+			stems = append(stems, strings.TrimSuffix(nm, filepath.Ext(nm)))
+		}
+		sort.Strings(stems)
+		s.bgmNames = stems
+	}
 
 	// Parse all scripts in script.pd
 	for _, nm := range s.scriptArc.Names() {
@@ -233,30 +266,83 @@ func (s *Session) OpenExtras(dir string, extraDirs []string, cacheDir string) (c
 		s.replays = parseReplayScenes(zk, snNames)
 	}
 
-	// If omake.dat exists, treat full CG & replay gallery as unlocked.
 	if core.FileExists(filepath.Join(dir, "omake.dat")) {
 		s.allUnlocked = true
 	}
 
-	s.initButtons()
+	s.initNativeButtons()
 	return s.Info(), nil
 }
 
-func (s *Session) initButtons() {
-	s.titleButtons = []uiButton{
-		{key: "start", label: "开始游戏", r: rect{430, 195, 180, 40}},
-		{key: "load", label: "读取存档", r: rect{430, 245, 180, 40}},
-		{key: "cg", label: fmt.Sprintf("CG 鉴赏 (%d)", len(s.cgList)), r: rect{430, 295, 180, 40}},
-		{key: "replay", label: fmt.Sprintf("场景回想 (%d)", len(s.replays)), r: rect{430, 345, 180, 40}},
-		{key: "quit", label: "退出游戏", r: rect{430, 395, 180, 40}},
+// buildCGGroups groups CG variants (e.g. cy0001 + cy0001a) under their base
+// native thumbnail `s<base>.png` (64 groups = 4 pages x 16 thumbnails).
+func (s *Session) buildCGGroups() {
+	groupsByBase := make(map[string]*cgGroupEntry)
+	var order []string
+	for _, nm := range s.cgList {
+		base := cgBaseStem(nm)
+		g, ok := groupsByBase[base]
+		if !ok {
+			thumb := ""
+			if _, _, hasThumb := s.cgArc.Read("s" + base); hasThumb {
+				thumb = "s" + base
+			}
+			g = &cgGroupEntry{base: base, thumbImg: thumb}
+			groupsByBase[base] = g
+			order = append(order, base)
+		}
+		g.variants = append(g.variants, nm)
 	}
-	s.pauseButtons = []uiButton{
-		{key: "save", label: "保存存档", r: rect{210, 95, 220, 42}},
-		{key: "load", label: "读取存档", r: rect{210, 147, 220, 42}},
-		{key: "cg", label: "CG 鉴赏", r: rect{210, 199, 220, 42}},
-		{key: "replay", label: "场景回想", r: rect{210, 251, 220, 42}},
-		{key: "title", label: "返回标题", r: rect{210, 303, 220, 42}},
-		{key: "resume", label: "继续游戏", r: rect{210, 355, 220, 42}},
+	sort.Strings(order)
+	s.cgGroups = make([]cgGroupEntry, 0, len(order))
+	for _, b := range order {
+		s.cgGroups = append(s.cgGroups, *groupsByBase[b])
+	}
+}
+
+func cgBaseStem(name string) string {
+	// e.g. cy0053a -> cy0053, ck0012b -> ck0012, ce0002a -> ce0002
+	low := strings.ToLower(name)
+	if len(low) > 1 {
+		last := low[len(low)-1]
+		prev := low[len(low)-2]
+		if last >= 'a' && last <= 'z' && prev >= '0' && prev <= '9' {
+			return low[:len(low)-1]
+		}
+	}
+	return low
+}
+
+func (s *Session) initNativeButtons() {
+	// Native title buttons from yumi.exe (x=430, y=240+i*32, 160x32, 3-frame strips x0001..x0006)
+	s.titleButtons = []nativeButton{
+		{key: "start", img: "x0001", frames: 3, fallback: "开始游戏", r: rect{430, 240, 160, 32}},
+		{key: "load", img: "x0002", frames: 3, fallback: "读取存档", r: rect{430, 272, 160, 32}},
+		{key: "config", img: "x0004", frames: 3, fallback: "环境设置", r: rect{430, 304, 160, 32}},
+		{key: "omake", img: "x0005", frames: 3, fallback: "特典鉴赏", r: rect{430, 336, 160, 32}},
+		{key: "quit", img: "x0006", frames: 3, fallback: "退出游戏", r: rect{430, 368, 160, 32}},
+	}
+	// Native Omake screen buttons from yumi.exe (x0701..x0704)
+	s.omakeButtons = []nativeButton{
+		{key: "cg", img: "x0701", frames: 3, fallback: "CG 鉴赏", r: rect{192, 192, 256, 32}},
+		{key: "music", img: "x0702", frames: 3, fallback: "音乐鉴赏", r: rect{192, 224, 256, 32}},
+		{key: "replay", img: "x0703", frames: 3, fallback: "场景回想", r: rect{192, 256, 256, 32}},
+		{key: "back", img: "x0704", frames: 3, fallback: "返回", r: rect{520, 428, 64, 32}},
+	}
+}
+
+func (s *Session) systemButtons() []nativeButton {
+	retKey, retImg, retFallback := "title", "x0503", "返回标题"
+	if s.inReplay {
+		retKey, retImg, retFallback = "replay_back", "x0505", "返回场景回想"
+	}
+	return []nativeButton{
+		{key: "save", img: "", frames: 0, fallback: "セーブ  (保存存档)", r: rect{191, 100, 259, 35}},
+		{key: "load", img: "", frames: 0, fallback: "ロード  (读取存档)", r: rect{191, 140, 259, 35}},
+		{key: "resume", img: "x0502", frames: 3, fallback: "返回游戏", r: rect{191, 186, 259, 35}},
+		{key: "omake", img: "", frames: 0, fallback: "特典  (CG / 回想 / 音乐)", r: rect{191, 226, 259, 35}},
+		{key: retKey, img: retImg, frames: 3, fallback: retFallback, r: rect{191, 272, 259, 35}},
+		{key: "quit", img: "x0504", frames: 3, fallback: "退出游戏", r: rect{191, 312, 259, 35}},
 	}
 }
 
@@ -295,6 +381,7 @@ func (s *Session) Start(entry uint32) (core.Step, error) {
 
 func (s *Session) enterTitle() {
 	s.ui = uiTitle
+	s.uiReturn = uiTitle
 	s.inReplay = false
 	s.curText = ""
 	s.curSpeaker = ""
@@ -326,7 +413,7 @@ func (s *Session) startNewGame() (core.Step, error) {
 	s.vars["$REV01"] = 0
 	s.layers = [3]layerState{}
 	s.screenOn = true
-	s.stopAudio(3) // stop title BGM
+	s.stopAudio(3)
 	entry := "scr"
 	if _, ok := s.scripts["adstart"]; ok {
 		entry = "adstart"
@@ -385,6 +472,7 @@ func (s *Session) Run(budget uint32) (core.Step, error) {
 			}
 			if s.inReplay {
 				s.ui = uiReplay
+				s.uiReturn = uiOmake
 				s.step = core.StepAwaitInput
 				s.msgVisible = false
 				s.dirty = true
@@ -401,7 +489,6 @@ func (s *Session) Run(budget uint32) (core.Step, error) {
 			continue
 		}
 
-		// Variable assignment: $VAR = val
 		if strings.HasPrefix(trimmed, "$") || strings.HasPrefix(trimmed, "%") {
 			s.execAssign(trimmed)
 			continue
@@ -426,7 +513,6 @@ func (s *Session) Run(budget uint32) (core.Step, error) {
 				return s.step, nil
 			}
 		case "TS", "TWS", "TC", "INIT", "WCLOSE", "MVP", "MVS":
-			// Handled transparently / skipped cleanly on mobile.
 		case "GL":
 			if len(fields) >= 3 {
 				lid, _ := strconv.Atoi(fields[1])
@@ -500,12 +586,12 @@ func (s *Session) Run(budget uint32) (core.Step, error) {
 				ch, _ := strconv.Atoi(fields[1])
 				switch ch {
 				case 0:
-					s.stopAudio(4) // stopVoice
+					s.stopAudio(4)
 				case 1:
 					s.bgm = ""
-					s.stopAudio(3) // stopBgm
+					s.stopAudio(3)
 				default:
-					s.stopAudio(5) // stopSe
+					s.stopAudio(5)
 				}
 			}
 		case "RWVP":
@@ -513,7 +599,6 @@ func (s *Session) Run(budget uint32) (core.Step, error) {
 				s.playVoice(s.lastVoice)
 			}
 		case "WT":
-			// Brief wait capped for mobile responsiveness.
 			if len(fields) >= 2 {
 				ms, _ := strconv.Atoi(fields[1])
 				if ms > 600 {
@@ -548,6 +633,7 @@ func (s *Session) Run(budget uint32) (core.Step, error) {
 			} else {
 				if s.inReplay {
 					s.ui = uiReplay
+					s.uiReturn = uiOmake
 					s.step = core.StepAwaitInput
 					s.msgVisible = false
 					s.dirty = true
@@ -625,14 +711,13 @@ func (s *Session) Run(budget uint32) (core.Step, error) {
 					return s.step, nil
 				case "KAISOU":
 					s.ui = uiReplay
-					s.uiReturn = uiTitle
+					s.uiReturn = uiOmake
 					s.msgVisible = false
 					s.curText = ""
 					s.step = core.StepAwaitInput
 					s.dirty = true
 					return s.step, nil
 				case "SINARIO":
-					// Seamless linear progression through scr.dsf on mobile.
 				}
 			}
 		}
@@ -683,41 +768,47 @@ func (s *Session) Choose(index uint32) (core.Step, error) {
 }
 
 func (s *Session) Pointer(op uint32, x int32, y int32) (core.Step, error) {
-	// op: 3=tap, 4=rightClick
-	if op == 4 {
-		return s.handleBackOrMenu()
-	}
-	if op != 3 {
+	px, py := int(x), int(y)
+	if op == 0 { // hover
+		if s.ui != uiNone && (s.hoverX != px || s.hoverY != py) {
+			s.hoverX, s.hoverY = px, py
+			s.dirty = true
+		}
 		return s.step, nil
 	}
-	px, py := int(x), int(y)
+	if op == 4 { // rightClick
+		return s.handleBackOrMenu()
+	}
+	if op != 3 { // tap
+		return s.step, nil
+	}
+
 	switch s.ui {
 	case uiNone:
 		if s.step == core.StepAwaitInput {
 			return s.Advance()
 		}
-	case uiPause:
-		for _, b := range s.pauseButtons {
-			if b.r.contains(px, py) {
-				return s.handlePauseAction(b.key)
-			}
-		}
-		// Tapping outside pause panel resumes
-		s.ui = uiNone
-		s.dirty = true
-		return s.step, nil
+	case uiSystem:
+		return s.handleSystemTap(px, py)
+	case uiSave:
+		return s.handleSaveLoadTap(px, py, true)
+	case uiLoad:
+		return s.handleSaveLoadTap(px, py, false)
+	case uiOmake:
+		return s.handleOmakeTap(px, py)
 	case uiCGGrid:
 		return s.handleCGGridTap(px, py)
 	case uiCGView:
 		return s.handleCGViewTap(px, py)
 	case uiReplay:
 		return s.handleReplayTap(px, py)
+	case uiMusic:
+		return s.handleMusicTap(px, py)
 	}
 	return s.step, nil
 }
 
 func (s *Session) PressKey(code uint32) (core.Step, error) {
-	// ESC (27) / menu button from Flutter PlayerControls
 	if code == 27 || code == 0x1B || code == 1 {
 		return s.handleBackOrMenu()
 	}
@@ -725,24 +816,36 @@ func (s *Session) PressKey(code uint32) (core.Step, error) {
 }
 
 func (s *Session) Wheel(delta int32) (core.Step, error) {
-	if s.ui == uiCGGrid {
-		if delta > 0 {
-			s.cgPageNext()
-		} else if delta < 0 {
-			s.cgPagePrev()
+	switch s.ui {
+	case uiSave, uiLoad:
+		if delta > 0 && s.savePage+1 < slotPages {
+			s.savePage++
+			s.dirty = true
+		} else if delta < 0 && s.savePage > 0 {
+			s.savePage--
+			s.dirty = true
 		}
-	} else if s.ui == uiCGView && len(s.cgList) > 0 {
-		if delta > 0 {
-			s.cgIndex = (s.cgIndex + 1) % len(s.cgList)
-		} else if delta < 0 {
-			s.cgIndex = (s.cgIndex - 1 + len(s.cgList)) % len(s.cgList)
+	case uiCGGrid:
+		if delta > 0 && s.cgPage+1 < s.cgTotalPages() {
+			s.cgPage++
+			s.dirty = true
+		} else if delta < 0 && s.cgPage > 0 {
+			s.cgPage--
+			s.dirty = true
 		}
-		s.dirty = true
-	} else if s.ui == uiReplay {
+	case uiCGView:
 		if delta > 0 {
-			s.replayPageNext()
+			s.cgViewStep(1)
 		} else if delta < 0 {
-			s.replayPagePrev()
+			s.cgViewStep(-1)
+		}
+	case uiReplay:
+		if delta > 0 && s.replayPage+1 < s.replayTotalPages() {
+			s.replayPage++
+			s.dirty = true
+		} else if delta < 0 && s.replayPage > 0 {
+			s.replayPage--
+			s.dirty = true
 		}
 	}
 	return s.step, nil
@@ -751,47 +854,34 @@ func (s *Session) Wheel(delta int32) (core.Step, error) {
 func (s *Session) handleBackOrMenu() (core.Step, error) {
 	switch s.ui {
 	case uiNone:
-		s.ui = uiPause
+		s.ui = uiSystem
 		s.dirty = true
-	case uiPause:
+	case uiSystem:
 		s.ui = uiNone
 		s.dirty = true
-	case uiCGView:
-		s.ui = uiCGGrid
-		s.dirty = true
-	case uiCGGrid, uiReplay:
+	case uiSave, uiLoad:
 		if s.uiReturn == uiTitle {
 			s.enterTitle()
 		} else {
-			s.ui = uiNone
+			s.ui = uiSystem
 			s.dirty = true
 		}
-	}
-	return s.step, nil
-}
-
-func (s *Session) handlePauseAction(key string) (core.Step, error) {
-	switch key {
-	case "save":
-		s.ui = uiNone
-		s.dirty = true
-		s.emitHostRequest("save")
-	case "load":
-		s.ui = uiNone
-		s.dirty = true
-		s.emitHostRequest("load")
-	case "cg":
-		s.uiReturn = uiNone
+	case uiOmake:
+		if s.uiReturn == uiTitle {
+			s.enterTitle()
+		} else {
+			s.ui = uiSystem
+			s.dirty = true
+		}
+	case uiCGView:
 		s.ui = uiCGGrid
 		s.dirty = true
-	case "replay":
-		s.uiReturn = uiNone
-		s.ui = uiReplay
-		s.dirty = true
-	case "title":
-		s.enterTitle()
-	case "resume":
-		s.ui = uiNone
+	case uiCGGrid, uiReplay, uiMusic:
+		if s.ui == uiMusic && s.musicPlaying >= 0 {
+			s.musicPlaying = -1
+			s.stopAudio(3)
+		}
+		s.ui = uiOmake
 		s.dirty = true
 	}
 	return s.step, nil
@@ -802,7 +892,7 @@ func (s *Session) emitHostRequest(req string) {
 	s.hostReqSerial++
 }
 
-// TitleMenuExposer
+// TitleMenuExposer (native title screen x0000 + x0001..x0006)
 func (s *Session) TitleMenu() []core.TitleMenuItem {
 	if s.ui != uiTitle {
 		return nil
@@ -811,7 +901,7 @@ func (s *Session) TitleMenu() []core.TitleMenuItem {
 	for i, b := range s.titleButtons {
 		out[i] = core.TitleMenuItem{
 			Key:     b.key,
-			Label:   b.label,
+			Label:   b.fallback,
 			X:       int32(b.r.x),
 			Y:       int32(b.r.y),
 			Width:   uint32(b.r.w),
@@ -827,17 +917,18 @@ func (s *Session) SelectTitleItem(key string) (core.Step, error) {
 	case "start":
 		return s.startNewGame()
 	case "load":
-		s.emitHostRequest("load")
-		return s.step, nil
-	case "cg":
+		// Open NATIVE Load screen (x0300.png) instead of Flutter modal!
 		s.uiReturn = uiTitle
-		s.ui = uiCGGrid
+		s.ui = uiLoad
 		s.step = core.StepAwaitInput
 		s.dirty = true
 		return s.step, nil
-	case "replay":
+	case "config":
+		s.emitHostRequest("settings")
+		return s.step, nil
+	case "omake":
 		s.uiReturn = uiTitle
-		s.ui = uiReplay
+		s.ui = uiOmake
 		s.step = core.StepAwaitInput
 		s.dirty = true
 		return s.step, nil
@@ -848,60 +939,142 @@ func (s *Session) SelectTitleItem(key string) (core.Step, error) {
 	return s.step, nil
 }
 
-// CG Gallery & Replay navigation helpers
+func (s *Session) handleSystemTap(px, py int) (core.Step, error) {
+	for _, b := range s.systemButtons() {
+		if b.r.contains(px, py) {
+			switch b.key {
+			case "save":
+				s.uiReturn = uiSystem
+				s.ui = uiSave
+				s.dirty = true
+			case "load":
+				s.uiReturn = uiSystem
+				s.ui = uiLoad
+				s.dirty = true
+			case "resume":
+				s.ui = uiNone
+				s.dirty = true
+			case "omake":
+				s.uiReturn = uiSystem
+				s.ui = uiOmake
+				s.dirty = true
+			case "title":
+				s.enterTitle()
+			case "replay_back":
+				s.ui = uiReplay
+				s.uiReturn = uiOmake
+				s.dirty = true
+			case "quit":
+				s.emitHostRequest("exit")
+			}
+			return s.step, nil
+		}
+	}
+	return s.step, nil
+}
+
+func (s *Session) handleOmakeTap(px, py int) (core.Step, error) {
+	for _, b := range s.omakeButtons {
+		if b.r.contains(px, py) {
+			switch b.key {
+			case "cg":
+				s.ui = uiCGGrid
+				s.dirty = true
+			case "music":
+				s.ui = uiMusic
+				s.dirty = true
+			case "replay":
+				s.ui = uiReplay
+				s.dirty = true
+			case "back":
+				return s.handleBackOrMenu()
+			}
+			return s.step, nil
+		}
+	}
+	return s.step, nil
+}
+
+// Native Save (x0200) & Load (x0300) screen hit testing:
+// 10 page tabs x0201..x0210 at x=275+p*32, y=23, 32x32
+// 10 slot bars x02130..x02139 at x=45, y=96+row*32, 550x32
+// Back button x0216 at x=520, y=428, 64x32
+func (s *Session) handleSaveLoadTap(px, py int, isSave bool) (core.Step, error) {
+	// Page tabs 1..10
+	for p := 0; p < slotPages; p++ {
+		if (rect{275 + p*32, 23, 32, 32}).contains(px, py) {
+			s.savePage = p
+			s.dirty = true
+			return s.step, nil
+		}
+	}
+	// Back button (x0216)
+	if (rect{520, 428, 64, 32}).contains(px, py) {
+		return s.handleBackOrMenu()
+	}
+	// 10 slot rows
+	for row := 0; row < slotsPerPage; row++ {
+		if (rect{45, 96 + row*32, 550, 32}).contains(px, py) {
+			slotIdx := uint32(s.savePage*slotsPerPage + row)
+			if isSave {
+				_ = s.Save(slotIdx, fmt.Sprintf("存档 %02d", slotIdx+1))
+				s.dirty = true
+				return s.step, nil
+			}
+			if core.FileExists(s.slotPath(slotIdx)) {
+				return s.Load(slotIdx)
+			}
+			return s.step, nil
+		}
+	}
+	return s.step, nil
+}
+
+// Native CG Gallery (x0900): 4 pages x 16 native 96x72 thumbnails (64 groups)
 const (
 	cgCols    = 4
-	cgRows    = 3
+	cgRows    = 4
 	cgPerPage = cgCols * cgRows
 	rpPerPage = 12
 )
 
 func (s *Session) cgTotalPages() int {
-	if len(s.cgList) == 0 {
+	if len(s.cgGroups) == 0 {
 		return 1
 	}
-	return (len(s.cgList) + cgPerPage - 1) / cgPerPage
-}
-
-func (s *Session) cgPagePrev() {
-	if s.cgPage > 0 {
-		s.cgPage--
-		s.dirty = true
-	}
-}
-
-func (s *Session) cgPageNext() {
-	if s.cgPage+1 < s.cgTotalPages() {
-		s.cgPage++
-		s.dirty = true
-	}
+	return (len(s.cgGroups) + cgPerPage - 1) / cgPerPage
 }
 
 func (s *Session) handleCGGridTap(px, py int) (core.Step, error) {
-	// Bottom nav buttons
-	if (rect{20, 434, 120, 36}).contains(px, py) {
-		s.cgPagePrev()
-		return s.step, nil
+	// Native page tabs x0902..x0905 (1..4) at x=468+p*32, y=23, 32x32
+	pages := s.cgTotalPages()
+	if pages > 4 {
+		pages = 4
 	}
-	if (rect{160, 434, 120, 36}).contains(px, py) {
-		s.cgPageNext()
-		return s.step, nil
+	for p := 0; p < pages; p++ {
+		if (rect{468 + p*32, 23, 32, 32}).contains(px, py) {
+			s.cgPage = p
+			s.dirty = true
+			return s.step, nil
+		}
 	}
-	if (rect{500, 434, 120, 36}).contains(px, py) {
+	// Back button x0901 at x=520, y=428, 64x32
+	if (rect{520, 428, 64, 32}).contains(px, py) {
 		return s.handleBackOrMenu()
 	}
-	// Thumbnail grid: 4x3 cells of 142x108 with 12px gaps starting at (18, 48)
+	// 4x4 grid of 96x72 native thumbnails
 	start := s.cgPage * cgPerPage
 	for i := 0; i < cgPerPage; i++ {
 		idx := start + i
-		if idx >= len(s.cgList) {
+		if idx >= len(s.cgGroups) {
 			break
 		}
 		col := i % cgCols
 		row := i / cgCols
-		r := rect{18 + col*154, 48 + row*122, 142, 108}
+		r := rect{56 + col*144, 72 + row*86, 96, 72}
 		if r.contains(px, py) {
-			s.cgIndex = idx
+			s.cgGroupIdx = idx
+			s.cgVarIdx = 0
 			s.ui = uiCGView
 			s.dirty = true
 			return s.step, nil
@@ -910,24 +1083,52 @@ func (s *Session) handleCGGridTap(px, py int) (core.Step, error) {
 	return s.step, nil
 }
 
+func (s *Session) cgViewStep(dir int) {
+	if len(s.cgGroups) == 0 {
+		return
+	}
+	g := s.cgGroups[s.cgGroupIdx]
+	if dir > 0 {
+		if s.cgVarIdx+1 < len(g.variants) {
+			s.cgVarIdx++
+		} else {
+			s.cgGroupIdx = (s.cgGroupIdx + 1) % len(s.cgGroups)
+			s.cgVarIdx = 0
+		}
+	} else {
+		if s.cgVarIdx > 0 {
+			s.cgVarIdx--
+		} else {
+			s.cgGroupIdx = (s.cgGroupIdx - 1 + len(s.cgGroups)) % len(s.cgGroups)
+			s.cgVarIdx = len(s.cgGroups[s.cgGroupIdx].variants) - 1
+		}
+	}
+	s.dirty = true
+}
+
 func (s *Session) handleCGViewTap(px, py int) (core.Step, error) {
-	if len(s.cgList) == 0 {
+	if len(s.cgGroups) == 0 {
 		s.ui = uiCGGrid
 		s.dirty = true
 		return s.step, nil
 	}
-	if (rect{12, 10, 96, 34}).contains(px, py) {
+	if (rect{12, 10, 80, 32}).contains(px, py) {
 		s.ui = uiCGGrid
 		s.dirty = true
 		return s.step, nil
 	}
 	if px < screenWidth/4 {
-		s.cgIndex = (s.cgIndex - 1 + len(s.cgList)) % len(s.cgList)
-		s.dirty = true
+		s.cgViewStep(-1)
 		return s.step, nil
 	}
 	if px > screenWidth*3/4 {
-		s.cgIndex = (s.cgIndex + 1) % len(s.cgList)
+		s.cgViewStep(1)
+		return s.step, nil
+	}
+	// Center tap: cycle variant within group, or exit back to grid on last variant
+	g := s.cgGroups[s.cgGroupIdx]
+	if s.cgVarIdx+1 < len(g.variants) {
+		s.cgVarIdx++
 		s.dirty = true
 		return s.step, nil
 	}
@@ -936,6 +1137,7 @@ func (s *Session) handleCGViewTap(px, py int) (core.Step, error) {
 	return s.step, nil
 }
 
+// Native Scene Replay (x0800): 2 pages x0827/x0828, 23 native title buttons x0801..x0823, back x0829
 func (s *Session) replayTotalPages() int {
 	if len(s.replays) == 0 {
 		return 1
@@ -943,32 +1145,20 @@ func (s *Session) replayTotalPages() int {
 	return (len(s.replays) + rpPerPage - 1) / rpPerPage
 }
 
-func (s *Session) replayPagePrev() {
-	if s.replayPage > 0 {
-		s.replayPage--
-		s.dirty = true
-	}
-}
-
-func (s *Session) replayPageNext() {
-	if s.replayPage+1 < s.replayTotalPages() {
-		s.replayPage++
-		s.dirty = true
-	}
-}
-
 func (s *Session) handleReplayTap(px, py int) (core.Step, error) {
-	if (rect{20, 434, 120, 36}).contains(px, py) {
-		s.replayPagePrev()
-		return s.step, nil
+	// Page tabs x0827 (1) & x0828 (2) at x=520 / 552, y=23, 32x32
+	for p := 0; p < s.replayTotalPages() && p < 2; p++ {
+		if (rect{520 + p*32, 23, 32, 32}).contains(px, py) {
+			s.replayPage = p
+			s.dirty = true
+			return s.step, nil
+		}
 	}
-	if (rect{160, 434, 120, 36}).contains(px, py) {
-		s.replayPageNext()
-		return s.step, nil
-	}
-	if (rect{500, 434, 120, 36}).contains(px, py) {
+	// Back button x0829 at x=520, y=428, 64x32
+	if (rect{520, 428, 64, 32}).contains(px, py) {
 		return s.handleBackOrMenu()
 	}
+	// 2 columns x 6 rows of 280x32 native buttons
 	start := s.replayPage * rpPerPage
 	for i := 0; i < rpPerPage; i++ {
 		idx := start + i
@@ -977,10 +1167,53 @@ func (s *Session) handleReplayTap(px, py int) (core.Step, error) {
 		}
 		col := i % 2
 		row := i / 2
-		r := rect{24 + col*304, 52 + row*60, 288, 50}
+		r := rect{34 + col*292, 78 + row*54, 280, 32}
 		if r.contains(px, py) {
 			return s.startReplay(idx)
 		}
+	}
+	return s.step, nil
+}
+
+// Native Music Mode (x1000): 11 BGM buttons x1001..x1011, controls x1012..x1015, back x1016
+func (s *Session) handleMusicTap(px, py int) (core.Step, error) {
+	// Back button x1016 at x=520, y=428, 64x32
+	if (rect{520, 428, 64, 32}).contains(px, py) {
+		return s.handleBackOrMenu()
+	}
+	// 11 BGM tracks at x=47, y=64+i*32, 280x32
+	for i := 0; i < len(s.bgmNames) && i < 11; i++ {
+		if (rect{47, 64 + i*32, 280, 32}).contains(px, py) {
+			s.musicPlaying = i
+			s.playBgm(s.bgmNames[i], true)
+			s.dirty = true
+			return s.step, nil
+		}
+	}
+	// Transport buttons inside the blue box on x1000 (x=407, y=347): Play, Stop, Prev, Next
+	if (rect{407, 347, 64, 32}).contains(px, py) && len(s.bgmNames) > 0 { // Play
+		if s.musicPlaying < 0 {
+			s.musicPlaying = 0
+		}
+		s.playBgm(s.bgmNames[s.musicPlaying], true)
+		s.dirty = true
+	} else if (rect{475, 347, 64, 32}).contains(px, py) { // Stop
+		s.musicPlaying = -1
+		s.bgm = ""
+		s.stopAudio(3)
+		s.dirty = true
+	} else if (rect{407, 383, 64, 32}).contains(px, py) && len(s.bgmNames) > 0 { // Prev
+		if s.musicPlaying <= 0 {
+			s.musicPlaying = len(s.bgmNames) - 1
+		} else {
+			s.musicPlaying--
+		}
+		s.playBgm(s.bgmNames[s.musicPlaying], true)
+		s.dirty = true
+	} else if (rect{475, 383, 64, 32}).contains(px, py) && len(s.bgmNames) > 0 { // Next
+		s.musicPlaying = (s.musicPlaying + 1) % len(s.bgmNames)
+		s.playBgm(s.bgmNames[s.musicPlaying], true)
+		s.dirty = true
 	}
 	return s.step, nil
 }
@@ -997,24 +1230,29 @@ func (s *Session) Compose(dst unsafe.Pointer, n int) (bool, error) {
 	s.dirty = false
 	s.textRuns = s.textRuns[:0]
 
-	// Clear black
 	draw.Draw(s.frame, s.frame.Bounds(), image.NewUniform(color.RGBA{0, 0, 0, 255}), image.Point{}, draw.Src)
 
 	switch s.ui {
-	case uiNone, uiPause:
+	case uiNone:
 		s.drawStage()
-		if s.ui == uiPause {
-			s.drawDimOverlay(170)
-			s.drawPanel(rect{180, 45, 280, 380}, color.RGBA{22, 24, 34, 235})
-			s.addCenteredText("游戏菜单", rect{180, 52, 280, 36}, 20, 0xFFFFFFFF, true)
-			for _, b := range s.pauseButtons {
-				s.drawButton(b)
-			}
-		}
 	case uiTitle:
 		s.drawStage()
 		for _, b := range s.titleButtons {
-			s.drawButton(b)
+			s.drawNativeButton(b, b.r.contains(s.hoverX, s.hoverY))
+		}
+	case uiSystem:
+		s.drawFullBG("x0500")
+		for _, b := range s.systemButtons() {
+			s.drawNativeButton(b, b.r.contains(s.hoverX, s.hoverY))
+		}
+	case uiSave:
+		s.drawSaveLoadScreen(true)
+	case uiLoad:
+		s.drawSaveLoadScreen(false)
+	case uiOmake:
+		s.drawFullBG("x0700")
+		for _, b := range s.omakeButtons {
+			s.drawNativeButton(b, b.r.contains(s.hoverX, s.hoverY))
 		}
 	case uiCGGrid:
 		s.drawCGGrid()
@@ -1022,11 +1260,21 @@ func (s *Session) Compose(dst unsafe.Pointer, n int) (bool, error) {
 		s.drawCGView()
 	case uiReplay:
 		s.drawReplayGrid()
+	case uiMusic:
+		s.drawMusicScreen()
 	}
 
 	out := unsafe.Slice((*byte)(dst), need)
 	copy(out, s.frame.Pix)
 	return true, nil
+}
+
+func (s *Session) drawFullBG(name string) {
+	if img := s.loadImage(name); img != nil {
+		draw.Draw(s.frame, image.Rect(0, 0, screenWidth, screenHeight), img, image.Point{}, draw.Src)
+		return
+	}
+	draw.Draw(s.frame, s.frame.Bounds(), image.NewUniform(color.RGBA{24, 24, 34, 255}), image.Point{}, draw.Src)
 }
 
 func (s *Session) drawStage() {
@@ -1052,46 +1300,163 @@ func (s *Session) drawStage() {
 	}
 }
 
-func (s *Session) drawCGGrid() {
-	s.drawPanel(rect{0, 0, screenWidth, 40}, color.RGBA{20, 22, 30, 255})
-	s.addText(fmt.Sprintf("CG 鉴赏  (%d 张)  第 %d/%d 页", len(s.cgList), s.cgPage+1, s.cgTotalPages()), 18, 28, 18, 0xFFFFFFFF, true)
+func (s *Session) drawSaveLoadScreen(isSave bool) {
+	if isSave {
+		s.drawFullBG("x0200")
+	} else {
+		s.drawFullBG("x0300")
+	}
+	// 10 native page tabs x0201..x0210
+	for p := 0; p < slotPages; p++ {
+		r := rect{275 + p*32, 23, 32, 32}
+		state := 0
+		if p == s.savePage {
+			state = 2 // active page highlighted
+		} else if r.contains(s.hoverX, s.hoverY) {
+			state = 1
+		}
+		s.drawStrip(fmt.Sprintf("x02%02d", p+1), 3, state, r, strconv.Itoa(p+1))
+	}
 
+	// 10 native slot bars x02130..x02139 (550x32 at x=45, y=96+row*32)
+	for row := 0; row < slotsPerPage; row++ {
+		slotIdx := uint32(s.savePage*slotsPerPage + row)
+		r := rect{45, 96 + row*32, 550, 32}
+		state := 0
+		if r.contains(s.hoverX, s.hoverY) {
+			state = 1
+		}
+		s.drawStrip(fmt.Sprintf("x0213%d", row), 3, state, r, "")
+
+		numStr := fmt.Sprintf("%03d", slotIdx+1)
+		s.addText(numStr, r.x+10, r.y+23, 16, 0xFFFFFFFF, true)
+
+		raw, err := os.ReadFile(s.slotPath(slotIdx))
+		if err != nil {
+			s.addText("保存していません", r.x+64, r.y+23, 15, 0xFFD8D8E8, false)
+			continue
+		}
+		var sd saveData
+		if json.Unmarshal(raw, &sd) != nil {
+			s.addText("保存していません", r.x+64, r.y+23, 15, 0xFFD8D8E8, false)
+			continue
+		}
+		summary := sd.Summary
+		if rs := []rune(summary); len(rs) > 18 {
+			summary = string(rs[:18]) + "…"
+		}
+		if summary == "" {
+			summary = sd.Script
+		}
+		s.addText(summary, r.x+60, r.y+23, 15, 0xFFFFFFFF, false)
+		if sd.SavedAt != "" {
+			s.addText(sd.SavedAt, r.x+388, r.y+23, 14, 0xFFFFEEAA, false)
+		}
+	}
+
+	// Native Back button x0216 at (520, 428)
+	backR := rect{520, 428, 64, 32}
+	st := 0
+	if backR.contains(s.hoverX, s.hoverY) {
+		st = 1
+	}
+	s.drawStrip("x0216", 3, st, backR, "返回")
+}
+
+func (s *Session) drawCGGrid() {
+	s.drawFullBG("x0900")
+	// Native page tabs x0902..x0905 (1..4)
+	pages := s.cgTotalPages()
+	if pages > 4 {
+		pages = 4
+	}
+	for p := 0; p < pages; p++ {
+		r := rect{468 + p*32, 23, 32, 32}
+		st := 0
+		if p == s.cgPage {
+			st = 2
+		} else if r.contains(s.hoverX, s.hoverY) {
+			st = 1
+		}
+		s.drawStrip(fmt.Sprintf("x09%02d", p+2), 3, st, r, strconv.Itoa(p+1))
+	}
+
+	// 4x4 grid of native 96x72 thumbnails (4-frame vertical strip 96x288)
 	start := s.cgPage * cgPerPage
 	for i := 0; i < cgPerPage; i++ {
 		idx := start + i
-		if idx >= len(s.cgList) {
+		if idx >= len(s.cgGroups) {
 			break
 		}
 		col := i % cgCols
 		row := i / cgCols
-		r := rect{18 + col*154, 48 + row*122, 142, 108}
-		s.drawPanel(r, color.RGBA{40, 44, 56, 255})
-		if th := s.loadThumb(s.cgList[idx], 138, 104); th != nil {
-			draw.Draw(s.frame, image.Rect(r.x+2, r.y+2, r.x+140, r.y+106), th, image.Point{}, draw.Src)
+		r := rect{56 + col*144, 72 + row*86, 96, 72}
+		g := s.cgGroups[idx]
+		st := 0
+		if r.contains(s.hoverX, s.hoverY) {
+			st = 1
+		}
+		if g.thumbImg != "" {
+			s.drawStrip(g.thumbImg, 4, st, r, "")
+		} else if len(g.variants) > 0 {
+			if th := s.loadThumb(g.variants[0], 96, 72); th != nil {
+				draw.Draw(s.frame, image.Rect(r.x, r.y, r.x+96, r.y+72), th, image.Point{}, draw.Src)
+			}
+		}
+		// Subtle variant badge if multiple variants exist
+		if len(g.variants) > 1 {
+			s.drawPanel(rect{r.x + 70, r.y + 54, 24, 16}, color.RGBA{0, 0, 0, 170})
+			s.addText(fmt.Sprintf("x%d", len(g.variants)), r.x+73, r.y+66, 11, 0xFFFFEE88, true)
 		}
 	}
 
-	s.drawButton(uiButton{label: "上一页", r: rect{20, 434, 120, 36}})
-	s.drawButton(uiButton{label: "下一页", r: rect{160, 434, 120, 36}})
-	s.drawButton(uiButton{label: "返回", r: rect{500, 434, 120, 36}})
+	// Fill CG achievement percentage into x0900 bottom bar ("CG達成率   %")
+	pct := 100
+	if !s.allUnlocked && len(s.cgList) > 0 {
+		pct = len(s.unlockedCG) * 100 / len(s.cgList)
+	}
+	s.addText(fmt.Sprintf("%3d", pct), 418, 456, 18, 0xFFFFFFFF, true)
+
+	// Native Back button x0901 at (520, 428)
+	backR := rect{520, 428, 64, 32}
+	bst := 0
+	if backR.contains(s.hoverX, s.hoverY) {
+		bst = 1
+	}
+	s.drawStrip("x0901", 3, bst, backR, "返回")
 }
 
 func (s *Session) drawCGView() {
-	if s.cgIndex >= 0 && s.cgIndex < len(s.cgList) {
-		if img := s.loadImage(s.cgList[s.cgIndex]); img != nil {
-			draw.Draw(s.frame, image.Rect(0, 0, screenWidth, screenHeight), img, image.Point{}, draw.Src)
+	if s.cgGroupIdx >= 0 && s.cgGroupIdx < len(s.cgGroups) {
+		g := s.cgGroups[s.cgGroupIdx]
+		if s.cgVarIdx >= 0 && s.cgVarIdx < len(g.variants) {
+			nm := g.variants[s.cgVarIdx]
+			if img := s.loadImage(nm); img != nil {
+				draw.Draw(s.frame, image.Rect(0, 0, screenWidth, screenHeight), img, image.Point{}, draw.Src)
+			}
+			s.drawPanel(rect{12, 10, 80, 32}, color.RGBA{0, 0, 0, 165})
+			s.addCenteredText("返回", rect{12, 10, 80, 32}, 15, 0xFFFFFFFF, true)
+			s.drawPanel(rect{100, 10, 210, 32}, color.RGBA{0, 0, 0, 140})
+			s.addText(fmt.Sprintf("CG %d/%d (%d/%d) %s", s.cgGroupIdx+1, len(s.cgGroups), s.cgVarIdx+1, len(g.variants), nm), 108, 31, 13, 0xFFEFEFEF, false)
 		}
-		s.drawPanel(rect{12, 10, 96, 34}, color.RGBA{0, 0, 0, 175})
-		s.addCenteredText("返回", rect{12, 10, 96, 34}, 16, 0xFFFFFFFF, true)
-		s.drawPanel(rect{120, 10, 260, 34}, color.RGBA{0, 0, 0, 150})
-		s.addText(fmt.Sprintf("%d / %d  %s", s.cgIndex+1, len(s.cgList), s.cgList[s.cgIndex]), 132, 32, 15, 0xFFEFEFEF, false)
 	}
 }
 
 func (s *Session) drawReplayGrid() {
-	s.drawPanel(rect{0, 0, screenWidth, 40}, color.RGBA{20, 22, 30, 255})
-	s.addText(fmt.Sprintf("场景回想  (%d 个场景)  第 %d/%d 页", len(s.replays), s.replayPage+1, s.replayTotalPages()), 18, 28, 18, 0xFFFFFFFF, true)
+	s.drawFullBG("x0800")
+	// Native page tabs x0827 (1) & x0828 (2)
+	for p := 0; p < s.replayTotalPages() && p < 2; p++ {
+		r := rect{520 + p*32, 23, 32, 32}
+		st := 0
+		if p == s.replayPage {
+			st = 2
+		} else if r.contains(s.hoverX, s.hoverY) {
+			st = 1
+		}
+		s.drawStrip(fmt.Sprintf("x08%02d", 27+p), 3, st, r, strconv.Itoa(p+1))
+	}
 
+	// Native 23 scene title buttons x0801..x0823 (280x32 each)
 	start := s.replayPage * rpPerPage
 	for i := 0; i < rpPerPage; i++ {
 		idx := start + i
@@ -1100,29 +1465,121 @@ func (s *Session) drawReplayGrid() {
 		}
 		col := i % 2
 		row := i / 2
-		r := rect{24 + col*304, 52 + row*60, 288, 50}
-		s.drawButton(uiButton{label: s.replays[idx].title, r: r})
+		r := rect{34 + col*292, 78 + row*54, 280, 32}
+		st := 0
+		if r.contains(s.hoverX, s.hoverY) {
+			st = 1
+		}
+		s.drawStrip(fmt.Sprintf("x08%02d", idx+1), 3, st, r, s.replays[idx].title)
 	}
 
-	s.drawButton(uiButton{label: "上一页", r: rect{20, 434, 120, 36}})
-	s.drawButton(uiButton{label: "下一页", r: rect{160, 434, 120, 36}})
-	s.drawButton(uiButton{label: "返回", r: rect{500, 434, 120, 36}})
+	// Native Back button x0829 at (520, 428)
+	backR := rect{520, 428, 64, 32}
+	bst := 0
+	if backR.contains(s.hoverX, s.hoverY) {
+		bst = 1
+	}
+	s.drawStrip("x0829", 3, bst, backR, "返回")
 }
 
-func (s *Session) drawDimOverlay(alpha uint8) {
-	draw.Draw(s.frame, s.frame.Bounds(), image.NewUniform(color.RGBA{0, 0, 0, alpha}), image.Point{}, draw.Over)
+func (s *Session) drawMusicScreen() {
+	s.drawFullBG("x1000")
+	// 11 native BGM buttons x1001..x1011 (280x32 at x=47, y=64+i*32)
+	for i := 0; i < len(s.bgmNames) && i < 11; i++ {
+		r := rect{47, 64 + i*32, 280, 32}
+		st := 0
+		if i == s.musicPlaying {
+			st = 2
+		} else if r.contains(s.hoverX, s.hoverY) {
+			st = 1
+		}
+		s.drawStrip(fmt.Sprintf("x10%02d", i+1), 3, st, r, s.bgmNames[i])
+	}
+	// Transport controls: x1012 Play, x1013 Stop, x1015 Prev, x1014 Next
+	controls := []struct {
+		img string
+		r   rect
+		fb  string
+	}{
+		{"x1012", rect{407, 347, 64, 32}, "播放"},
+		{"x1013", rect{475, 347, 64, 32}, "停止"},
+		{"x1015", rect{407, 383, 64, 32}, "上一首"},
+		{"x1014", rect{475, 383, 64, 32}, "下一首"},
+	}
+	for _, c := range controls {
+		st := 0
+		if c.r.contains(s.hoverX, s.hoverY) {
+			st = 1
+		}
+		s.drawStrip(c.img, 3, st, c.r, c.fb)
+	}
+	// Native Back button x1016 at (520, 428)
+	backR := rect{520, 428, 64, 32}
+	bst := 0
+	if backR.contains(s.hoverX, s.hoverY) {
+		bst = 1
+	}
+	s.drawStrip("x1016", 3, bst, backR, "返回")
+}
+
+func (s *Session) drawNativeButton(b nativeButton, hovered bool) {
+	st := 0
+	if hovered {
+		st = 1
+	}
+	if b.img != "" && b.frames > 0 {
+		s.drawStrip(b.img, b.frames, st, b.r, b.fallback)
+		return
+	}
+	// Native-styled metallic blue button matching x0501..x0505 palette
+	border := color.RGBA{185, 200, 235, 235}
+	fill := color.RGBA{65, 92, 152, 235}
+	if hovered {
+		fill = color.RGBA{96, 128, 198, 245}
+	}
+	s.drawPanel(b.r, border)
+	s.drawPanel(rect{b.r.x + 1, b.r.y + 1, b.r.w - 2, b.r.h - 2}, fill)
+	s.addCenteredText(b.fallback, b.r, 16, 0xFFFFFFFF, true)
+}
+
+func (s *Session) drawStrip(imgName string, frames int, state int, r rect, fallback string) {
+	if img := s.loadImage(imgName); img != nil && frames > 0 {
+		b := img.Bounds()
+		fh := b.Dy() / frames
+		if fh > 0 {
+			if state < 0 {
+				state = 0
+			}
+			if state >= frames {
+				state = frames - 1
+			}
+			srcPt := image.Pt(b.Min.X, b.Min.Y+state*fh)
+			w := b.Dx()
+			h := fh
+			if r.w > 0 && r.w < w {
+				w = r.w
+			}
+			if r.h > 0 && r.h < h {
+				h = r.h
+			}
+			draw.Draw(s.frame, image.Rect(r.x, r.y, r.x+w, r.y+h), img, srcPt, draw.Over)
+			return
+		}
+	}
+	// Fallback styled button
+	s.drawPanel(r, color.RGBA{255, 255, 255, 110})
+	fill := color.RGBA{22, 28, 46, 215}
+	if state > 0 {
+		fill = color.RGBA{56, 76, 126, 230}
+	}
+	s.drawPanel(rect{r.x + 1, r.y + 1, r.w - 2, r.h - 2}, fill)
+	if fallback != "" {
+		s.addCenteredText(fallback, r, 15, 0xFFFFFFFF, true)
+	}
 }
 
 func (s *Session) drawPanel(r rect, c color.RGBA) {
 	draw.Draw(s.frame, image.Rect(r.x, r.y, r.x+r.w, r.y+r.h), image.NewUniform(c), image.Point{}, draw.Over)
-}
-
-func (s *Session) drawButton(b uiButton) {
-	r := b.r
-	// Border + fill
-	s.drawPanel(r, color.RGBA{255, 255, 255, 95})
-	s.drawPanel(rect{r.x + 1, r.y + 1, r.w - 2, r.h - 2}, color.RGBA{18, 22, 32, 210})
-	s.addCenteredText(b.label, r, 17, 0xFFFFFFFF, true)
 }
 
 func (s *Session) addText(text string, x, y int, size int32, clr uint32, bold bool) {
@@ -1139,7 +1596,6 @@ func (s *Session) addText(text string, x, y int, size int32, clr uint32, bold bo
 }
 
 func (s *Session) addCenteredText(text string, r rect, size int32, clr uint32, bold bool) {
-	// Estimate visual width (CJK ~ 1.0*size, ASCII ~ 0.55*size) to center cleanly inside rect
 	est := 0.0
 	for _, ch := range text {
 		if ch < 128 {
@@ -1172,7 +1628,7 @@ func (s *Session) loadImage(name string) *image.RGBA {
 	b := decoded.Bounds()
 	rgba := image.NewRGBA(image.Rect(0, 0, b.Dx(), b.Dy()))
 	draw.Draw(rgba, rgba.Bounds(), decoded, b.Min, draw.Src)
-	if len(s.imgCache) > 24 {
+	if len(s.imgCache) > 64 {
 		clear(s.imgCache)
 	}
 	s.imgCache[low] = rgba
@@ -1202,7 +1658,7 @@ func (s *Session) loadThumb(name string, tw, th int) *image.RGBA {
 			dst.Set(x, y, decoded.At(sx, sy))
 		}
 	}
-	if len(s.thumbCache) > 48 {
+	if len(s.thumbCache) > 64 {
 		clear(s.thumbCache)
 	}
 	s.thumbCache[low] = dst
@@ -1250,7 +1706,7 @@ func (s *Session) playBgm(name string, loop bool) {
 	}
 	s.bgm = name
 	s.audioQueue = append(s.audioQueue, core.AudioEvent{
-		Kind:   0, // bgm
+		Kind:   0,
 		Path:   p,
 		Volume: 0.75,
 		Loop:   loop,
@@ -1263,7 +1719,7 @@ func (s *Session) playSE(name string) {
 		return
 	}
 	s.audioQueue = append(s.audioQueue, core.AudioEvent{
-		Kind:   1, // se
+		Kind:   1,
 		Path:   p,
 		Volume: 0.85,
 	})
@@ -1275,7 +1731,7 @@ func (s *Session) playVoice(name string) {
 		return
 	}
 	s.audioQueue = append(s.audioQueue, core.AudioEvent{
-		Kind:   2, // voice
+		Kind:   2,
 		Path:   p,
 		Volume: 1.0,
 	})
@@ -1308,7 +1764,7 @@ func (s *Session) slotPath(slot uint32) string {
 func (s *Session) Slots() []core.Slot {
 	out := make([]core.Slot, slotCount)
 	for i := uint32(0); i < slotCount; i++ {
-		out[i] = core.Slot{Index: i, Title: fmt.Sprintf("存档 %02d", i+1)}
+		out[i] = core.Slot{Index: i, Title: fmt.Sprintf("存档 %03d", i+1)}
 		raw, err := os.ReadFile(s.slotPath(i))
 		if err != nil {
 			continue
@@ -1347,7 +1803,7 @@ func (s *Session) Save(slot uint32, title string) error {
 		summary = title
 	}
 	sd := saveData{
-		SavedAt:   time.Now().Format("2006-01-02 15:04"),
+		SavedAt:   time.Now().Format("2006.01.02 15:04"),
 		Summary:   summary,
 		Script:    s.curScript,
 		PC:        s.pc,
@@ -1396,7 +1852,7 @@ func (s *Session) Load(slot uint32) (core.Step, error) {
 	s.choices = nil
 	s.textBuf = nil
 	s.lastVoice = sd.LastVoice
-	s.stopAudio(9) // stopAll
+	s.stopAudio(9)
 	if sd.Bgm != "" {
 		s.playBgm(sd.Bgm, true)
 	}
@@ -1447,16 +1903,17 @@ func (s *Session) Choices() []core.Choice {
 }
 
 func (s *Session) State() core.State {
-	// EngineMessageWindow=false during story playback so Flutter's big-font
-	// MessageBox renders dialogue cleanly; true during built-in modal UIs so
-	// taps go straight to our CG Gallery / Replay / Pause menus.
-	inBuiltInModal := s.ui == uiCGGrid || s.ui == uiCGView || s.ui == uiReplay || s.ui == uiPause
+	// Native modal screens (Save/Load/System/Omake/CG/Replay/Music) set
+	// EngineMessageWindow=true so Flutter hides MessageBox & bottom toolbar and
+	// forwards taps directly to our native UI. During gameplay (uiNone), it is
+	// false so Flutter's large-font MessageBox renders dialogue cleanly.
+	inNativeUI := s.ui != uiNone && s.ui != uiTitle
 	return core.State{
 		Bgm:                  s.bgm,
 		PC:                   uint32(s.pc),
 		WaitMs:               s.waitMs,
 		MessageWindowVisible: s.msgVisible && s.ui == uiNone,
-		EngineMessageWindow:  inBuiltInModal,
+		EngineMessageWindow:  inNativeUI,
 		ReplayActive:         s.inReplay,
 		HostRequest:          s.hostReq,
 		HostRequestSerial:    s.hostReqSerial,
@@ -1471,9 +1928,7 @@ func (s *Session) TextRuns() []core.TextRun {
 	return s.textRuns
 }
 
-func (s *Session) SetOption(key uint32, value bool) {
-	// MessageBox is always used for story dialogue; no canvas frame toggle needed.
-}
+func (s *Session) SetOption(key uint32, value bool) {}
 
 func (s *Session) TextList() []core.TextUnit {
 	return nil
@@ -1485,9 +1940,13 @@ func (s *Session) LastError() string {
 
 // GalleryComposer & GalleryUnlocker
 func (s *Session) CgGroups() []core.CgGroup {
-	out := make([]core.CgGroup, len(s.cgList))
-	for i, nm := range s.cgList {
-		out[i] = core.CgGroup{Name: nm, Variants: [][]string{{nm}}}
+	out := make([]core.CgGroup, len(s.cgGroups))
+	for i, g := range s.cgGroups {
+		vars := make([][]string, len(g.variants))
+		for j, v := range g.variants {
+			vars[j] = []string{v}
+		}
+		out[i] = core.CgGroup{Name: g.base, Variants: vars}
 	}
 	return out
 }
@@ -1534,7 +1993,5 @@ func joinTextLines(lines []string) string {
 }
 
 func splitSpeakerText(text string) (string, string) {
-	// FlyingShine NVL scripts put narration & dialogue inline without a separate
-	// speaker tag; keep speaker empty and show clean full text.
 	return "", text
 }

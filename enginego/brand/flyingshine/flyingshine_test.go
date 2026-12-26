@@ -16,7 +16,7 @@ import (
 
 func buildLegacyPd(t *testing.T, entries map[string][]byte) []byte {
 	t.Helper()
-	capSlots := 16
+	capSlots := 32
 	const slotSize = 0x11c
 	hdrEnd := 0x18 + capSlots*slotSize
 	var payload bytes.Buffer
@@ -59,18 +59,16 @@ func makeTestPNG(t *testing.T, w, h int, c color.RGBA) []byte {
 	return buf.Bytes()
 }
 
-func TestLegacyPdAndSessionFlow(t *testing.T) {
+func TestLegacyPdAndNativeUIFlow(t *testing.T) {
 	dir := t.TempDir()
 
-	// Build minimal def.pd (nibble-swapped)
-	omakeDef := swapNibbles([]byte("NUM $CGcy0001 0\r\nNUM $SNs01 0\r\n"))
+	omakeDef := swapNibbles([]byte("NUM $CGcy0001 0\r\nNUM $CGcy0001a 0\r\nNUM $SNs01 0\r\n"))
 	if err := os.WriteFile(filepath.Join(dir, "def.pd"), buildLegacyPd(t, map[string][]byte{
 		"omake.def": omakeDef,
 	}), 0o644); err != nil {
 		t.Fatal(err)
 	}
 
-	// Build script.pd with UTF-8 plain & nibble-swapped scripts
 	adstart := []byte("WOPEN 0 NOVEL 0 0 640 480\nJF scr\n")
 	scr := []byte(
 		"GL 0 cy0001\nGI 0 0\n$CGcy0001 = 1\n" +
@@ -88,10 +86,18 @@ func TestLegacyPdAndSessionFlow(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Build cg.pd
 	if err := os.WriteFile(filepath.Join(dir, "cg.pd"), buildLegacyPd(t, map[string][]byte{
-		"x0000.png":  makeTestPNG(t, 640, 480, color.RGBA{10, 20, 30, 255}),
-		"cy0001.png": makeTestPNG(t, 640, 480, color.RGBA{200, 100, 50, 255}),
+		"x0000.png":   makeTestPNG(t, 640, 480, color.RGBA{10, 20, 30, 255}),
+		"x0001.png":   makeTestPNG(t, 160, 96, color.RGBA{40, 60, 120, 255}),
+		"x0200.png":   makeTestPNG(t, 640, 480, color.RGBA{90, 70, 110, 255}),
+		"x0300.png":   makeTestPNG(t, 640, 480, color.RGBA{80, 60, 100, 255}),
+		"x0500.png":   makeTestPNG(t, 640, 480, color.RGBA{70, 60, 90, 255}),
+		"x0700.png":   makeTestPNG(t, 640, 480, color.RGBA{110, 80, 90, 255}),
+		"x0800.png":   makeTestPNG(t, 640, 480, color.RGBA{100, 80, 95, 255}),
+		"x0900.png":   makeTestPNG(t, 640, 480, color.RGBA{120, 80, 95, 255}),
+		"scy0001.png": makeTestPNG(t, 96, 288, color.RGBA{180, 120, 80, 255}),
+		"cy0001.png":  makeTestPNG(t, 640, 480, color.RGBA{200, 100, 50, 255}),
+		"cy0001a.png": makeTestPNG(t, 640, 480, color.RGBA{210, 110, 60, 255}),
 	}), 0o644); err != nil {
 		t.Fatal(err)
 	}
@@ -108,61 +114,69 @@ func TestLegacyPdAndSessionFlow(t *testing.T) {
 	if info.Width != 640 || info.Height != 480 || info.SceneCount != 1 {
 		t.Fatalf("Unexpected info: %+v", info)
 	}
+	if len(sess.cgGroups) != 1 || len(sess.cgGroups[0].variants) != 2 {
+		t.Fatalf("Expected 1 CG group with 2 variants, got %+v", sess.cgGroups)
+	}
 
-	// Start -> Title screen
+	// Start -> Native Title screen
 	step, err := sess.Start(0)
 	if err != nil || step != core.StepAwaitTitle {
 		t.Fatalf("Expected StepAwaitTitle, got %v, %v", step, err)
 	}
-	if len(sess.TitleMenu()) != 5 {
-		t.Fatalf("Expected 5 title buttons, got %d", len(sess.TitleMenu()))
-	}
 
-	// Select "start" -> first dialogue beat
-	step, err = sess.SelectTitleItem("start")
-	if err != nil || step != core.StepAwaitInput {
-		t.Fatalf("Expected StepAwaitInput, got %v, %v", step, err)
+	// Title -> Native Omake -> Native CG Grid -> Full CG View -> Back
+	_, _ = sess.SelectTitleItem("omake")
+	if sess.ui != uiOmake || !sess.State().EngineMessageWindow {
+		t.Fatalf("Expected uiOmake with EngineMessageWindow=true")
 	}
-	if got := sess.Text().Text; got != "你好，世界。" {
-		t.Fatalf("Unexpected text: %q", got)
+	_, _ = sess.Pointer(3, 250, 200) // tap x0701 CG鑑賞
+	if sess.ui != uiCGGrid {
+		t.Fatalf("Expected uiCGGrid, got %v", sess.ui)
 	}
-
-	// Compose frame & verify cy0001 pixel
 	buf := make([]byte, 640*480*4)
-	dirty, err := sess.Compose(unsafe.Pointer(&buf[0]), len(buf))
-	if err != nil || !dirty {
-		t.Fatalf("Compose failed: dirty=%v err=%v", dirty, err)
+	if dirty, err := sess.Compose(unsafe.Pointer(&buf[0]), len(buf)); err != nil || !dirty {
+		t.Fatalf("CG grid compose failed: dirty=%v err=%v", dirty, err)
 	}
-	if buf[0] != 200 || buf[1] != 100 || buf[2] != 50 {
-		t.Fatalf("Unexpected pixel RGB: %d,%d,%d", buf[0], buf[1], buf[2])
-	}
-
-	// Save & Load round-trip
-	if err := sess.Save(0, "test"); err != nil {
-		t.Fatalf("Save failed: %v", err)
+	_, _ = sess.Pointer(3, 80, 90) // tap first 96x72 native thumbnail
+	if sess.ui != uiCGView {
+		t.Fatalf("Expected uiCGView, got %v", sess.ui)
 	}
 
-	// Advance -> CSQ choice
-	step, err = sess.Advance()
-	if err != nil || step != core.StepAwaitChoice {
-		t.Fatalf("Expected StepAwaitChoice, got %v, %v", step, err)
-	}
-	if len(sess.Choices()) != 2 || sess.Choices()[1].Name != "选项B" {
-		t.Fatalf("Unexpected choices: %+v", sess.Choices())
-	}
-
-	// Choose option 1 (index 1 -> $B = 1 -> B_PATH)
-	step, err = sess.Choose(1)
-	if err != nil || step != core.StepAwaitInput {
-		t.Fatalf("Expected StepAwaitInput after choice, got %v, %v", step, err)
-	}
-	if got := sess.Text().Text; got != "选择了B。" {
-		t.Fatalf("Expected B_PATH text, got %q", got)
-	}
-
-	// Reload slot 0 -> restores first beat
-	step, err = sess.Load(0)
+	// Back to title and start game
+	sess.enterTitle()
+	step, err = sess.SelectTitleItem("start")
 	if err != nil || step != core.StepAwaitInput || sess.Text().Text != "你好，世界。" {
-		t.Fatalf("Load mismatch: step=%v text=%q err=%v", step, sess.Text().Text, err)
+		t.Fatalf("Start failed: step=%v text=%q err=%v", step, sess.Text().Text, err)
+	}
+
+	// Open native System -> native Save screen -> tap slot 0 on page 0 -> verify saved
+	_, _ = sess.PressKey(27)
+	if sess.ui != uiSystem {
+		t.Fatalf("Expected uiSystem, got %v", sess.ui)
+	}
+	_, _ = sess.Pointer(3, 250, 115) // tap Save button on system screen
+	if sess.ui != uiSave {
+		t.Fatalf("Expected uiSave, got %v", sess.ui)
+	}
+	_, _ = sess.Pointer(3, 200, 108) // tap slot 0 bar (x=45, y=96, 550x32)
+	if !sess.Slots()[0].Exists {
+		t.Fatalf("Expected native Save slot 0 to exist")
+	}
+
+	// Advance past choice then load slot 0 via native Load screen
+	sess.ui = uiNone
+	_, _ = sess.Advance()
+	_, _ = sess.Choose(1)
+	if sess.Text().Text != "选择了B。" {
+		t.Fatalf("Expected B_PATH, got %q", sess.Text().Text)
+	}
+	_, _ = sess.PressKey(27)         // uiSystem
+	_, _ = sess.Pointer(3, 250, 155) // tap Load
+	if sess.ui != uiLoad {
+		t.Fatalf("Expected uiLoad, got %v", sess.ui)
+	}
+	_, _ = sess.Pointer(3, 200, 108) // tap slot 0 bar
+	if sess.ui != uiNone || sess.Text().Text != "你好，世界。" {
+		t.Fatalf("Native Load failed: ui=%v text=%q", sess.ui, sess.Text().Text)
 	}
 }
