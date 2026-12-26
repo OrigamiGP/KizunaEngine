@@ -94,6 +94,59 @@ jobs:
           rm -rf /tmp/artemis-compat
           git clone https://github.com/SIRENA-Core/artemis-compat.git /tmp/artemis-compat
           git -C /tmp/artemis-compat checkout f5b0c73ab23d8403294e73a4a35e0d4d8e3db026
+          python3 - <<'PYEOF'
+          import pathlib, re
+          p = pathlib.Path("/tmp/artemis-compat/src/render/compositor.cpp")
+          src = p.read_text(encoding="utf-8")
+          m = re.search(r"int ZCmp\(std::string_view a, std::string_view b\)\s*\{.*?\n\}", src, re.S)
+          assert m, "ZCmp function not found in compositor.cpp"
+          new_zcmp = """int ZCmp(std::string_view a, std::string_view b) {
+              auto parse_seg = [](std::string_view s, bool &has_num, long long &val, std::string_view &rest) {
+                  size_t i = 0;
+                  bool neg = false;
+                  if (i < s.size() && s[i] == '-' && i + 1 < s.size() && s[i + 1] >= '0' && s[i + 1] <= '9') {
+                      neg = true;
+                      ++i;
+                  }
+                  size_t d0 = i;
+                  long long v = 0;
+                  while (i < s.size() && s[i] >= '0' && s[i] <= '9') {
+                      int digit = s[i] - '0';
+                      if (v <= (std::numeric_limits<long long>::max() - digit) / 10) v = v * 10 + digit;
+                      ++i;
+                  }
+                  has_num = (i > d0);
+                  val = neg ? -v : v;
+                  rest = s.substr(i);
+              };
+              bool first = true;
+              while (!a.empty() || !b.empty()) {
+                  if (a.empty()) return -1;
+                  if (b.empty()) return 1;
+                  const size_t da = a.find('.');
+                  const size_t db = b.find('.');
+                  const std::string_view sa = (da == a.npos) ? a : a.substr(0, da);
+                  const std::string_view sb = (db == b.npos) ? b : b.substr(0, db);
+                  bool na = false, nb = false;
+                  long long va = 0, vb = 0;
+                  std::string_view ra, rb;
+                  parse_seg(sa, na, va, ra);
+                  parse_seg(sb, nb, vb, rb);
+                  if (na != nb) {
+                      if (first) return na ? 1 : -1;
+                      return na ? -1 : 1;
+                  }
+                  if (na && va != vb) return va < vb ? -1 : 1;
+                  if (ra != rb) return ra < rb ? -1 : 1;
+                  a = (da == a.npos) ? std::string_view() : a.substr(da + 1);
+                  b = (db == b.npos) ? std::string_view() : b.substr(db + 1);
+                  first = false;
+              }
+              return 0;
+          }"""
+          p.write_text(src[:m.start()] + new_zcmp + src[m.end():], encoding="utf-8")
+          print("Patched ZCmp in compositor.cpp for multi-segment numeric layer sorting")
+          PYEOF
           FFMPEG_LIBS="/tmp/ffmpeg-android-arm64/lib/libavformat.a;/tmp/ffmpeg-android-arm64/lib/libavcodec.a;/tmp/ffmpeg-android-arm64/lib/libswresample.a;/tmp/ffmpeg-android-arm64/lib/libswscale.a;/tmp/ffmpeg-android-arm64/lib/libavutil.a;z;m"
           cmake -S /tmp/artemis-compat -B /tmp/artemis-build \
             -DCMAKE_TOOLCHAIN_FILE="$ANDROID_NDK_ROOT/build/cmake/android.toolchain.cmake" \
