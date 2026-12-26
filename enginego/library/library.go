@@ -26,6 +26,8 @@ const (
 	KindTmrHiro
 	KindFlyingShine
 	KindKrkr
+	KindTyrano
+	KindArtemis
 )
 
 func (k EngineKind) BrandID() string {
@@ -50,6 +52,10 @@ func (k EngineKind) BrandID() string {
 		return "flyingshine"
 	case KindKrkr:
 		return "krkr"
+	case KindTyrano:
+		return "tyrano"
+	case KindArtemis:
+		return "artemis"
 	default:
 		return "bishop"
 	}
@@ -77,6 +83,10 @@ func (k EngineKind) BrandName() string {
 		return "FlyingShine (DSF)"
 	case KindKrkr:
 		return "KiriKiri"
+	case KindTyrano:
+		return "TyranoScript"
+	case KindArtemis:
+		return "Artemis"
 	default:
 		return "Bishop"
 	}
@@ -165,6 +175,36 @@ func describeDirectory(directory string) (GameEntry, bool) {
 	name := baseName(directory)
 	if name == "" {
 		return GameEntry{}, false
+	}
+	// Check unambiguous native-host roots first (before descending into subdirs
+	// like TyranoScript's data/scenario/*.ks which otherwise resemble KiriKiri).
+	if isTyranoRoot(directory) {
+		return GameEntry{
+			BrandID:       KindTyrano.BrandID(),
+			BrandName:     KindTyrano.BrandName(),
+			Name:          name,
+			Directory:     directory,
+			DataDirectory: directory,
+			CoverPath:     FindCover(directory),
+			ScriptPath:    filepath.Join(directory, "index.html"),
+			HasScript:     true,
+			Weight:        max(Measure(directory), minimumWeight+1),
+			Kind:          KindTyrano,
+		}, true
+	}
+	if isArtemisRoot(directory) {
+		return GameEntry{
+			BrandID:       KindArtemis.BrandID(),
+			BrandName:     KindArtemis.BrandName(),
+			Name:          name,
+			Directory:     directory,
+			DataDirectory: directory,
+			CoverPath:     FindCover(directory),
+			ScriptPath:    filepath.Join(directory, "root.pfs"),
+			HasScript:     true,
+			Weight:        max(Measure(directory), minimumWeight+1),
+			Kind:          KindArtemis,
+		}, true
 	}
 	data, ok := FindDataDirectory(directory)
 	if !ok {
@@ -576,6 +616,10 @@ func scriptPath(kind EngineKind, data string) string {
 		return filepath.Join(data, "srp.pac")
 	case KindFlyingShine:
 		return filepath.Join(data, "script.pd")
+	case KindTyrano:
+		return filepath.Join(data, "index.html")
+	case KindArtemis:
+		return filepath.Join(data, "root.pfs")
 	case KindKrkr:
 		// 真正的入口在 data.xp3 内部，扫描阶段读不到；这里给 KAG 约定的入口名，
 		// 和 krkr::detect 返回的 storage name 一致（相对数据根，'/' 分隔）。

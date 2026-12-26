@@ -195,12 +195,17 @@ func hasKiriKiriDataArchive(directory string) bool {
 // isKrkrDirectory 识别 KiriKiri 的数据目录：任意 *.xp3，或 start.tjs /
 // first.ks / scenario/*.ks 这类散装脚本。规则与 enginec 的 krkr::detect 对齐，
 // 避免库扫描显示的 brand 与真正打开时的识别结果不同。
+func isTyranoRoot(directory string) bool {
+	return core.FileExists(filepath.Join(directory, "index.html")) &&
+		core.DirExists(filepath.Join(directory, "tyrano"))
+}
+
+func isArtemisRoot(directory string) bool {
+	return core.FileExists(filepath.Join(directory, "root.pfs"))
+}
+
 func isTyranoDirectory(directory string) bool {
-	check := func(d string) bool {
-		return core.FileExists(filepath.Join(d, "index.html")) &&
-			core.DirExists(filepath.Join(d, "tyrano"))
-	}
-	return check(directory) || check(filepath.Dir(directory))
+	return isTyranoRoot(directory) || isTyranoRoot(filepath.Dir(directory))
 }
 
 func isKrkrDirectory(directory string) bool {

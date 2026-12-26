@@ -46,3 +46,51 @@ func TestScanAutoDiscoversRegisteredBrand(t *testing.T) {
 		t.Fatal("HasPlayableData should return true for auto-discovered brand")
 	}
 }
+
+func TestScanTyranoNotStolenByKiriKiri(t *testing.T) {
+	root := t.TempDir()
+	gameDir := filepath.Join(root, "sakuya")
+	for _, d := range []string{
+		filepath.Join(gameDir, "tyrano"),
+		filepath.Join(gameDir, "data", "scenario"),
+	} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	_ = os.WriteFile(filepath.Join(gameDir, "index.html"), []byte("<html></html>"), 0o644)
+	_ = os.WriteFile(filepath.Join(gameDir, "data", "scenario", "first.ks"), []byte("*start"), 0o644)
+	_ = os.WriteFile(filepath.Join(gameDir, "cover.png"), []byte("png"), 0o644)
+
+	entries := Scan(root)
+	if len(entries) != 1 {
+		t.Fatalf("expected 1 entry, got %d", len(entries))
+	}
+	if entries[0].BrandID != "tyrano" {
+		t.Fatalf("BrandID = %q, want tyrano (must not be stolen by krkr)", entries[0].BrandID)
+	}
+	if entries[0].CoverPath == "" {
+		t.Fatal("expected cover.png to be detected for TyranoScript")
+	}
+}
+
+func TestScanArtemisDiscovered(t *testing.T) {
+	root := t.TempDir()
+	gameDir := filepath.Join(root, "kusari")
+	if err := os.MkdirAll(gameDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	_ = os.WriteFile(filepath.Join(gameDir, "root.pfs"), []byte("pf8"), 0o644)
+	_ = os.WriteFile(filepath.Join(gameDir, "cover.png"), []byte("png"), 0o644)
+
+	entries := Scan(root)
+	if len(entries) != 1 {
+		t.Fatalf("expected 1 entry, got %d", len(entries))
+	}
+	if entries[0].BrandID != "artemis" {
+		t.Fatalf("BrandID = %q, want artemis", entries[0].BrandID)
+	}
+	if entries[0].CoverPath == "" {
+		t.Fatal("expected cover.png to be detected for Artemis")
+	}
+}
