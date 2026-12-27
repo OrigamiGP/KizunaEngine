@@ -296,6 +296,38 @@ func TestTitleSubmenusExposedAndSelectable(t *testing.T) {
 	}
 }
 
+func TestDecodeSpeakerGBKAndLegacyFixes(t *testing.T) {
+	cases := []struct {
+		raw  []byte
+		want string
+	}{
+		{[]byte{0xc5, 0xae, 0x0a}, "女"}, // C5 AE passes utf8.Valid as Ů -> MUST decode as GBK 女!
+		{[]byte{0xba, 0xcd, 0xca, 0xf7, 0x0a}, "和树"},
+		{[]byte{0xcc, 0xd2, 0xbb, 0xaa, 0x0a}, "桃华"},
+		{[]byte{0xbd, 0xf0, 0xc9, 0xad, 0x0a}, "金森"},
+		{[]byte{0x88, 0xe3, 0x8e, 0xd2, 0x0a}, "医生"},
+		{[]byte{0xc4, 0xd0, 0x82, 0x53, 0x0a}, "男4"},
+		{[]byte{0xc4, 0xd0, 0x82, 0xcc, 0x90, 0xba, 0x0a}, "男声"},
+		{[]byte("桃华"), "桃华"}, // genuine UTF-8 still works
+	}
+	for _, tc := range cases {
+		if got := decodeSpeaker(tc.raw); got != tc.want {
+			t.Fatalf("decodeSpeaker(%x) = %q, want %q", tc.raw, got, tc.want)
+		}
+	}
+}
+
+func TestParseInitINISystemSEsAndNonCollidingAudioChannels(t *testing.T) {
+	ini := []byte("SYSTEM_SELECT sys\\sys_select.ogg\nSYSTEM_CANCEL sys\\sys_cancel.ogg\nSYSTEM_INTERSECT sys\\sys_intersect.ogg\nClickSE sys\\se00_0046_click.ogg\n")
+	cfg := parseInitINI(ini)
+	if cfg.SysSelectSE != `sys\sys_select.ogg` || cfg.SysCancelSE != `sys\sys_cancel.ogg` || cfg.SysIntersectSE != `sys\sys_intersect.ogg` || cfg.ClickSE != `sys\se00_0046_click.ogg` {
+		t.Fatalf("unexpected init SEs: %+v", cfg)
+	}
+	if audioChBGM == audioChVoice || audioChBGM == audioChUISERingBase || audioChVoice == audioChScriptSEBase {
+		t.Fatal("audio channels must not collide")
+	}
+}
+
 func TestParseAdvScript2Minimal(t *testing.T) {
 	var b bytes.Buffer
 	b.WriteString(advScriptMagic)

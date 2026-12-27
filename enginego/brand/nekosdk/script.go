@@ -102,12 +102,35 @@ func (sc *AdvScript) Node(id int32) *AdvNode {
 	return &sc.Nodes[idx]
 }
 
+// isGenuineUTF8Text returns true only when raw is valid UTF-8 whose non-ASCII runes
+// are real 3-byte CJK/punctuation (>= 0x2000), preventing 2-byte GBK characters
+// like 女 (0xC5 0xAE) from being misread as Latin-Extended UTF-8 (Ů).
+func isGenuineUTF8Text(raw []byte) bool {
+	if !utf8.Valid(raw) {
+		return false
+	}
+	hasCJK := false
+	for len(raw) > 0 {
+		r, sz := utf8.DecodeRune(raw)
+		if r == utf8.RuneError && sz == 1 {
+			return false
+		}
+		if r >= 0x80 {
+			if r < 0x2000 {
+				return false // reject 2-byte Latin/Cyrillic collisions with GBK (e.g. C5 AE -> Ů)
+			}
+			hasCJK = true
+		}
+		raw = raw[sz:]
+	}
+	return hasCJK
+}
+
 // decodeText decodes UTF-8 or GBK/GB18030 script dialogue strings cleanly.
 func decodeText(raw []byte) string {
 	if len(raw) == 0 {
 		return ""
 	}
-	// If valid UTF-8 and contains multi-byte UTF-8 sequences, use directly.
 	hasHigh := false
 	for _, b := range raw {
 		if b >= 0x80 {
@@ -118,9 +141,7 @@ func decodeText(raw []byte) string {
 	if !hasHigh {
 		return string(raw)
 	}
-	if utf8.Valid(raw) {
-		// Check if it looks like genuine UTF-8 (3-byte CJK E4..E9 or E3 punctuation or EF fullwidth).
-		// GBK rarely passes strict utf8.Valid for multi-char Chinese sentences, so utf8.Valid is reliable.
+	if isGenuineUTF8Text(raw) {
 		return string(raw)
 	}
 	if out, err := simplifiedchinese.GBK.NewDecoder().Bytes(raw); err == nil {
@@ -132,6 +153,26 @@ func decodeText(raw []byte) string {
 	return decodeSJISBytes(raw)
 }
 
+// Known untranslated or mixed-Shift-JIS speaker byte sequences in the GPT4 patch.
+var legacySpeakerFixes = map[string]string{
+	"\x88\xe3\x8e\xd2":                               "医生",
+	"\xc4\xd0\x82\x53":                               "男4",
+	"\xc4\xd0\x82\xcc\x90\xba":                       "男声",
+	"\x90\xa7\x95\x9e\x82\xf0\x92\x85\x82\xbd\xc4\xd0": "穿制服的男人",
+	"\xcc\xd2\xbb\xaa\xd3\xeb\x8e\xfb\x98\x5e\x8d\xcf\x82\xdd": "桃华与和树",
+}
+
+func decodeSpeaker(raw []byte) string {
+	trimmed := bytes.TrimRight(raw, "\r\n \t\x00")
+	if len(trimmed) == 0 {
+		return ""
+	}
+	if fixed, ok := legacySpeakerFixes[string(trimmed)]; ok {
+		return fixed
+	}
+	return strings.TrimSpace(decodeText(trimmed))
+}
+
 func cleanDialogue(s string) string {
 	s = strings.ReplaceAll(s, "\r\n", "\n")
 	s = strings.ReplaceAll(s, "\r", "\n")
@@ -140,29 +181,36 @@ func cleanDialogue(s string) string {
 }
 
 type gameConfig struct {
-	AppName   string
-	Width     int
-	Height    int
-	TitleBGM  string
-	ClickSE   string
-	FirstFlow string
-	MainFlow  string
-	SubFlow   string
-	ExFlow    string
-	ExFlow2   string
+	AppName        string
+	Width          int
+	Height         int
+	TitleBGM       string
+	ClickSE        string
+	SysSelectSE    string
+	SysCancelSE    string
+	SysIntersectSE string
+	FirstFlow      string
+	MainFlow       string
+	SubFlow        string
+	ExFlow         string
+	ExFlow2        string
 }
 
 func parseInitINI(data []byte) gameConfig {
 	cfg := gameConfig{
-		AppName:   "隣人に壊されていく俺の妻",
-		Width:     1280,
-		Height:    720,
-		TitleBGM:  "bgm\\bgm08.ogg",
-		FirstFlow: "flow\\flow00_000.txt",
-		MainFlow:  "flow\\flow01_000.txt",
-		SubFlow:   "flow\\flow02_000.txt",
-		ExFlow:    "sys_1\\flow\\flow_ex_000.txt",
-		ExFlow2:   "sys_3\\flow\\flow_ex2_000.txt",
+		AppName:        "隣人に壊されていく俺の妻",
+		Width:          1280,
+		Height:         720,
+		TitleBGM:       "bgm\\bgm08.ogg",
+		ClickSE:        "sys\\se00_0046_click.ogg",
+		SysSelectSE:    "sys\\sys_select.ogg",
+		SysCancelSE:    "sys\\sys_cancel.ogg",
+		SysIntersectSE: "sys\\sys_intersect.ogg",
+		FirstFlow:      "flow\\flow00_000.txt",
+		MainFlow:       "flow\\flow01_000.txt",
+		SubFlow:        "flow\\flow02_000.txt",
+		ExFlow:         "sys_1\\flow\\flow_ex_000.txt",
+		ExFlow2:        "sys_3\\flow\\flow_ex2_000.txt",
 	}
 	text := decodeSJISBytes(data)
 	sc := bufio.NewScanner(strings.NewReader(text))
@@ -191,6 +239,12 @@ func parseInitINI(data []byte) gameConfig {
 			cfg.TitleBGM = v
 		case "ClickSE":
 			cfg.ClickSE = v
+		case "SYSTEM_SELECT":
+			cfg.SysSelectSE = v
+		case "SYSTEM_CANCEL":
+			cfg.SysCancelSE = v
+		case "SYSTEM_INTERSECT":
+			cfg.SysIntersectSE = v
 		case "FirstFlow":
 			cfg.FirstFlow = v
 		case "MainFlow1":

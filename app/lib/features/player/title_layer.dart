@@ -93,6 +93,10 @@ class TitleLayer extends ConsumerWidget {
                       // 菜单存在时本来就会提前 return，不会重复处理。
                       child: Listener(
                         behavior: HitTestBehavior.opaque,
+                        onPointerDown: (_) => notifier.hover(
+                          item.x + item.width ~/ 2,
+                          item.y + item.height ~/ 2,
+                        ),
                         onPointerUp: (_) => _select(context, item),
                         child: MouseRegion(
                           cursor: SystemMouseCursors.click,

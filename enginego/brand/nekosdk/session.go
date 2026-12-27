@@ -153,18 +153,23 @@ type Session struct {
 	choices          []string
 	choiceImg        string
 
-	// Audio state
-	bgm          string
-	bgmRel       string
-	lastVoice    string
-	audioQueue   []core.AudioEvent
-	audioMatPath map[string]string
+	// Audio state (non-colliding KizunaEngine channel map; 0xFFFFFFFF = noTarget)
+	bgm              string
+	bgmRel           string
+	lastVoice        string
+	audioQueue       []core.AudioEvent
+	audioMatPath     map[string]string
+	activeSEChs      map[uint32]bool
+	activeBGVoiceChs map[uint32]bool
+	uiSERing         uint32
 
 	// Native 1:1 rinjin.exe UI state
 	ui              uiMode
 	uiPrev          uiMode
 	titleSub        int  // 0=none, 1=start submenu, 2=gallery submenu
 	titleRouteSub   bool // route A..D sub-submenu open
+	titleSubFocus   int  // focused item index in active submenu (for highlight + tooltip)
+	titleRouteFocus int  // focused item index in route A..D sub-submenu
 	kodawari        bool // true=拘り表現 (default), false=通常表現
 	slotPage        int  // 0..9 normal pages, 10=QuickSave page
 	qSaveCursor     int
@@ -181,10 +186,20 @@ type Session struct {
 	hoverX          int
 	hoverY          int
 	hoverValid      bool
+	lastHoverKey    string
 	hostReq         string
 	hostReqSerial   uint32
 	lastErr         string
 }
+
+const (
+	audioNoTarget       = uint32(0xFFFFFFFF)
+	audioChBGM          = uint32(1)
+	audioChVoice        = uint32(2)
+	audioChBGVoiceBase  = uint32(100)
+	audioChScriptSEBase = uint32(200)
+	audioChUISERingBase = uint32(500)
+)
 
 func New() *Session {
 	return &Session{
@@ -199,6 +214,8 @@ func New() *Session {
 		imgCache:         make(map[string]*image.RGBA),
 		thumbCache:       make(map[string]*image.RGBA),
 		audioMatPath:     make(map[string]string),
+		activeSEChs:      make(map[uint32]bool),
+		activeBGVoiceChs: make(map[uint32]bool),
 		frame:            image.NewRGBA(image.Rect(0, 0, defaultWidth, defaultHeight)),
 		dirty:            true,
 		showMessageFrame: true,
@@ -310,9 +327,42 @@ func (s *Session) emitHostRequest(req string) {
 	s.hostReqSerial++
 }
 
+func (s *Session) playUISE(rel string, vol float64) {
+	if rel == "" {
+		return
+	}
+	ch := audioChUISERingBase + (s.uiSERing % 8)
+	s.uiSERing++
+	s.playSE(rel, vol, false, ch)
+}
+
+// playClickSE plays rinjin.exe SYSTEM_SELECT (sys\sys_select.ogg) on UI confirm clicks.
 func (s *Session) playClickSE() {
+	if s.cfg.SysSelectSE != "" {
+		s.playUISE(s.cfg.SysSelectSE, 0.85)
+	} else if s.cfg.ClickSE != "" {
+		s.playUISE(s.cfg.ClickSE, 0.85)
+	}
+}
+
+// playCancelSE plays rinjin.exe SYSTEM_CANCEL (sys\sys_cancel.ogg) on UI back/cancel.
+func (s *Session) playCancelSE() {
+	if s.cfg.SysCancelSE != "" {
+		s.playUISE(s.cfg.SysCancelSE, 0.85)
+	}
+}
+
+// playIntersectSE plays rinjin.exe SYSTEM_INTERSECT (sys\sys_intersect.ogg) on button focus/hover.
+func (s *Session) playIntersectSE() {
+	if s.cfg.SysIntersectSE != "" {
+		s.playUISE(s.cfg.SysIntersectSE, 0.75)
+	}
+}
+
+// playDialogueClickSE plays rinjin.exe ClickSE (sys\se00_0046_click.ogg) on dialogue advance.
+func (s *Session) playDialogueClickSE() {
 	if s.cfg.ClickSE != "" {
-		s.playSE(s.cfg.ClickSE, 0.75, false, 0)
+		s.playUISE(s.cfg.ClickSE, 0.70)
 	}
 }
 
@@ -636,7 +686,7 @@ func (s *Session) stepScr() bool {
 		if s.pendingDirty {
 			s.commitPendingSprites()
 		}
-		s.curSpeaker = strings.TrimSpace(decodeText(n.Strs[0]))
+		s.curSpeaker = decodeSpeaker(n.Strs[0])
 		s.curText = cleanDialogue(decodeText(n.Strs[1]))
 		s.msgVisible = true
 		s.hideMsgBox = false
@@ -741,27 +791,52 @@ func (s *Session) stepScr() bool {
 			vol = 0.8
 		}
 		if p != "" {
-			s.playSE(p, vol, n.Ints[8] != 0, uint32(n.Ints[4]))
+			// In NEKOSDK_ADVSCRIPT2 op 35: ints[8]==0 means infinite loop (ambient), ints[8]==1 means play once!
+			loop := n.Ints[8] == 0
+			ch := audioChScriptSEBase + uint32(maxInt(0, int(n.Ints[4])))
+			s.activeSEChs[ch] = true
+			s.playSE(p, vol, loop, ch)
 		}
 		s.scrNodeID = n.Ints[36]
-	case 36, 37:
-		s.audioQueue = append(s.audioQueue, core.AudioEvent{Kind: 4})
+	case 36: // SE stop single channel (KzAudioKind.stopSe == 5)
+		ch := audioChScriptSEBase + uint32(maxInt(0, int(n.Ints[4])))
+		delete(s.activeSEChs, ch)
+		s.audioQueue = append(s.audioQueue, core.AudioEvent{Kind: 5, Channel: ch, Group: audioNoTarget})
+		s.scrNodeID = n.Ints[36]
+	case 37: // SE stop all channels (KzAudioKind.stopSe == 5)
+		for ch := range s.activeSEChs {
+			s.audioQueue = append(s.audioQueue, core.AudioEvent{Kind: 5, Channel: ch, Group: audioNoTarget})
+		}
+		s.activeSEChs = make(map[uint32]bool)
+		s.audioQueue = append(s.audioQueue, core.AudioEvent{Kind: 5, Channel: audioNoTarget, Group: audioNoTarget})
 		s.scrNodeID = n.Ints[36]
 	case 40:
 		s.stopAudioAll()
 		s.scrNodeID = n.Ints[36]
-	case 41:
+	case 41: // Background / looping voice (e.g. breathing ch 5/6; ints[8]==0 means loop)
 		p := strings.TrimSpace(decodeSJISBytes(n.Strs[0]))
 		vol := float64(n.Ints[5]) / 100.0
 		if vol <= 0 || vol > 1.0 {
 			vol = 0.8
 		}
 		if p != "" {
-			s.playVoice(p, vol)
+			loop := n.Ints[8] == 0
+			ch := audioChBGVoiceBase + uint32(maxInt(0, int(n.Ints[4])))
+			s.activeBGVoiceChs[ch] = true
+			s.playBGVoice(p, vol, loop, ch)
 		}
 		s.scrNodeID = n.Ints[36]
-	case 42, 43:
-		s.audioQueue = append(s.audioQueue, core.AudioEvent{Kind: 5})
+	case 42: // Voice stop single channel (KzAudioKind.stopVoice == 4)
+		ch := audioChBGVoiceBase + uint32(maxInt(0, int(n.Ints[4])))
+		delete(s.activeBGVoiceChs, ch)
+		s.audioQueue = append(s.audioQueue, core.AudioEvent{Kind: 4, Channel: ch, Group: audioNoTarget})
+		s.scrNodeID = n.Ints[36]
+	case 43: // Voice stop all (KzAudioKind.stopVoice == 4)
+		s.audioQueue = append(s.audioQueue, core.AudioEvent{Kind: 4, Channel: audioChVoice, Group: audioNoTarget})
+		for ch := range s.activeBGVoiceChs {
+			s.audioQueue = append(s.audioQueue, core.AudioEvent{Kind: 4, Channel: ch, Group: audioNoTarget})
+		}
+		s.activeBGVoiceChs = make(map[uint32]bool)
 		s.scrNodeID = n.Ints[36]
 	case 60:
 		if s.inReplay {
@@ -840,14 +915,15 @@ func (s *Session) playBGM(rel string, vol float64, loop bool) {
 		Path:    p,
 		Volume:  vol,
 		Loop:    loop,
-		Channel: 0,
+		Channel: audioChBGM,
+		Group:   audioNoTarget,
 	})
 }
 
 func (s *Session) stopBGM() {
 	s.bgm = ""
 	s.bgmRel = ""
-	s.audioQueue = append(s.audioQueue, core.AudioEvent{Kind: 3})
+	s.audioQueue = append(s.audioQueue, core.AudioEvent{Kind: 3, Channel: audioChBGM, Group: audioNoTarget})
 }
 
 func (s *Session) playSE(rel string, vol float64, loop bool, ch uint32) {
@@ -861,6 +937,7 @@ func (s *Session) playSE(rel string, vol float64, loop bool, ch uint32) {
 		Volume:  vol,
 		Loop:    loop,
 		Channel: ch,
+		Group:   audioNoTarget,
 	})
 }
 
@@ -874,14 +951,32 @@ func (s *Session) playVoice(rel string, vol float64) {
 		Kind:    2,
 		Path:    p,
 		Volume:  vol,
-		Channel: 1,
+		Channel: audioChVoice,
+		Group:   audioNoTarget,
+	})
+}
+
+func (s *Session) playBGVoice(rel string, vol float64, loop bool, ch uint32) {
+	p := s.materializeAudio(rel, "voice")
+	if p == "" {
+		return
+	}
+	s.audioQueue = append(s.audioQueue, core.AudioEvent{
+		Kind:    2,
+		Path:    p,
+		Volume:  vol,
+		Loop:    loop,
+		Channel: ch,
+		Group:   audioNoTarget,
 	})
 }
 
 func (s *Session) stopAudioAll() {
 	s.bgm = ""
 	s.bgmRel = ""
-	s.audioQueue = append(s.audioQueue, core.AudioEvent{Kind: 9})
+	s.activeSEChs = make(map[uint32]bool)
+	s.activeBGVoiceChs = make(map[uint32]bool)
+	s.audioQueue = append(s.audioQueue, core.AudioEvent{Kind: 9, Channel: audioNoTarget, Group: audioNoTarget})
 }
 
 // =========================================================================
@@ -1232,7 +1327,9 @@ func (s *Session) handleRightMenubarClick(px, py int) (bool, core.Step, error) {
 		if !rightMenuRect(c).contains(px, py) {
 			continue
 		}
-		s.playClickSE()
+		if c != 8 {
+			s.playClickSE()
+		}
 		switch c {
 		case 0: // セーブ
 			if s.canSaveNow() {
@@ -1327,13 +1424,22 @@ func (s *Session) renderTitle() {
 
 	// Start Submenu (X=362)
 	if s.titleSub == 1 {
+		for i := 0; i < 6; i++ {
+			if (i == 4 && !s.hasExFlow) || (i == 5 && !s.hasExFlow2) {
+				continue
+			}
+			if s.isHovered(titleStartSubRect(i)) {
+				s.titleSubFocus = i
+				break
+			}
+		}
 		d61 := s.loadImage("obj/d006_001.bmp")
 		for i := 0; i < 3; i++ {
 			r := titleStartSubRect(i)
 			row := 0
 			if i == 2 && s.titleRouteSub {
 				row = 2
-			} else if s.isHovered(r) {
+			} else if !s.titleRouteSub && (s.isHovered(r) || s.titleSubFocus == i) {
 				row = 1
 				tipImg, tipRows, tipRow = "obj/d007_001.bmp", 3, i
 			}
@@ -1343,7 +1449,7 @@ func (s *Session) renderTitle() {
 		if d64 := s.loadImage("obj/d006_004.bmp"); d64 != nil {
 			r := titleStartSubRect(3)
 			row := 0
-			if s.isHovered(r) {
+			if !s.titleRouteSub && (s.isHovered(r) || s.titleSubFocus == 3) {
 				row = 1
 				tipImg, tipRows, tipRow = "obj/d007_004.bmp", 1, 0
 			}
@@ -1354,7 +1460,7 @@ func (s *Session) renderTitle() {
 			if d24 := s.loadImage("sys_1/obj/d206_004.bmp"); d24 != nil {
 				r := titleStartSubRect(4)
 				row := 0
-				if s.isHovered(r) {
+				if !s.titleRouteSub && (s.isHovered(r) || s.titleSubFocus == 4) {
 					row = 1
 					tipImg, tipRows, tipRow = "sys_1/obj/d207_005.bmp", 1, 0
 				}
@@ -1366,7 +1472,7 @@ func (s *Session) renderTitle() {
 			if d34 := s.loadImage("sys_3/obj/d306_004.bmp"); d34 != nil {
 				r := titleStartSubRect(5)
 				row := 0
-				if s.isHovered(r) {
+				if !s.titleRouteSub && (s.isHovered(r) || s.titleSubFocus == 5) {
 					row = 1
 					tipImg, tipRows, tipRow = "sys_3/obj/d307_005.bmp", 1, 0
 				}
@@ -1375,11 +1481,17 @@ func (s *Session) renderTitle() {
 		}
 		// Route sub-submenu (X=574: ルートA~D)
 		if s.titleRouteSub {
+			for i := 0; i < 4; i++ {
+				if s.isHovered(titleRouteSubRect(i)) {
+					s.titleRouteFocus = i
+					break
+				}
+			}
 			if d62 := s.loadImage("obj/d006_002.bmp"); d62 != nil {
 				for i := 0; i < 4; i++ {
 					r := titleRouteSubRect(i)
 					row := 0
-					if s.isHovered(r) {
+					if s.isHovered(r) || s.titleRouteFocus == i {
 						row = 1
 						tipImg, tipRows, tipRow = "obj/d007_002.bmp", 4, i
 					}
@@ -1391,11 +1503,17 @@ func (s *Session) renderTitle() {
 
 	// Gallery Submenu (X=362)
 	if s.titleSub == 2 {
+		for i := 0; i < 3; i++ {
+			if s.isHovered(titleGallerySubRect(i)) {
+				s.titleSubFocus = i
+				break
+			}
+		}
 		if d63 := s.loadImage("obj/d006_003.bmp"); d63 != nil {
 			for i := 0; i < 3; i++ {
 				r := titleGallerySubRect(i)
 				row := 0
-				if s.isHovered(r) {
+				if s.isHovered(r) || s.titleSubFocus == i {
 					row = 1
 					tipImg, tipRows, tipRow = "obj/d007_003.bmp", 3, i
 				}
@@ -1736,7 +1854,6 @@ func (s *Session) renderCGGrid() {
 
 func (s *Session) handleCGGridClick(px, py int) (core.Step, error) {
 	if galleryBackRect.contains(px, py) {
-		s.playClickSE()
 		return s.handleCancel()
 	}
 	for c := 0; c < 2; c++ {
@@ -1995,7 +2112,7 @@ func (s *Session) handleCGViewClick(px, py int) (core.Step, error) {
 		return s.step, nil
 	}
 	if cgActRects[2].contains(px, py) {
-		s.playClickSE()
+		s.playCancelSE()
 		s.ui = uiCGGrid
 		if s.cfg.TitleBGM != "" {
 			s.playBGM(s.cfg.TitleBGM, 0.85, true)
@@ -2071,7 +2188,6 @@ func (s *Session) renderReplay() {
 
 func (s *Session) handleReplayClick(px, py int) (core.Step, error) {
 	if galleryBackRect.contains(px, py) {
-		s.playClickSE()
 		return s.handleCancel()
 	}
 	for c := 0; c < 2; c++ {
@@ -2654,7 +2770,8 @@ func (s *Session) handleGameplayClick(px, py int) (core.Step, error) {
 						Kind:    2,
 						Path:    s.lastVoice,
 						Volume:  1.0,
-						Channel: 1,
+						Channel: audioChVoice,
+						Group:   audioNoTarget,
 					})
 				}
 			case 2: // LogMode
@@ -2743,6 +2860,7 @@ func wrapText(text string, maxUnits int) []string {
 func (s *Session) Advance() (core.Step, error) {
 	if s.ui != uiNone {
 		if s.ui == uiCGView {
+			s.playClickSE()
 			s.advanceCGVariant(1)
 		}
 		return s.step, nil
@@ -2755,6 +2873,7 @@ func (s *Session) Advance() (core.Step, error) {
 	if s.step == core.StepAwaitChoice {
 		return s.step, nil
 	}
+	s.playDialogueClickSE()
 	s.step = core.StepContinue
 	return s.Run(4096)
 }
@@ -2771,11 +2890,152 @@ func (s *Session) Choose(index uint32) (core.Step, error) {
 	return s.Run(4096)
 }
 
+func (s *Session) hitHoverKey(px, py int) string {
+	switch s.ui {
+	case uiTitle:
+		for i := 0; i < 8; i++ {
+			if i == 5 || i == 7 {
+				continue
+			}
+			if titleMainRect(i).contains(px, py) {
+				return fmt.Sprintf("t_main_%d", i)
+			}
+		}
+		if s.titleSub == 1 {
+			for i := 0; i < 6; i++ {
+				if (i == 4 && !s.hasExFlow) || (i == 5 && !s.hasExFlow2) {
+					continue
+				}
+				if titleStartSubRect(i).contains(px, py) {
+					return fmt.Sprintf("t_sub1_%d", i)
+				}
+			}
+			if s.titleRouteSub {
+				for i := 0; i < 4; i++ {
+					if titleRouteSubRect(i).contains(px, py) {
+						return fmt.Sprintf("t_route_%d", i)
+					}
+				}
+			}
+		} else if s.titleSub == 2 {
+			for i := 0; i < 3; i++ {
+				if titleGallerySubRect(i).contains(px, py) {
+					return fmt.Sprintf("t_sub2_%d", i)
+				}
+			}
+		}
+	case uiCGGrid, uiReplay:
+		if galleryBackRect.contains(px, py) {
+			return "g_back"
+		}
+		for c := 0; c < 2; c++ {
+			if galleryCatRect(c).contains(px, py) {
+				return fmt.Sprintf("g_cat_%d", c)
+			}
+		}
+		if galleryKodawariRect(true).contains(px, py) {
+			return "g_kod_1"
+		}
+		if galleryKodawariRect(false).contains(px, py) {
+			return "g_kod_0"
+		}
+		for p := 0; p < 10; p++ {
+			if galleryPageRect(p).contains(px, py) {
+				return fmt.Sprintf("g_page_%d", p)
+			}
+		}
+		for i := 0; i < 12; i++ {
+			if galleryCardRect(i).contains(px, py) {
+				return fmt.Sprintf("g_card_%d", i)
+			}
+		}
+	case uiCGView:
+		if s.cgBarVisible {
+			if cgHideBarRect.contains(px, py) {
+				return "cgv_hide"
+			}
+			for i := 0; i < 3; i++ {
+				if cgZoomRects[i].contains(px, py) {
+					return fmt.Sprintf("cgv_z_%d", i)
+				}
+				if cgActRects[i].contains(px, py) {
+					return fmt.Sprintf("cgv_a_%d", i)
+				}
+			}
+			for i := 0; i < 5; i++ {
+				if cgNavRects[i].contains(px, py) {
+					return fmt.Sprintf("cgv_n_%d", i)
+				}
+			}
+		}
+	case uiMusic:
+		for i := 0; i < 9; i++ {
+			if rightMenuRect(i).contains(px, py) {
+				return fmt.Sprintf("rm_%d", i)
+			}
+		}
+		for i := 0; i < 10; i++ {
+			if musicTrackRect(i).contains(px, py) {
+				return fmt.Sprintf("mus_t_%d", i)
+			}
+		}
+		for i := 0; i < 7; i++ {
+			if musicCtrlRect(i).contains(px, py) {
+				return fmt.Sprintf("mus_c_%d", i)
+			}
+		}
+	case uiSave, uiLoad:
+		for i := 0; i < 9; i++ {
+			if rightMenuRect(i).contains(px, py) {
+				return fmt.Sprintf("rm_%d", i)
+			}
+		}
+		for p := 0; p < normalSlotPages; p++ {
+			if slotPageRect(p).contains(px, py) {
+				return fmt.Sprintf("sl_p_%d", p)
+			}
+		}
+		if slotQuickTabRect.contains(px, py) {
+			return "sl_pq"
+		}
+		for i := 0; i < slotsPerPage; i++ {
+			if slotCardRect(i).contains(px, py) {
+				return fmt.Sprintf("sl_c_%d", i)
+			}
+		}
+	case uiNone:
+		if s.step == core.StepAwaitChoice {
+			for i := 0; i < 2; i++ {
+				if choiceBtnRects[i].contains(px, py) {
+					return fmt.Sprintf("ch_%d", i)
+				}
+			}
+		} else if s.showMessageFrame && s.msgVisible && !s.hideMsgBox {
+			for i := 0; i < 3; i++ {
+				if msgRightBtnRects[i].contains(px, py) {
+					return fmt.Sprintf("mr_%d", i)
+				}
+			}
+			for i := 0; i < 9; i++ {
+				if msgBottomBtnRect(i).contains(px, py) {
+					return fmt.Sprintf("mb_%d", i)
+				}
+			}
+		}
+	}
+	return ""
+}
+
 func (s *Session) Pointer(op uint32, x int32, y int32) (core.Step, error) {
 	px, py := int(x), int(y)
 	if op == 1 {
 		if !s.hoverValid || s.hoverX != px || s.hoverY != py {
 			s.hoverX, s.hoverY, s.hoverValid = px, py, true
+			hk := s.hitHoverKey(px, py)
+			if hk != "" && hk != s.lastHoverKey {
+				s.playIntersectSE()
+			}
+			s.lastHoverKey = hk
 			s.dirty = true
 		}
 		return s.step, nil
@@ -2786,6 +3046,7 @@ func (s *Session) Pointer(op uint32, x int32, y int32) (core.Step, error) {
 	if op != 3 {
 		return s.step, nil
 	}
+	s.hoverX, s.hoverY, s.hoverValid = px, py, true
 	switch s.ui {
 	case uiTitle:
 		return s.handleTitleClick(px, py)
@@ -2809,19 +3070,23 @@ func (s *Session) handleCancel() (core.Step, error) {
 	switch s.ui {
 	case uiTitle:
 		if s.titleRouteSub {
+			s.playCancelSE()
 			s.titleRouteSub = false
 			s.dirty = true
 		} else if s.titleSub != 0 {
+			s.playCancelSE()
 			s.titleSub = 0
 			s.dirty = true
 		}
 	case uiCGView:
+		s.playCancelSE()
 		s.ui = uiCGGrid
 		if s.cfg.TitleBGM != "" {
 			s.playBGM(s.cfg.TitleBGM, 0.85, true)
 		}
 		s.dirty = true
 	case uiCGGrid, uiReplay, uiMusic:
+		s.playCancelSE()
 		if s.uiPrev == uiNone && (s.flowScript != "" || s.scrScript != "") {
 			s.ui = uiNone
 			s.dirty = true
@@ -2829,6 +3094,7 @@ func (s *Session) handleCancel() (core.Step, error) {
 			s.enterTitle()
 		}
 	case uiSave, uiLoad:
+		s.playCancelSE()
 		if s.uiPrev != uiNone {
 			s.ui = s.uiPrev
 		} else {
@@ -2839,6 +3105,7 @@ func (s *Session) handleCancel() (core.Step, error) {
 		}
 		s.dirty = true
 	case uiNone:
+		s.playCancelSE()
 		if s.hideMsgBox {
 			s.hideMsgBox = false
 		} else if s.inReplay {
@@ -2937,41 +3204,55 @@ func (s *Session) SelectTitleItem(key string) (core.Step, error) {
 			s.titleSub = 0
 		} else {
 			s.titleSub = 1
+			s.titleSubFocus = 0
 		}
 		s.titleRouteSub = false
 		s.dirty = true
 	case "sub_prologue":
+		s.titleSubFocus = 0
 		s.startFlow(s.cfg.FirstFlow, false)
 		return s.Run(4096)
 	case "sub_main":
+		s.titleSubFocus = 1
 		s.startFlow(s.cfg.MainFlow, false)
 		return s.Run(4096)
 	case "sub_route":
+		s.titleSubFocus = 2
 		s.titleRouteSub = !s.titleRouteSub
+		if s.titleRouteSub {
+			s.titleRouteFocus = 0
+		}
 		s.dirty = true
 	case "sub_momoka":
+		s.titleSubFocus = 3
 		s.startFlow(s.cfg.SubFlow, false)
 		return s.Run(4096)
 	case "sub_kanamori":
+		s.titleSubFocus = 4
 		if s.hasExFlow {
 			s.startFlow(s.cfg.ExFlow, false)
 			return s.Run(4096)
 		}
 	case "sub_epilogue":
+		s.titleSubFocus = 5
 		if s.hasExFlow2 {
 			s.startFlow(s.cfg.ExFlow2, false)
 			return s.Run(4096)
 		}
 	case "route_a":
+		s.titleRouteFocus = 0
 		s.startFlowAt(s.cfg.MainFlow, routeEntryNodes[0], false)
 		return s.Run(4096)
 	case "route_b":
+		s.titleRouteFocus = 1
 		s.startFlowAt(s.cfg.MainFlow, routeEntryNodes[1], false)
 		return s.Run(4096)
 	case "route_c":
+		s.titleRouteFocus = 2
 		s.startFlowAt(s.cfg.MainFlow, routeEntryNodes[2], false)
 		return s.Run(4096)
 	case "route_d":
+		s.titleRouteFocus = 3
 		s.startFlowAt(s.cfg.MainFlow, routeEntryNodes[3], false)
 		return s.Run(4096)
 	case "load":
@@ -2993,20 +3274,24 @@ func (s *Session) SelectTitleItem(key string) (core.Step, error) {
 			s.titleSub = 0
 		} else {
 			s.titleSub = 2
+			s.titleSubFocus = 0
 		}
 		s.titleRouteSub = false
 		s.dirty = true
 	case "cg":
+		s.titleSubFocus = 0
 		s.uiPrev = uiTitle
 		s.ui = uiCGGrid
 		s.step = core.StepAwaitInput
 		s.dirty = true
 	case "replay":
+		s.titleSubFocus = 1
 		s.uiPrev = uiTitle
 		s.ui = uiReplay
 		s.step = core.StepAwaitInput
 		s.dirty = true
 	case "music":
+		s.titleSubFocus = 2
 		s.uiPrev = uiTitle
 		s.ui = uiMusic
 		s.step = core.StepAwaitInput
