@@ -66,26 +66,40 @@ type spriteObj struct {
 	Visible bool   `json:"visible"`
 }
 
+type savedLoopAudio struct {
+	Path string  `json:"path"`
+	Vol  float64 `json:"vol"`
+	Loop bool    `json:"loop"`
+}
+
 type saveData struct {
-	SavedAt    string            `json:"saved_at"`
-	Progress   string            `json:"progress,omitempty"`
-	RouteMode  int               `json:"route_mode,omitempty"` // 0=通常進行, 1..4=ルートA..D, -1=non-main
-	Summary    string            `json:"summary"`
-	Locked     bool              `json:"locked,omitempty"`
-	FlowScript string            `json:"flow_script"`
-	FlowNodeID int32             `json:"flow_node_id"`
-	ScrScript  string            `json:"scr_script"`
-	ScrNodeID  int32             `json:"scr_node_id"`
-	LastChoice int               `json:"last_choice"`
-	LocalVars  map[string]int32  `json:"local_vars,omitempty"`
-	Sprites    map[int]spriteObj `json:"sprites"`
-	BgmRel     string            `json:"bgm_rel"`
-	LastVoice  string            `json:"last_voice"`
-	Speaker    string            `json:"speaker"`
-	Text       string            `json:"text"`
-	MsgVisible bool              `json:"msg_visible"`
-	Choices    []string          `json:"choices,omitempty"`
-	ChoiceImg  string            `json:"choice_img,omitempty"`
+	SavedAt        string                    `json:"saved_at"`
+	Progress       string                    `json:"progress,omitempty"`
+	RouteMode      int                       `json:"route_mode,omitempty"` // 0=通常進行, 1..4=ルートA..D, -1=non-main
+	Summary        string                    `json:"summary"`
+	Locked         bool                      `json:"locked,omitempty"`
+	FlowScript     string                    `json:"flow_script"`
+	FlowNodeID     int32                     `json:"flow_node_id"`
+	ScrScript      string                    `json:"scr_script"`
+	ScrNodeID      int32                     `json:"scr_node_id"`
+	CurScrNodeID   int32                     `json:"cur_scr_node_id,omitempty"`
+	LastChoice     int                       `json:"last_choice"`
+	LocalVars      map[string]int32          `json:"local_vars,omitempty"`
+	GlobalVars     map[string]int32          `json:"global_vars,omitempty"`
+	Sprites        map[int]spriteObj         `json:"sprites"`
+	PendingSprites map[int]spriteObj         `json:"pending_sprites,omitempty"`
+	PendingDirty   bool                      `json:"pending_dirty,omitempty"`
+	BgmRel         string                    `json:"bgm_rel"`
+	BgmVol         float64                   `json:"bgm_vol,omitempty"`
+	LastVoice      string                    `json:"last_voice"`
+	LastVoiceRel   string                    `json:"last_voice_rel,omitempty"`
+	ActiveSE       map[uint32]savedLoopAudio `json:"active_se,omitempty"`
+	ActiveBGVoice  map[uint32]savedLoopAudio `json:"active_bg_voice,omitempty"`
+	Speaker        string                    `json:"speaker"`
+	Text           string                    `json:"text"`
+	MsgVisible     bool                      `json:"msg_visible"`
+	Choices        []string                  `json:"choices,omitempty"`
+	ChoiceImg      string                    `json:"choice_img,omitempty"`
 }
 
 // Chinese fallback labels for Choices() when Flutter non-native overlay is active.
@@ -119,20 +133,23 @@ type Session struct {
 	replays          []replayEntry
 	bgmList          []string
 	kodawariToNormal map[string]string
+	normalToKodawari map[string]string
 	hasExFlow        bool
 	hasExFlow2       bool
 
 	// VM state
-	flowScript string
-	flowNodeID int32
-	scrScript  string
-	scrNodeID  int32
-	lastChoice int
-	localVars  map[string]int32
-	globalVars map[string]int32
-	inReplay   bool
-	returnToCG bool
-	step       core.Step
+	flowScript      string
+	flowNodeID      int32
+	scrScript       string
+	scrNodeID       int32
+	curScrNodeID    int32
+	lastChoice      int
+	localVars       map[string]int32
+	globalVars      map[string]int32
+	globalVarsDirty bool
+	inReplay        bool
+	returnToCG      bool
+	step            core.Step
 
 	// Stage state
 	pendingSprites map[int]spriteObj
@@ -163,14 +180,18 @@ type Session struct {
 	messageUnread    bool
 
 	// Audio state (non-colliding KizunaEngine channel map; 0xFFFFFFFF = noTarget)
-	bgm              string
-	bgmRel           string
-	lastVoice        string
-	audioQueue       []core.AudioEvent
-	audioMatPath     map[string]string
-	activeSEChs      map[uint32]bool
-	activeBGVoiceChs map[uint32]bool
-	uiSERing         uint32
+	bgm                string
+	bgmRel             string
+	bgmVol             float64
+	lastVoice          string
+	lastVoiceRel       string
+	audioQueue         []core.AudioEvent
+	audioMatPath       map[string]string
+	activeSEChs        map[uint32]bool
+	activeSEState      map[uint32]savedLoopAudio
+	activeBGVoiceChs   map[uint32]bool
+	activeBGVoiceState map[uint32]savedLoopAudio
+	uiSERing           uint32
 
 	// Native 1:1 rinjin.exe UI & config state
 	ui              uiMode
@@ -237,29 +258,33 @@ const (
 
 func New() *Session {
 	return &Session{
-		width:            defaultWidth,
-		height:           defaultHeight,
-		scriptCache:      make(map[string]*AdvScript),
-		kodawariToNormal: make(map[string]string),
-		localVars:        make(map[string]int32),
-		globalVars:       make(map[string]int32),
-		pendingSprites:   make(map[int]spriteObj),
-		activeSprites:    make(map[int]spriteObj),
-		imgCache:         make(map[string]*image.RGBA),
-		thumbCache:       make(map[string]*image.RGBA),
-		audioMatPath:     make(map[string]string),
-		activeSEChs:      make(map[uint32]bool),
-		activeBGVoiceChs: make(map[uint32]bool),
-		readSet:          make(map[string]bool),
-		userCfg:          defaultUserConfig(),
-		userCfgBackup:    defaultUserConfig(),
-		frame:            image.NewRGBA(image.Rect(0, 0, defaultWidth, defaultHeight)),
-		dirty:            true,
-		showMessageFrame: true,
-		kodawari:         true,
-		cgBarVisible:     true,
-		musicPlayingIdx:  -1,
-		musicLoop:        true,
+		width:              defaultWidth,
+		height:             defaultHeight,
+		scriptCache:        make(map[string]*AdvScript),
+		kodawariToNormal:   make(map[string]string),
+		normalToKodawari:   make(map[string]string),
+		localVars:          make(map[string]int32),
+		globalVars:         make(map[string]int32),
+		pendingSprites:     make(map[int]spriteObj),
+		activeSprites:      make(map[int]spriteObj),
+		imgCache:           make(map[string]*image.RGBA),
+		thumbCache:         make(map[string]*image.RGBA),
+		audioMatPath:       make(map[string]string),
+		activeSEChs:        make(map[uint32]bool),
+		activeSEState:      make(map[uint32]savedLoopAudio),
+		activeBGVoiceChs:   make(map[uint32]bool),
+		activeBGVoiceState: make(map[uint32]savedLoopAudio),
+		readSet:            make(map[string]bool),
+		userCfg:            defaultUserConfig(),
+		userCfgBackup:      defaultUserConfig(),
+		frame:              image.NewRGBA(image.Rect(0, 0, defaultWidth, defaultHeight)),
+		dirty:              true,
+		showMessageFrame:   true,
+		kodawari:           true,
+		bgmVol:             0.85,
+		cgBarVisible:       true,
+		musicPlayingIdx:    -1,
+		musicLoop:          true,
 	}
 }
 
@@ -278,6 +303,7 @@ func (s *Session) OpenExtras(dir string, _ []string, cacheDir string) (core.Info
 		s.cacheDir = filepath.Join(dir, ".kizuna_cache", "audio")
 	}
 	s.loadReadSet()
+	s.loadGlobalVars()
 	s.loadUserConfig()
 
 	st, err := OpenAssetStore(dir)
@@ -301,11 +327,17 @@ func (s *Session) OpenExtras(dir string, _ []string, cacheDir string) (core.Info
 	s.hasExFlow = s.cfg.ExFlow != "" && st.Has(s.cfg.ExFlow)
 	s.hasExFlow2 = s.cfg.ExFlow2 != "" && st.Has(s.cfg.ExFlow2)
 
-	// Load 拘り表現 <-> 通常表現 texture swap tables (base + DLC1 + DLC3)
+	// Load 拘り表現 <-> 通常表現 bidirectional texture swap tables (base + DLC1 + DLC2 + DLC3)
 	s.kodawariToNormal = make(map[string]string)
-	for _, p := range []string{"cfg/change_texture_list.ini", "sys_1/cfg/change_texture_list.ini", "sys_3/cfg/change_texture_list.ini"} {
+	s.normalToKodawari = make(map[string]string)
+	for _, p := range []string{
+		"cfg/change_texture_list.ini",
+		"sys_2/cfg/change_texture_list.ini",
+		"sys_1/cfg/change_texture_list.ini",
+		"sys_3/cfg/change_texture_list.ini",
+	} {
 		if raw, err := st.Read(p); err == nil {
-			parseChangeTextureListINI(raw, s.kodawariToNormal)
+			parseChangeTextureListINI(raw, s.kodawariToNormal, s.normalToKodawari)
 		}
 	}
 
@@ -341,6 +373,7 @@ func (s *Session) OpenExtras(dir string, _ []string, cacheDir string) (core.Info
 
 func (s *Session) Close() error {
 	s.flushReadSet()
+	s.flushGlobalVars()
 	s.saveUserConfig()
 	if s.store != nil {
 		_ = s.store.Close()
@@ -450,6 +483,9 @@ func (s *Session) startFlowAt(flowPath string, startNode int32, replay bool) {
 	s.backlog = s.backlog[:0]
 	s.scrScript = ""
 	s.scrNodeID = 0
+	s.curScrNodeID = 0
+	s.lastVoice = ""
+	s.lastVoiceRel = ""
 	s.flowScript = flowPath
 	s.routeMode = inferRouteMode(flowPath, startNode)
 	s.stopAudioAll()
@@ -474,6 +510,9 @@ func (s *Session) startFlow(flowPath string, replay bool) {
 
 func (s *Session) Start(entry uint32) (core.Step, error) {
 	if entry == 0 {
+		if s.ui == uiTitle && s.step == core.StepAwaitTitle && (s.bgm != "" || s.cfg.TitleBGM == "") {
+			return s.step, nil
+		}
 		s.enterTitle()
 		return s.step, nil
 	}
@@ -531,6 +570,7 @@ func (s *Session) setVar(scope, page, idx, op, val int32) {
 	m := s.localVars
 	if scope == 0 {
 		m = s.globalVars
+		s.globalVarsDirty = true
 	}
 	switch op {
 	case 0:
@@ -731,6 +771,7 @@ func (s *Session) stepScr() bool {
 		if s.pendingDirty {
 			s.commitPendingSprites()
 		}
+		s.curScrNodeID = n.ID
 		s.curSpeaker = decodeSpeaker(n.Strs[0])
 		s.curText = cleanDialogue(decodeText(n.Strs[1]))
 		s.msgVisible = true
@@ -741,7 +782,13 @@ func (s *Session) stepScr() bool {
 			v := strings.TrimSpace(decodeSJISBytes(n.Strs[2]))
 			if v != "" {
 				s.playVoice(v, 1.0)
+			} else {
+				s.lastVoice = ""
+				s.lastVoiceRel = ""
 			}
+		} else {
+			s.lastVoice = ""
+			s.lastVoiceRel = ""
 		}
 		s.scrNodeID = n.Ints[36]
 		s.step = core.StepAwaitInput
@@ -775,8 +822,14 @@ func (s *Session) stepScr() bool {
 		slot := int(n.Ints[7])
 		if sp, ok := s.pendingSprites[slot]; ok {
 			if n.Ints[20] != 0 {
-				sp.X = int(n.Ints[5])
-				sp.Y = int(n.Ints[6])
+				// ints[4]==1 means relative offset (delta), ints[4]==0 means absolute position.
+				if n.Ints[4] == 1 {
+					sp.X += int(n.Ints[5])
+					sp.Y += int(n.Ints[6])
+				} else {
+					sp.X = int(n.Ints[5])
+					sp.Y = int(n.Ints[6])
+				}
 			}
 			if n.Ints[21] != 0 {
 				if n.Ints[8] > 0 {
@@ -831,6 +884,24 @@ func (s *Session) stepScr() bool {
 	case 31, 32:
 		s.stopBGM()
 		s.scrNodeID = n.Ints[36]
+	case 33: // [ＢＧＭ音量変更]
+		vol := float64(n.Ints[5]) / 100.0
+		if vol < 0 {
+			vol = 0
+		}
+		if vol > 1.0 {
+			vol = 1.0
+		}
+		s.bgmVol = vol
+		if s.bgm != "" {
+			s.audioQueue = append(s.audioQueue, core.AudioEvent{
+				Kind:    audioKindVolume,
+				Volume:  s.effectiveBGMVol(vol),
+				Channel: audioChBGM,
+				Group:   audioNoTarget,
+			})
+		}
+		s.scrNodeID = n.Ints[36]
 	case 35:
 		p := strings.TrimSpace(decodeSJISBytes(n.Strs[0]))
 		vol := float64(n.Ints[5]) / 100.0
@@ -842,12 +913,18 @@ func (s *Session) stepScr() bool {
 			loop := n.Ints[8] == 0
 			ch := audioChScriptSEBase + uint32(maxInt(0, int(n.Ints[4])))
 			s.activeSEChs[ch] = true
+			if loop {
+				s.activeSEState[ch] = savedLoopAudio{Path: p, Vol: vol, Loop: true}
+			} else {
+				delete(s.activeSEState, ch)
+			}
 			s.playSE(p, vol, loop, ch)
 		}
 		s.scrNodeID = n.Ints[36]
 	case 36: // SE stop single channel
 		ch := audioChScriptSEBase + uint32(maxInt(0, int(n.Ints[4])))
 		delete(s.activeSEChs, ch)
+		delete(s.activeSEState, ch)
 		s.audioQueue = append(s.audioQueue, core.AudioEvent{Kind: audioKindStopSE, Channel: ch, Group: audioNoTarget})
 		s.scrNodeID = n.Ints[36]
 	case 37: // SE stop all channels
@@ -855,7 +932,30 @@ func (s *Session) stepScr() bool {
 			s.audioQueue = append(s.audioQueue, core.AudioEvent{Kind: audioKindStopSE, Channel: ch, Group: audioNoTarget})
 		}
 		s.activeSEChs = make(map[uint32]bool)
+		s.activeSEState = make(map[uint32]savedLoopAudio)
 		s.audioQueue = append(s.audioQueue, core.AudioEvent{Kind: audioKindStopSE, Channel: audioNoTarget, Group: audioNoTarget})
+		s.scrNodeID = n.Ints[36]
+	case 38: // [ＳＥ音量変更]
+		ch := audioChScriptSEBase + uint32(maxInt(0, int(n.Ints[4])))
+		vol := float64(n.Ints[5]) / 100.0
+		if vol < 0 {
+			vol = 0
+		}
+		if vol > 1.0 {
+			vol = 1.0
+		}
+		rel := ""
+		if st, ok := s.activeSEState[ch]; ok {
+			rel = st.Path
+			st.Vol = vol
+			s.activeSEState[ch] = st
+		}
+		s.audioQueue = append(s.audioQueue, core.AudioEvent{
+			Kind:    audioKindVolume,
+			Volume:  s.effectiveSEVol(rel, vol),
+			Channel: ch,
+			Group:   audioNoTarget,
+		})
 		s.scrNodeID = n.Ints[36]
 	case 40:
 		s.stopAudioAll()
@@ -870,12 +970,18 @@ func (s *Session) stepScr() bool {
 			loop := n.Ints[8] == 0
 			ch := audioChBGVoiceBase + uint32(maxInt(0, int(n.Ints[4])))
 			s.activeBGVoiceChs[ch] = true
+			if loop {
+				s.activeBGVoiceState[ch] = savedLoopAudio{Path: p, Vol: vol, Loop: true}
+			} else {
+				delete(s.activeBGVoiceState, ch)
+			}
 			s.playBGVoice(p, vol, loop, ch)
 		}
 		s.scrNodeID = n.Ints[36]
 	case 42: // Voice stop single channel
 		ch := audioChBGVoiceBase + uint32(maxInt(0, int(n.Ints[4])))
 		delete(s.activeBGVoiceChs, ch)
+		delete(s.activeBGVoiceState, ch)
 		s.audioQueue = append(s.audioQueue, core.AudioEvent{Kind: audioKindStopVoice, Channel: ch, Group: audioNoTarget})
 		s.scrNodeID = n.Ints[36]
 	case 43: // Voice stop all
@@ -884,9 +990,34 @@ func (s *Session) stepScr() bool {
 			s.audioQueue = append(s.audioQueue, core.AudioEvent{Kind: audioKindStopVoice, Channel: ch, Group: audioNoTarget})
 		}
 		s.activeBGVoiceChs = make(map[uint32]bool)
+		s.activeBGVoiceState = make(map[uint32]savedLoopAudio)
+		s.scrNodeID = n.Ints[36]
+	case 44: // [ボイス音量変更]
+		ch := audioChBGVoiceBase + uint32(maxInt(0, int(n.Ints[4])))
+		vol := float64(n.Ints[5]) / 100.0
+		if vol < 0 {
+			vol = 0
+		}
+		if vol > 1.0 {
+			vol = 1.0
+		}
+		rel := ""
+		if st, ok := s.activeBGVoiceState[ch]; ok {
+			rel = st.Path
+			st.Vol = vol
+			s.activeBGVoiceState[ch] = st
+		}
+		s.audioQueue = append(s.audioQueue, core.AudioEvent{
+			Kind:    audioKindVolume,
+			Volume:  s.effectiveVoiceVol(rel, vol, true),
+			Channel: ch,
+			Group:   audioNoTarget,
+		})
 		s.scrNodeID = n.Ints[36]
 	case 60:
-		if s.inReplay {
+		// Verified across all 33 op 60 [回想再生か？] nodes in scr.pak:
+		// ints[36] = Normal play (!inReplay), ints[37] = Replay mode (inReplay).
+		if !s.inReplay {
 			s.scrNodeID = n.Ints[36]
 		} else {
 			s.scrNodeID = n.Ints[37]
@@ -957,6 +1088,7 @@ func (s *Session) playBGM(rel string, vol float64, loop bool) {
 	}
 	s.bgm = p
 	s.bgmRel = rel
+	s.bgmVol = vol
 	s.audioQueue = append(s.audioQueue, core.AudioEvent{
 		Kind:    audioKindBGM,
 		Path:    p,
@@ -993,15 +1125,16 @@ func (s *Session) playSE(rel string, vol float64, loop bool, ch uint32) {
 }
 
 func (s *Session) playVoice(rel string, vol float64) {
-	eff := s.effectiveVoiceVol(rel, vol, false)
-	if eff <= 0 {
-		return
-	}
+	s.lastVoiceRel = rel
 	p := s.materializeAudio(rel, "voice")
 	if p == "" {
 		return
 	}
 	s.lastVoice = p
+	eff := s.effectiveVoiceVol(rel, vol, false)
+	if eff <= 0 {
+		return
+	}
 	s.audioQueue = append(s.audioQueue, core.AudioEvent{
 		Kind:    audioKindVoice,
 		Path:    p,
@@ -1034,7 +1167,9 @@ func (s *Session) stopAudioAll() {
 	s.bgm = ""
 	s.bgmRel = ""
 	s.activeSEChs = make(map[uint32]bool)
+	s.activeSEState = make(map[uint32]savedLoopAudio)
 	s.activeBGVoiceChs = make(map[uint32]bool)
+	s.activeBGVoiceState = make(map[uint32]savedLoopAudio)
 	s.audioQueue = append(s.audioQueue, core.AudioEvent{Kind: audioKindStopAll, Channel: audioNoTarget, Group: audioNoTarget})
 }
 
@@ -1042,15 +1177,54 @@ func (s *Session) stopAudioAll() {
 // Image Caching, Texture Swapping (拘り表現/通常表現) & Atlas Blitting
 // =========================================================================
 
-// resolveTexturePath maps こだわり表現 -> 通常表現 when s.kodawari is false.
+// resolveTexturePath mirrors rinjin.exe 0x4727ed bidirectionally:
+// kodawari=true maps col0 (通常) -> col1 (拘り); kodawari=false maps col1 (拘り) -> col0 (通常).
 func (s *Session) resolveTexturePath(rel string) string {
 	key := normalizeNekoPath(rel)
-	if !s.kodawari && len(s.kodawariToNormal) > 0 {
+	if s.kodawari {
+		if alt, ok := s.normalToKodawari[key]; ok {
+			return alt
+		}
+	} else {
 		if alt, ok := s.kodawariToNormal[key]; ok {
 			return alt
 		}
 	}
 	return key
+}
+
+// hasKodawariVariant mirrors rinjin.exe 0x47272a: true when rel has an alternate 拘り/通常 texture.
+func (s *Session) hasKodawariVariant(rel string) bool {
+	key := normalizeNekoPath(rel)
+	if key == "" {
+		return false
+	}
+	if _, ok := s.kodawariToNormal[key]; ok {
+		return true
+	}
+	if _, ok := s.normalToKodawari[key]; ok {
+		return true
+	}
+	return false
+}
+
+func (s *Session) hasActiveKodawariSprite() bool {
+	for _, sp := range s.activeSprites {
+		if sp.Visible && sp.Alpha > 0 && s.hasKodawariVariant(sp.Path) {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *Session) setKodawari(on bool) {
+	if s.kodawari == on && s.userCfg.Kodawari == on {
+		return
+	}
+	s.kodawari = on
+	s.userCfg.Kodawari = on
+	s.saveUserConfig()
+	s.dirty = true
 }
 
 func (s *Session) loadImageRaw(key string) *image.RGBA {
@@ -1388,15 +1562,16 @@ func (s *Session) handleRightMenubarClick(px, py int) (bool, core.Step, error) {
 		if !rightMenuRect(c).contains(px, py) {
 			continue
 		}
+		if c == 0 && !s.canSaveNow() {
+			return true, s.step, nil
+		}
 		if c != 8 {
 			s.playClickSE()
 		}
 		switch c {
 		case 0: // セーブ
-			if s.canSaveNow() {
-				s.ui = uiSave
-				s.dirty = true
-			}
+			s.ui = uiSave
+			s.dirty = true
 		case 1: // ロード
 			s.ui = uiLoad
 			s.dirty = true
@@ -1930,18 +2105,12 @@ func (s *Session) handleCGGridClick(px, py int) (core.Step, error) {
 	}
 	if galleryKodawariRect(true).contains(px, py) {
 		s.playClickSE()
-		if !s.kodawari {
-			s.kodawari = true
-			s.dirty = true
-		}
+		s.setKodawari(true)
 		return s.step, nil
 	}
 	if galleryKodawariRect(false).contains(px, py) {
 		s.playClickSE()
-		if s.kodawari {
-			s.kodawari = false
-			s.dirty = true
-		}
+		s.setKodawari(false)
 		return s.step, nil
 	}
 	indices := s.cgIndicesForCat(s.cgCat)
@@ -1983,10 +2152,11 @@ func (s *Session) handleCGGridClick(px, py int) (core.Step, error) {
 // -------------------------------------------------------------------------
 
 var (
-	cgHideBarRect  = rect{1240, 569, 24, 24}
-	cgZoomRects    = [3]rect{{511, 644, 32, 32}, {547, 644, 32, 32}, {583, 644, 32, 32}}
-	cgActRects     = [3]rect{{636, 643, 81, 34}, {721, 643, 81, 34}, {1182, 643, 81, 34}}
-	cgNavRects     = [5]rect{{806, 643, 51, 34}, {861, 643, 51, 34}, {1006, 643, 51, 34}, {1061, 643, 51, 34}, {1121, 643, 51, 34}}
+	cgHideBarRect = rect{1240, 569, 24, 24}
+	cgBGMBarRect  = rect{277, 646, 160, 20}
+	cgZoomRects   = [3]rect{{511, 644, 27, 27}, {547, 644, 27, 27}, {583, 644, 27, 27}}
+	cgActRects    = [3]rect{{636, 643, 71, 28}, {721, 643, 71, 28}, {1182, 643, 71, 28}}
+	cgNavRects    = [5]rect{{806, 643, 46, 28}, {861, 643, 46, 28}, {1006, 643, 46, 28}, {1061, 643, 46, 28}, {1121, 643, 46, 28}}
 )
 
 func (s *Session) playCurrentCGBGM() {
@@ -2005,7 +2175,8 @@ func (s *Session) renderCGView() {
 	if s.cgVarIdx < 0 || s.cgVarIdx >= len(g.Variants) {
 		return
 	}
-	if img := s.loadImage(g.Variants[s.cgVarIdx]); img != nil {
+	curCG := g.Variants[s.cgVarIdx]
+	if img := s.loadImage(curCG); img != nil {
 		scalePct := 100
 		if s.cgZoom == 1 {
 			scalePct = 125
@@ -2023,6 +2194,27 @@ func (s *Session) renderCGView() {
 	}
 	if bar := s.loadImage("obj/j000_000.bmp"); bar != nil {
 		blitAlpha(s.frame, bar, bar.Bounds(), 0, 479, 255)
+	}
+	// BGM volume bar fill inside j000_000 box (277, 646, 160x20)
+	if !s.userCfg.Mutes[0] && !s.userCfg.Mutes[1] {
+		bw := cgBGMBarRect.w * clampInt(s.userCfg.Volumes[1], 0, 100) / 100
+		if bw > 0 {
+			fillRectAlpha(s.frame, rect{cgBGMBarRect.x, cgBGMBarRect.y + 2, bw, cgBGMBarRect.h - 4}, color.RGBA{228, 224, 245, 220})
+		}
+	}
+	// Zoom percentage digits (j002_001.bmp: 110x14 -> 10 digits of 11x14)
+	if j21 := s.loadImage("obj/j002_001.bmp"); j21 != nil {
+		zoomStr := "100"
+		if s.cgZoom == 1 {
+			zoomStr = "125"
+		} else if s.cgZoom == 2 {
+			zoomStr = "150"
+		}
+		dw := j21.Bounds().Dx() / 10
+		dh := j21.Bounds().Dy()
+		blitAlpha(s.frame, j21, image.Rect(int(zoomStr[0]-'0')*dw, 0, int(zoomStr[0]-'0'+1)*dw, dh), 535, 616, 255)
+		blitAlpha(s.frame, j21, image.Rect(int(zoomStr[1]-'0')*dw, 0, int(zoomStr[1]-'0'+1)*dw, dh), 558, 616, 255)
+		blitAlpha(s.frame, j21, image.Rect(int(zoomStr[2]-'0')*dw, 0, int(zoomStr[2]-'0'+1)*dw, dh), 569, 616, 255)
 	}
 	if l1 := s.loadImage("obj/l001_000.bmp"); l1 != nil {
 		row := 0
@@ -2043,13 +2235,22 @@ func (s *Session) renderCGView() {
 		}
 	}
 	if j10 := s.loadImage("obj/j001_000.bmp"); j10 != nil {
-		// col 0: 拘り表現 toggle
-		row0 := 0
-		if s.kodawari {
-			row0 = 2
-		}
-		if s.isHovered(cgActRects[0]) {
-			row0 = 1
+		// col 0: 拘り表現 (row 0/1) <-> 通常表現 (row 2/3), disabled (row 4) when CG has no variant
+		// Verified from obj/j001_000.bmp sheet & rinjin.exe 0x442de5..0x442e34.
+		canSwap := s.hasKodawariVariant(curCG)
+		row0 := 4
+		if canSwap {
+			if s.kodawari {
+				row0 = 0 // 拘り表現
+				if s.isHovered(cgActRects[0]) {
+					row0 = 1
+				}
+			} else {
+				row0 = 2 // 通常表現
+				if s.isHovered(cgActRects[0]) {
+					row0 = 3
+				}
+			}
 		}
 		s.blitCell(j10, 3, 5, 0, row0, cgActRects[0].x, cgActRects[0].y)
 
@@ -2133,10 +2334,22 @@ func (s *Session) handleCGViewClick(px, py int) (core.Step, error) {
 		s.dirty = true
 		return s.step, nil
 	}
+	if cgBGMBarRect.contains(px, py) {
+		s.playClickSE()
+		s.userCfg.Volumes[1] = clampInt((px-cgBGMBarRect.x)*100/cgBGMBarRect.w, 0, 100)
+		s.userCfg.Mutes[1] = false
+		s.applyLiveBGMVolume()
+		s.saveUserConfig()
+		s.dirty = true
+		return s.step, nil
+	}
 	// Zoom buttons (-, 1:1, +)
 	for i := 0; i < 3; i++ {
 		if !cgZoomRects[i].contains(px, py) {
 			continue
+		}
+		if (i == 0 && s.cgZoom == 0) || (i == 2 && s.cgZoom == 2) {
+			return s.step, nil
 		}
 		s.playClickSE()
 		switch i {
@@ -2156,9 +2369,13 @@ func (s *Session) handleCGViewClick(px, py int) (core.Step, error) {
 	}
 	// Action buttons (拘り表現, シーン再生, 鑑賞終了)
 	if cgActRects[0].contains(px, py) {
-		s.playClickSE()
-		s.kodawari = !s.kodawari
-		s.dirty = true
+		if s.cgGroupIdx >= 0 && s.cgGroupIdx < len(s.cgGroups) {
+			g := s.cgGroups[s.cgGroupIdx]
+			if s.cgVarIdx >= 0 && s.cgVarIdx < len(g.Variants) && s.hasKodawariVariant(g.Variants[s.cgVarIdx]) {
+				s.playClickSE()
+				s.setKodawari(!s.kodawari)
+			}
+		}
 		return s.step, nil
 	}
 	if cgActRects[1].contains(px, py) {
@@ -2264,18 +2481,12 @@ func (s *Session) handleReplayClick(px, py int) (core.Step, error) {
 	}
 	if galleryKodawariRect(true).contains(px, py) {
 		s.playClickSE()
-		if !s.kodawari {
-			s.kodawari = true
-			s.dirty = true
-		}
+		s.setKodawari(true)
 		return s.step, nil
 	}
 	if galleryKodawariRect(false).contains(px, py) {
 		s.playClickSE()
-		if s.kodawari {
-			s.kodawari = false
-			s.dirty = true
-		}
+		s.setKodawari(false)
 		return s.step, nil
 	}
 	indices := s.replayIndicesForCat(s.replayCat)
@@ -2700,6 +2911,7 @@ var (
 		{1240, 596, 24, 24}, // Voice
 		{1240, 624, 24, 24}, // LogMode
 	}
+	msgExpressRect = rect{907, 689, 63, 26} // cfg/msg_button.ini #inner EXpress (obj/l008_000.bmp col 0)
 	choiceBtnRects = [2]rect{
 		{467, 195, 345, 74},
 		{467, 308, 345, 74},
@@ -2739,11 +2951,14 @@ func (s *Session) renderGameplay() {
 		dh := b.Dy() * sy / 1000
 		cx := s.width / 2
 		cy := s.height / 2
-		switch sp.Anchor {
-		case 2:
-			cx = s.width * 28 / 100
-		case 3:
-			cx = s.width * 72 / 100
+		// Anchor 2/3 left/right character positioning applies only to non-fullscreen sprites.
+		if dw < s.width {
+			switch sp.Anchor {
+			case 2:
+				cx = s.width * 28 / 100
+			case 3:
+				cx = s.width * 72 / 100
+			}
 		}
 		dx := cx + sp.X - dw/2
 		dy := cy + sp.Y - dh/2
@@ -2754,7 +2969,7 @@ func (s *Session) renderGameplay() {
 		blitScaledAlpha(s.frame, img, dx, dy, dw, dh, uint8(a))
 	}
 
-	// Native message window (obj/l000_000.bmp at y=479) + exact msg_button.ini l001/l002
+	// Native message window (obj/l000_000.bmp at y=479) + exact msg_button.ini l001/l002/l008/k000
 	if s.showMessageFrame && s.msgVisible && !s.hideMsgBox && (s.curText != "" || s.curSpeaker != "") {
 		if win := s.loadImage("obj/l000_000.bmp"); win != nil {
 			a := uint8(clampInt(s.userCfg.MsgOpacity, 0, 100) * 255 / 100)
@@ -2763,7 +2978,7 @@ func (s *Session) renderGameplay() {
 		if l1 := s.loadImage("obj/l001_000.bmp"); l1 != nil {
 			for i := 0; i < 3; i++ {
 				row := 0
-				if i == 1 && s.lastVoice == "" {
+				if i == 1 && s.lastVoice == "" && s.lastVoiceRel == "" {
 					row = 4
 				} else if s.isHovered(msgRightBtnRects[i]) {
 					row = 1
@@ -2774,6 +2989,17 @@ func (s *Session) renderGameplay() {
 		if l2 := s.loadImage("obj/l002_000.bmp"); l2 != nil {
 			for i := 0; i < 9; i++ {
 				r := msgBottomBtnRect(i)
+				if i == 8 && s.inReplay {
+					// cfg/msg_button_playview.ini: 鑑賞終了 (obj/k000_000.bmp) at (597, 690)
+					if k0 := s.loadImage("obj/k000_000.bmp"); k0 != nil {
+						kRow := 0
+						if s.isHovered(r) {
+							kRow = 1
+						}
+						s.blitCell(k0, 1, 5, 0, kRow, r.x, r.y)
+						continue
+					}
+				}
 				row := 0
 				if (i == 0 || i == 2) && s.inReplay {
 					row = 4 // QuickSave & Save disabled during replay
@@ -2782,6 +3008,25 @@ func (s *Session) renderGameplay() {
 				}
 				s.blitCell(l2, 9, 5, i, row, r.x, r.y)
 			}
+		}
+		// cfg/msg_button.ini #inner EXpress (obj/l008_000.bmp col 0 at 907, 689):
+		// row 0/1 = 拘り表現, row 2/3 = 通常表現, row 4 = 切替不可
+		if l8 := s.loadImage("obj/l008_000.bmp"); l8 != nil {
+			row := 4
+			if s.hasActiveKodawariSprite() {
+				if s.kodawari {
+					row = 0
+					if s.isHovered(msgExpressRect) {
+						row = 1
+					}
+				} else {
+					row = 2
+					if s.isHovered(msgExpressRect) {
+						row = 3
+					}
+				}
+			}
+			s.blitCell(l8, 3, 5, 0, row, msgExpressRect.x, msgExpressRect.y)
 		}
 		if s.curSpeaker != "" {
 			s.textRuns = append(s.textRuns, core.TextRun{
@@ -2853,47 +3098,60 @@ func (s *Session) handleGameplayClick(px, py int) (core.Step, error) {
 			if !msgRightBtnRects[i].contains(px, py) {
 				continue
 			}
-			s.playClickSE()
 			switch i {
 			case 0: // HideWin
+				s.playClickSE()
 				s.hideMsgBox = true
 				s.dirty = true
 			case 1: // Voice repeat
-				if s.lastVoice != "" {
-					s.audioQueue = append(s.audioQueue, core.AudioEvent{
-						Kind:    audioKindVoice,
-						Path:    s.lastVoice,
-						Volume:  1.0,
-						Channel: audioChVoice,
-						Group:   audioNoTarget,
-					})
+				if s.lastVoiceRel != "" {
+					s.playVoice(s.lastVoiceRel, 1.0)
+				} else if s.lastVoice != "" {
+					eff := s.effectiveVoiceVol(s.lastVoice, 1.0, false)
+					if eff > 0 {
+						s.audioQueue = append(s.audioQueue, core.AudioEvent{
+							Kind:    audioKindVoice,
+							Path:    s.lastVoice,
+							Volume:  eff,
+							Channel: audioChVoice,
+							Group:   audioNoTarget,
+						})
+					}
 				}
 			case 2: // LogMode
+				s.playClickSE()
 				s.emitHostRequest("backlog")
 			}
 			return s.step, nil
 		}
-		// Bottom 9 buttons (l002_000)
+		// Bottom-right EXpress button (l008_000 col 0: 拘り表現/通常表現 live toggle)
+		if msgExpressRect.contains(px, py) {
+			if s.hasActiveKodawariSprite() {
+				s.playClickSE()
+				s.setKodawari(!s.kodawari)
+			}
+			return s.step, nil
+		}
+		// Bottom 9 buttons (l002_000 + replay k000_000)
 		for i := 0; i < 9; i++ {
 			if !msgBottomBtnRect(i).contains(px, py) {
 				continue
 			}
+			if (i == 0 || i == 2) && s.inReplay {
+				return s.step, nil
+			}
 			s.playClickSE()
 			switch i {
 			case 0: // クイックセーブ
-				if !s.inReplay {
-					_ = s.quickSaveNext()
-				}
+				_ = s.quickSaveNext()
 			case 1: // クイックロード
 				if st, err := s.quickLoadLatest(); err == nil {
 					return st, nil
 				}
 			case 2: // セーブ
-				if !s.inReplay {
-					s.uiPrev = uiNone
-					s.ui = uiSave
-					s.dirty = true
-				}
+				s.uiPrev = uiNone
+				s.ui = uiSave
+				s.dirty = true
 			case 3: // ロード
 				s.uiPrev = uiNone
 				s.ui = uiLoad
@@ -2906,13 +3164,43 @@ func (s *Session) handleGameplayClick(px, py int) (core.Step, error) {
 				s.openConfig()
 			case 7: // タイトルへ
 				s.enterTitle()
-			case 8: // ゲーム終了
-				s.emitHostRequest("exit")
+			case 8: // ゲーム終了 or 鑑賞終了 (inReplay)
+				if s.inReplay {
+					s.exitReplay()
+				} else {
+					s.emitHostRequest("exit")
+				}
 			}
 			return s.step, nil
 		}
 	}
 	return s.Advance()
+}
+
+func (s *Session) exitReplay() {
+	s.inReplay = false
+	s.flowScript = ""
+	s.scrScript = ""
+	s.choices = nil
+	s.choiceImg = ""
+	s.curSpeaker = ""
+	s.curText = ""
+	s.msgVisible = false
+	s.hideMsgBox = false
+	s.stopAudioAll()
+	if s.returnToCG {
+		s.returnToCG = false
+		s.ui = uiCGView
+		s.cgBarVisible = true
+		s.playCurrentCGBGM()
+	} else {
+		s.ui = uiReplay
+		if s.cfg.TitleBGM != "" {
+			s.playBGM(s.cfg.TitleBGM, 0.85, true)
+		}
+	}
+	s.step = core.StepAwaitInput
+	s.dirty = true
 }
 
 func wrapText(text string, maxUnits int) []string {
@@ -3115,7 +3403,13 @@ func (s *Session) hitHoverKey(px, py int) string {
 					return fmt.Sprintf("mr_%d", i)
 				}
 			}
+			if msgExpressRect.contains(px, py) && s.hasActiveKodawariSprite() {
+				return "mb_express"
+			}
 			for i := 0; i < 9; i++ {
+				if (i == 0 || i == 2) && s.inReplay {
+					continue
+				}
 				if msgBottomBtnRect(i).contains(px, py) {
 					return fmt.Sprintf("mb_%d", i)
 				}
@@ -3679,6 +3973,46 @@ func (s *Session) Slots() []core.Slot {
 	return out
 }
 
+func (s *Session) globalVarsPath() string {
+	if s.dir == "" {
+		return ""
+	}
+	return filepath.Join(s.dir, "savedata", "nekosdk_global.json")
+}
+
+func (s *Session) loadGlobalVars() {
+	p := s.globalVarsPath()
+	if p == "" {
+		return
+	}
+	raw, err := os.ReadFile(p)
+	if err != nil {
+		return
+	}
+	var m map[string]int32
+	if json.Unmarshal(raw, &m) == nil && m != nil {
+		s.globalVars = m
+	}
+}
+
+func (s *Session) flushGlobalVars() {
+	if !s.globalVarsDirty {
+		return
+	}
+	p := s.globalVarsPath()
+	if p == "" {
+		return
+	}
+	if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+		return
+	}
+	if raw, err := json.MarshalIndent(s.globalVars, "", "  "); err == nil {
+		if os.WriteFile(p, raw, 0o644) == nil {
+			s.globalVarsDirty = false
+		}
+	}
+}
+
 func (s *Session) Save(slot uint32, title string) error {
 	if s.flowScript == "" && s.scrScript == "" {
 		return errors.New("nekosdk: no active session to save")
@@ -3688,6 +4022,7 @@ func (s *Session) Save(slot uint32, title string) error {
 		return err
 	}
 	s.flushReadSet()
+	s.flushGlobalVars()
 	summary := ""
 	if !isGenericSavePlaceholder(title) {
 		summary = strings.TrimSpace(title)
@@ -3702,25 +4037,54 @@ func (s *Session) Save(slot uint32, title string) error {
 			summary = filepath.Base(s.scrScript)
 		}
 	}
+	var seSnap map[uint32]savedLoopAudio
+	if len(s.activeSEState) > 0 {
+		seSnap = make(map[uint32]savedLoopAudio, len(s.activeSEState))
+		for k, v := range s.activeSEState {
+			seSnap[k] = v
+		}
+	}
+	var bgvSnap map[uint32]savedLoopAudio
+	if len(s.activeBGVoiceState) > 0 {
+		bgvSnap = make(map[uint32]savedLoopAudio, len(s.activeBGVoiceState))
+		for k, v := range s.activeBGVoiceState {
+			bgvSnap[k] = v
+		}
+	}
+	var pendSnap map[int]spriteObj
+	if s.pendingDirty && len(s.pendingSprites) > 0 {
+		pendSnap = make(map[int]spriteObj, len(s.pendingSprites))
+		for k, v := range s.pendingSprites {
+			pendSnap[k] = v
+		}
+	}
 	sd := saveData{
-		SavedAt:    time.Now().Format("2006/01/02 15:04"),
-		Progress:   s.currentProgressLabel(),
-		RouteMode:  s.routeMode,
-		Summary:    summary,
-		FlowScript: s.flowScript,
-		FlowNodeID: s.flowNodeID,
-		ScrScript:  s.scrScript,
-		ScrNodeID:  s.scrNodeID,
-		LastChoice: s.lastChoice,
-		LocalVars:  s.localVars,
-		Sprites:    s.activeSprites,
-		BgmRel:     s.bgmRel,
-		LastVoice:  s.lastVoice,
-		Speaker:    s.curSpeaker,
-		Text:       s.curText,
-		MsgVisible: s.msgVisible,
-		Choices:    s.choices,
-		ChoiceImg:  s.choiceImg,
+		SavedAt:        time.Now().Format("2006/01/02 15:04"),
+		Progress:       s.currentProgressLabel(),
+		RouteMode:      s.routeMode,
+		Summary:        summary,
+		FlowScript:     s.flowScript,
+		FlowNodeID:     s.flowNodeID,
+		ScrScript:      s.scrScript,
+		ScrNodeID:      s.scrNodeID,
+		CurScrNodeID:   s.curScrNodeID,
+		LastChoice:     s.lastChoice,
+		LocalVars:      s.localVars,
+		GlobalVars:     s.globalVars,
+		Sprites:        s.activeSprites,
+		PendingSprites: pendSnap,
+		PendingDirty:   s.pendingDirty,
+		BgmRel:         s.bgmRel,
+		BgmVol:         s.bgmVol,
+		LastVoice:      s.lastVoice,
+		LastVoiceRel:   s.lastVoiceRel,
+		ActiveSE:       seSnap,
+		ActiveBGVoice:  bgvSnap,
+		Speaker:        s.curSpeaker,
+		Text:           s.curText,
+		MsgVisible:     s.msgVisible,
+		Choices:        s.choices,
+		ChoiceImg:      s.choiceImg,
 	}
 	raw, err := json.MarshalIndent(sd, "", "  ")
 	if err != nil {
@@ -3746,6 +4110,7 @@ func (s *Session) Load(slot uint32) (core.Step, error) {
 	s.flowNodeID = sd.FlowNodeID
 	s.scrScript = sd.ScrScript
 	s.scrNodeID = sd.ScrNodeID
+	s.curScrNodeID = sd.CurScrNodeID
 	if !strings.Contains(normalizeNekoPath(sd.FlowScript), "flow01_") {
 		s.routeMode = -1
 	} else {
@@ -3757,13 +4122,26 @@ func (s *Session) Load(slot uint32) (core.Step, error) {
 	} else {
 		s.localVars = make(map[string]int32)
 	}
-	s.activeSprites = make(map[int]spriteObj)
-	s.pendingSprites = make(map[int]spriteObj)
+	for k, v := range sd.GlobalVars {
+		if _, exists := s.globalVars[k]; !exists {
+			s.globalVars[k] = v
+		}
+	}
+	s.activeSprites = make(map[int]spriteObj, len(sd.Sprites))
+	s.pendingSprites = make(map[int]spriteObj, len(sd.Sprites))
 	for k, v := range sd.Sprites {
 		s.activeSprites[k] = v
 		s.pendingSprites[k] = v
 	}
-	s.pendingDirty = false
+	if sd.PendingDirty && len(sd.PendingSprites) > 0 {
+		s.pendingSprites = make(map[int]spriteObj, len(sd.PendingSprites))
+		for k, v := range sd.PendingSprites {
+			s.pendingSprites[k] = v
+		}
+		s.pendingDirty = true
+	} else {
+		s.pendingDirty = false
+	}
 	s.curSpeaker = sd.Speaker
 	s.curText = sd.Text
 	s.msgVisible = sd.MsgVisible
@@ -3775,9 +4153,31 @@ func (s *Session) Load(slot uint32) (core.Step, error) {
 	s.choices = sd.Choices
 	s.choiceImg = sd.ChoiceImg
 	s.lastVoice = sd.LastVoice
+	s.lastVoiceRel = sd.LastVoiceRel
 	s.stopAudioAll()
 	if sd.BgmRel != "" {
-		s.playBGM(sd.BgmRel, 0.8, true)
+		bvol := sd.BgmVol
+		if bvol <= 0 || bvol > 1.0 {
+			bvol = 0.8
+		}
+		s.playBGM(sd.BgmRel, bvol, true)
+	}
+	for ch, st := range sd.ActiveSE {
+		if st.Path != "" && st.Loop {
+			s.activeSEChs[ch] = true
+			s.activeSEState[ch] = st
+			s.playSE(st.Path, st.Vol, true, ch)
+		}
+	}
+	for ch, st := range sd.ActiveBGVoice {
+		if st.Path != "" && st.Loop {
+			s.activeBGVoiceChs[ch] = true
+			s.activeBGVoiceState[ch] = st
+			s.playBGVoice(st.Path, st.Vol, true, ch)
+		}
+	}
+	if sd.LastVoiceRel != "" {
+		s.playVoice(sd.LastVoiceRel, 1.0)
 	}
 	if len(s.choices) > 0 {
 		s.step = core.StepAwaitChoice

@@ -163,17 +163,24 @@ func TestComposeWritesBGRAAndSkinTonePreserved(t *testing.T) {
 func TestParseChangeTextureListAndKodawariSwap(t *testing.T) {
 	ini := []byte("// 通常表現 <- -> こだわり表現\ncg\\a_001.bmp\tcg\\a_000.bmp\nobj\\small\\cg\\a_001.bmp\tobj\\small\\cg\\a_000.bmp\n")
 	s := New()
-	parseChangeTextureListINI(ini, s.kodawariToNormal)
+	parseChangeTextureListINI(ini, s.kodawariToNormal, s.normalToKodawari)
 
+	// Bidirectional swap matching rinjin.exe 0x4727ed
 	if got := s.resolveTexturePath(`cg\a_000.bmp`); got != "cg/a_000.bmp" {
-		t.Fatalf("kodawari=true should keep original path, got %q", got)
+		t.Fatalf("kodawari=true should keep col1 path, got %q", got)
+	}
+	if got := s.resolveTexturePath(`cg\a_001.bmp`); got != "cg/a_000.bmp" {
+		t.Fatalf("kodawari=true should map col0 -> col1, got %q", got)
 	}
 	s.kodawari = false
 	if got := s.resolveTexturePath(`cg\a_000.bmp`); got != "cg/a_001.bmp" {
-		t.Fatalf("kodawari=false should swap to normal texture, got %q", got)
+		t.Fatalf("kodawari=false should swap col1 -> col0, got %q", got)
 	}
 	if got := s.resolveTexturePath(`obj\small\cg\a_000.bmp`); got != "obj/small/cg/a_001.bmp" {
 		t.Fatalf("kodawari=false should swap thumbnail texture, got %q", got)
+	}
+	if !s.hasKodawariVariant(`cg\a_000.bmp`) || !s.hasKodawariVariant(`cg\a_001.bmp`) || s.hasKodawariVariant(`cg\other.bmp`) {
+		t.Fatal("hasKodawariVariant mismatch")
 	}
 }
 
@@ -192,7 +199,9 @@ func TestParseCGViewCategoryAndNativeGalleryFlow(t *testing.T) {
 		t.Fatalf("unexpected cg groups: %+v", groups)
 	}
 	s := New()
+	s.dir = t.TempDir()
 	s.cgGroups = groups
+	parseChangeTextureListINI([]byte("cg\\b_0_norm.bmp\tcg\\b_0.bmp\n"), s.kodawariToNormal, s.normalToKodawari)
 	if len(s.cgIndicesForCat(0)) != 1 || len(s.cgIndicesForCat(1)) != 1 {
 		t.Fatalf("category filtering broken")
 	}
@@ -203,9 +212,9 @@ func TestParseCGViewCategoryAndNativeGalleryFlow(t *testing.T) {
 	if s.cgCat != 1 {
 		t.Fatalf("expected cgCat=1 after clicking cat 1 tab, got %d", s.cgCat)
 	}
-	// Click 通常表現 button (311, 655)
+	// Click 通常表現 button (311, 655) -> must also persist to userCfg
 	_, _ = s.Pointer(3, 330, 670)
-	if s.kodawari {
+	if s.kodawari || s.userCfg.Kodawari {
 		t.Fatalf("expected kodawari=false after clicking 通常表現")
 	}
 	// Click first card (476, 136) -> opens CG viewer for cat 1 group (index 1)
@@ -213,10 +222,17 @@ func TestParseCGViewCategoryAndNativeGalleryFlow(t *testing.T) {
 	if s.ui != uiCGView || s.cgGroupIdx != 1 {
 		t.Fatalf("expected uiCGView group 1, got ui=%v group=%d", s.ui, s.cgGroupIdx)
 	}
-	// Click 拘り表現 toggle in CG viewer (636, 643)
+	// Click 拘り表現 toggle in CG viewer (636, 643) on swappable CG -> toggles to true
+	_, _ = s.Pointer(3, 660, 655)
+	if !s.kodawari || !s.userCfg.Kodawari {
+		t.Fatalf("expected kodawari=true after clicking CG viewer toggle")
+	}
+	// On non-swappable CG (group 0), clicking 拘り表現 toggle must be disabled (no-op)
+	s.cgGroupIdx = 0
+	s.cgVarIdx = 0
 	_, _ = s.Pointer(3, 660, 655)
 	if !s.kodawari {
-		t.Fatalf("expected kodawari=true after clicking CG viewer toggle")
+		t.Fatalf("non-swappable CG must not toggle kodawari")
 	}
 }
 
@@ -515,5 +531,115 @@ func TestParseAdvScript2Minimal(t *testing.T) {
 	}
 	if decodeText(n.Strs[0]) != "桃华" || decodeText(n.Strs[1]) != "你好" {
 		t.Fatalf("unexpected text: %q / %q", decodeText(n.Strs[0]), decodeText(n.Strs[1]))
+	}
+}
+
+func TestOp60NormalVsReplayAndOp18RelativePosition(t *testing.T) {
+	sc := &AdvScript{
+		StartID: 1,
+		ByID:    map[int32]int{1: 0, 10: 1, 20: 2, 30: 3, 40: 4},
+		Nodes: []AdvNode{
+			{ID: 1, Op: 60, Ints: func() [53]int32 { var a [53]int32; a[0] = 1; a[3] = 60; a[36] = 10; a[37] = 20; return a }()},
+			{ID: 10, Op: 5, Ints: func() [53]int32 { var a [53]int32; a[0] = 10; a[3] = 5; a[36] = 30; return a }(), Strs: [32][]byte{1: []byte("normal_branch")}},
+			{ID: 20, Op: 5, Ints: func() [53]int32 { var a [53]int32; a[0] = 20; a[3] = 5; a[36] = 0; return a }(), Strs: [32][]byte{1: []byte("replay_branch")}},
+			{ID: 30, Op: 18, Ints: func() [53]int32 {
+				var a [53]int32
+				a[0], a[3], a[4], a[5], a[6], a[7], a[20], a[36] = 30, 18, 0, 200, -100, 102, 1, 40
+				return a
+			}()},
+			{ID: 40, Op: 25, Ints: func() [53]int32 {
+				var a [53]int32
+				a[0], a[3], a[4], a[5], a[6], a[7], a[20], a[36] = 40, 25, 1, 50, 25, 102, 1, 0
+				return a
+			}()},
+		},
+	}
+
+	// Normal play (!inReplay) MUST take ints[36] (node 10)
+	s := New()
+	s.ui = uiNone
+	s.inReplay = false
+	s.scriptCache["scr/test.txt"] = sc
+	s.scrScript = "scr/test.txt"
+	s.scrNodeID = 1
+	s.pendingSprites[102] = spriteObj{Path: "cg/a.bmp", ScaleX: 1000, ScaleY: 1000, Alpha: 256, Visible: true}
+	_, _ = s.Run(16)
+	if s.curText != "normal_branch" || s.curScrNodeID != 10 {
+		t.Fatalf("normal play must follow op 60 ints[36], got text=%q curID=%d", s.curText, s.curScrNodeID)
+	}
+	// Advance executes op 18 (abs 200,-100) then op 25 (rel +50,+25 -> 250,-75)
+	_, _ = s.Run(16)
+	sp := s.pendingSprites[102]
+	if sp.X != 250 || sp.Y != -75 {
+		t.Fatalf("expected abs(200,-100)+rel(50,25)=(250,-75), got (%d,%d)", sp.X, sp.Y)
+	}
+
+	// Replay mode (inReplay) MUST take ints[37] (node 20)
+	s2 := New()
+	s2.ui = uiNone
+	s2.inReplay = true
+	s2.scriptCache["scr/test.txt"] = sc
+	s2.scrScript = "scr/test.txt"
+	s2.scrNodeID = 1
+	_, _ = s2.Run(16)
+	if s2.curText != "replay_branch" || s2.curScrNodeID != 20 {
+		t.Fatalf("replay mode must follow op 60 ints[37], got text=%q curID=%d", s2.curText, s2.curScrNodeID)
+	}
+}
+
+func TestSaveLoadFullStateAndGameplayExpressReplayExit(t *testing.T) {
+	s := New()
+	s.dir = t.TempDir()
+	s.ui = uiNone
+	s.flowScript = "flow\\flow01_000.txt"
+	s.flowNodeID = 55
+	s.scrScript = "scr\\ep_000.txt"
+	s.scrNodeID = 120
+	s.curScrNodeID = 119
+	s.bgmRel = "bgm\\bgm05.ogg"
+	s.bgmVol = 0.60
+	s.lastVoiceRel = "voice\\tou0_0055.ogg"
+	s.activeSEState[audioChScriptSEBase+10] = savedLoopAudio{Path: "se\\se_02.ogg", Vol: 0.40, Loop: true}
+	s.activeBGVoiceState[audioChBGVoiceBase+6] = savedLoopAudio{Path: "voice\\tou9_0002.ogg", Vol: 0.50, Loop: true}
+	s.setVar(0, 5, 2, 2, 3) // global var
+	s.curSpeaker = "桃华"
+	s.curText = "保存测试"
+	s.msgVisible = true
+	s.activeSprites[102] = spriteObj{Path: "cg/a_000.bmp", ScaleX: 1000, ScaleY: 1000, Alpha: 256, Visible: true}
+	parseChangeTextureListINI([]byte("cg\\a_001.bmp\tcg\\a_000.bmp\n"), s.kodawariToNormal, s.normalToKodawari)
+
+	// Clicking gameplay EXpress button (907, 689) toggles kodawari live
+	_, _ = s.Pointer(ptrTap, 920, 700)
+	if s.kodawari || s.userCfg.Kodawari {
+		t.Fatal("gameplay EXpress button must toggle kodawari to false")
+	}
+
+	if err := s.Save(2, ""); err != nil {
+		t.Fatalf("Save failed: %v", err)
+	}
+
+	s2 := New()
+	s2.dir = s.dir
+	s2.loadGlobalVars()
+	if s2.getVar(0, 5, 2) != 3 {
+		t.Fatalf("persisted global var lost, got %d", s2.getVar(0, 5, 2))
+	}
+	if _, err := s2.Load(2); err != nil {
+		t.Fatalf("Load failed: %v", err)
+	}
+	if s2.curScrNodeID != 119 || s2.scrNodeID != 120 || s2.lastVoiceRel != "voice\\tou0_0055.ogg" {
+		t.Fatalf("restored VM state mismatch: cur=%d next=%d voice=%q", s2.curScrNodeID, s2.scrNodeID, s2.lastVoiceRel)
+	}
+	if len(s2.activeSEState) != 1 || len(s2.activeBGVoiceState) != 1 {
+		t.Fatalf("restored loop audio maps mismatch: se=%d bgv=%d", len(s2.activeSEState), len(s2.activeBGVoiceState))
+	}
+
+	// Replay mode bottom button #8 (597, 690) is 鑑賞終了 -> exits replay back to uiReplay
+	s2.inReplay = true
+	s2.msgVisible = true
+	s2.ui = uiNone
+	_, _ = s2.Pointer(ptrTap, 610, 700)
+	if s2.inReplay || s2.ui != uiReplay {
+		t.Fatalf("replay 鑑賞終了 must return to uiReplay, got inReplay=%v ui=%v", s2.inReplay, s2.ui)
 	}
 }

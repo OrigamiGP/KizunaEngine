@@ -219,7 +219,11 @@ func (s *Session) applyLiveBGMVolume() {
 	if s.bgm == "" {
 		return
 	}
-	vol := s.effectiveBGMVol(0.85)
+	base := s.bgmVol
+	if base <= 0 || base > 1.0 {
+		base = 0.85
+	}
+	vol := s.effectiveBGMVol(base)
 	s.audioQueue = append(s.audioQueue, core.AudioEvent{
 		Kind:    audioKindVolume,
 		Volume:  vol,

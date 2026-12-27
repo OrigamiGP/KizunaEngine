@@ -350,11 +350,8 @@ func parseCGViewINI(data []byte) []cgGroupEntry {
 }
 
 // parseChangeTextureListINI parses cfg/change_texture_list.ini (col0=通常表現, col1=こだわり表現)
-// into a map from normalized こだわり表現 path -> normalized 通常表現 path.
-func parseChangeTextureListINI(data []byte, dst map[string]string) {
-	if dst == nil {
-		return
-	}
+// bidirectionally into kodawari->normal and normal->kodawari maps (matching rinjin.exe 0x4727ed).
+func parseChangeTextureListINI(data []byte, kodToNorm, normToKod map[string]string) {
 	text := decodeSJISBytes(data)
 	sc := bufio.NewScanner(strings.NewReader(text))
 	for sc.Scan() {
@@ -367,7 +364,12 @@ func parseChangeTextureListINI(data []byte, dst map[string]string) {
 			normal := normalizeNekoPath(fields[0])
 			kodawari := normalizeNekoPath(fields[1])
 			if normal != "" && kodawari != "" {
-				dst[kodawari] = normal
+				if kodToNorm != nil {
+					kodToNorm[kodawari] = normal
+				}
+				if normToKod != nil {
+					normToKod[normal] = kodawari
+				}
 			}
 		}
 	}

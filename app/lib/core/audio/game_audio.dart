@@ -159,6 +159,7 @@ class GameAudio {
   bool _polling = false;
   bool _initialized = false;
   bool _closed = false;
+  Future<void>? _initFuture;
 
   /// Multiplicative music attenuation reported by the Go engine's brands
   /// (`KzAudioKind.volume` without a channel). Those brands send the factor once
@@ -172,7 +173,14 @@ class GameAudio {
   /// and "stop" overtaking "play" leaves a voice nothing can stop.
   Future<void> _tail = Future<void>.value();
 
-  Future<void> init() async {
+  Future<void> init() {
+    if (_closed) {
+      return Future<void>.value();
+    }
+    return _initFuture ??= _doInit();
+  }
+
+  Future<void> _doInit() async {
     if (_initialized || _closed) {
       return;
     }
@@ -217,11 +225,31 @@ class GameAudio {
   /// Called when the player page is left: the global audio instance outlives the
   /// page (SoLoud init and decode caches are expensive), but the previous game's
   /// BGM must not keep ringing over the library screen.
-  Future<void> stopAll() => _stopAll();
+  Future<void> stopAll() {
+    final next = _tail.then((_) async {
+      if (!_closed) {
+        await _stopAll();
+      }
+    });
+    _tail = next.catchError((_) {});
+    return next;
+  }
 
   /// Applies one engine event, in engine order.
+  ///
+  /// Awaits [init] if cold-start decoder initialisation is still in flight so
+  /// opening events (e.g. Title BGM emitted immediately on engine open) are
+  /// never silently dropped while SoLoud/FVP are still spinning up.
   Future<void> dispatchEvent(AudioEvent event) {
     final next = _tail.then((_) async {
+      if (_closed) {
+        return;
+      }
+      if (_initFuture != null) {
+        await _initFuture;
+      } else if (!_initialized) {
+        await init();
+      }
       if (!_closed) {
         await _apply(event);
       }
