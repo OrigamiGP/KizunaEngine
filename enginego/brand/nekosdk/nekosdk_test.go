@@ -643,3 +643,62 @@ func TestSaveLoadFullStateAndGameplayExpressReplayExit(t *testing.T) {
 		t.Fatalf("replay 鑑賞終了 must return to uiReplay, got inReplay=%v ui=%v", s2.inReplay, s2.ui)
 	}
 }
+
+func TestNativeMessageBoxAndDLC2BlindSwap(t *testing.T) {
+	s := New()
+	s.dir = t.TempDir()
+	s.hasBlindDLC = true
+	parseChangeTextureListINI([]byte("cg\\c_001.bmp\tcg\\c_000.bmp\n"), s.kodawariToNormal, s.normalToKodawari)
+	parseChangeTextureListINI([]byte("cg\\c_000.bmp\tsys_2\\cg\\c_blind_000.bmp\ncg\\c_001.bmp\tsys_2\\cg\\c_blind_001.bmp\n"), s.blindOffToOn, s.blindOnToOff)
+
+	// Default: kodawari=true, blindOff=false -> keeps blind-on kodawari image
+	if got := s.resolveTexturePath(`cg\c_000.bmp`); got != "cg/c_000.bmp" {
+		t.Fatalf("default resolve = %q, want cg/c_000.bmp", got)
+	}
+	// Toggle DLC2 CGの目隠し OFF in Config Tab 0 (994, 397)
+	s.ui = uiConfig
+	s.configTab = 0
+	_, _ = s.Pointer(ptrTap, 1020, 410)
+	if !s.blindOff || !s.userCfg.BlindOff {
+		t.Fatal("clicking CGの目隠し OFF must set blindOff=true")
+	}
+	if got := s.resolveTexturePath(`cg\c_000.bmp`); got != "sys_2/cg/c_blind_000.bmp" {
+		t.Fatalf("blindOff+kodawari resolve = %q, want sys_2/cg/c_blind_000.bmp", got)
+	}
+	// Combine kodawari=false + blindOff=true -> change_texture_list then change_blind_list
+	s.kodawari = false
+	if got := s.resolveTexturePath(`cg\c_000.bmp`); got != "sys_2/cg/c_blind_001.bmp" {
+		t.Fatalf("blindOff+normal resolve = %q, want sys_2/cg/c_blind_001.bmp", got)
+	}
+
+	// Verify 1:1 cfg/init.ini message box text layout (white 26px speaker/dialogue, 31px line pitch)
+	s.ui = uiNone
+	s.step = core.StepAwaitInput
+	s.msgVisible = true
+	s.curSpeaker = "桃华"
+	s.curText = "第一行测试内容\n第二行测试内容"
+	s.renderGameplay()
+	if len(s.textRuns) < 3 {
+		t.Fatalf("expected 3 text runs (speaker + 2 lines), got %d", len(s.textRuns))
+	}
+	if s.textRuns[0].Color != 0xFFFFFFFF || s.textRuns[0].Size != 26 || s.textRuns[0].X != 140 || s.textRuns[0].Y != 582 {
+		t.Fatalf("unexpected speaker run: %+v", s.textRuns[0])
+	}
+	if s.textRuns[1].Size != 26 || s.textRuns[1].Y != 612 || s.textRuns[2].Y != 643 {
+		t.Fatalf("unexpected dialogue runs: %+v %+v", s.textRuns[1], s.textRuns[2])
+	}
+
+	// Verify GOODTiming toggle button (980, 690) and SetOption(optAutoMode) dirtying frame
+	if !s.gtMode {
+		t.Fatal("expected gtMode default true")
+	}
+	_, _ = s.Pointer(ptrTap, 1020, 700)
+	if s.gtMode {
+		t.Fatal("clicking GOODTiming must toggle gtMode to false")
+	}
+	s.dirty = false
+	s.SetOption(optAutoMode, true)
+	if !s.dirty || !s.autoMode {
+		t.Fatal("SetOption(optAutoMode) must mark frame dirty for active button highlight")
+	}
+}

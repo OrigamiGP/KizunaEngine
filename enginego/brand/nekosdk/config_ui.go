@@ -21,6 +21,7 @@ type userConfig struct {
 	MsgOpacity       int     `json:"msg_opacity"`        // 0..100 (default 80)
 	CheckFlags       [8]bool `json:"check_flags"`        // 8 rows in h013_000
 	CameraWork       bool    `json:"camera_work"`        // 演出のカメラワーク
+	BlindOff         bool    `json:"blind_off"`          // DLC2 sys_2 CGの目隠し (false=ON/目隠しあり, true=OFF/目隠しなし)
 	Kodawari         bool    `json:"kodawari"`           // true=拘り表現, false=通常表現
 	TextSpeed        int     `json:"text_speed"`         // 0=低速, 1=通常, 2=高速, 3=即時
 	AutoSpeed        int     `json:"auto_speed"`         // 0=低速, 1=通常, 2=高速, 3=即時
@@ -47,6 +48,7 @@ func defaultUserConfig() userConfig {
 		MsgOpacity:       80,
 		CheckFlags:       [8]bool{true, true, true, false, true, true, true, false},
 		CameraWork:       true,
+		BlindOff:         false,
 		Kodawari:         true,
 		TextSpeed:        3,
 		AutoSpeed:        1,
@@ -76,6 +78,7 @@ func (s *Session) loadUserConfig() {
 	p := s.userConfigPath()
 	if p == "" {
 		s.kodawari = s.userCfg.Kodawari
+		s.blindOff = s.userCfg.BlindOff
 		return
 	}
 	raw, err := os.ReadFile(p)
@@ -87,11 +90,13 @@ func (s *Session) loadUserConfig() {
 	}
 	s.clampUserConfig()
 	s.kodawari = s.userCfg.Kodawari
+	s.blindOff = s.userCfg.BlindOff
 }
 
 func (s *Session) saveUserConfig() {
 	s.clampUserConfig()
 	s.userCfg.Kodawari = s.kodawari
+	s.userCfg.BlindOff = s.blindOff
 	p := s.userConfigPath()
 	if p == "" {
 		return
@@ -130,7 +135,9 @@ func (s *Session) openConfig() {
 		s.uiPrev = s.ui
 		s.userCfgBackup = s.userCfg
 		s.userCfg.Kodawari = s.kodawari
+		s.userCfg.BlindOff = s.blindOff
 		s.userCfgBackup.Kodawari = s.kodawari
+		s.userCfgBackup.BlindOff = s.blindOff
 	}
 	s.ui = uiConfig
 	s.step = core.StepAwaitInput
@@ -143,6 +150,7 @@ func (s *Session) closeConfig(commit bool) {
 	} else {
 		s.userCfg = s.userCfgBackup
 		s.kodawari = s.userCfg.Kodawari
+		s.blindOff = s.userCfg.BlindOff
 		s.applyLiveBGMVolume()
 	}
 	if s.uiPrev == uiTitle {
@@ -263,6 +271,7 @@ var (
 	}
 	cfgDispToggleXs  = [3]int{50, 226, 402}
 	cfgCameraRects   = [2]rect{{615, 397, 76, 30}, {696, 397, 76, 30}}
+	cfgBlindRects    = [2]rect{{913, 397, 76, 30}, {994, 397, 76, 30}}
 	cfgKodawariRects = [2]rect{{656, 620, 114, 30}, {913, 620, 114, 30}}
 
 	// Tab 1 (文字・操作設定)
@@ -403,7 +412,11 @@ func (s *Session) renderConfig() {
 
 	switch s.configTab {
 	case 0: // 画面設定
-		if p := s.loadImage("obj/h005_000.bmp"); p != nil {
+		panelImg := "obj/h005_000.bmp"
+		if s.hasBlindDLC && s.store != nil && s.store.Has("sys_2/obj/h105_000.bmp") {
+			panelImg = "sys_2/obj/h105_000.bmp"
+		}
+		if p := s.loadImage(panelImg); p != nil {
 			blitAlpha(s.frame, p, p.Bounds(), 45, 91, 255)
 		}
 		if h6 := s.loadImage("obj/h006_000.bmp"); h6 != nil {
@@ -457,6 +470,12 @@ func (s *Session) renderConfig() {
 			}
 		}
 		s.drawCfgToggle(h8, cfgCameraRects[0].x, cfgCameraRects[0].y, s.userCfg.CameraWork)
+		if s.hasBlindDLC {
+			s.drawCfgToggle(h8, cfgBlindRects[0].x, cfgBlindRects[0].y, !s.blindOff)
+			if s.isHovered(cfgBlindRects[0]) || s.isHovered(cfgBlindRects[1]) {
+				tipImg, tipRows, tipRow, tipX = "sys_2/obj/h104_000.bmp", 1, 0, 620
+			}
+		}
 		if h14 := s.loadImage("obj/h014_000.bmp"); h14 != nil {
 			row0, row1 := 0, 0
 			if s.kodawari {
@@ -643,6 +662,7 @@ func (s *Session) handleConfigClick(px, py int) (core.Step, error) {
 		s.playClickSE()
 		s.userCfg = defaultUserConfig()
 		s.kodawari = s.userCfg.Kodawari
+		s.blindOff = s.userCfg.BlindOff
 		s.applyLiveBGMVolume()
 		s.saveUserConfig()
 		s.dirty = true
@@ -740,6 +760,22 @@ func (s *Session) handleConfigClick(px, py int) (core.Step, error) {
 			s.userCfg.CameraWork = false
 			s.dirty = true
 			return s.step, nil
+		}
+		if s.hasBlindDLC {
+			if cfgBlindRects[0].contains(px, py) {
+				s.playClickSE()
+				s.blindOff = false
+				s.userCfg.BlindOff = false
+				s.dirty = true
+				return s.step, nil
+			}
+			if cfgBlindRects[1].contains(px, py) {
+				s.playClickSE()
+				s.blindOff = true
+				s.userCfg.BlindOff = true
+				s.dirty = true
+				return s.step, nil
+			}
 		}
 		if cfgKodawariRects[0].contains(px, py) {
 			s.playClickSE()
@@ -956,6 +992,13 @@ func (s *Session) hitConfigHoverKey(px, py int) string {
 		for i := 0; i < 8; i++ {
 			if cfgCheckRect(i).contains(px, py) {
 				return fmt.Sprintf("cfg0_chk_%d", i)
+			}
+		}
+		if s.hasBlindDLC {
+			for i := 0; i < 2; i++ {
+				if cfgBlindRects[i].contains(px, py) {
+					return fmt.Sprintf("cfg0_blind_%d", i)
+				}
 			}
 		}
 		for i := 0; i < 2; i++ {

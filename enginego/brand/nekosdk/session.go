@@ -134,6 +134,9 @@ type Session struct {
 	bgmList          []string
 	kodawariToNormal map[string]string
 	normalToKodawari map[string]string
+	blindOnToOff     map[string]string
+	blindOffToOn     map[string]string
+	hasBlindDLC      bool
 	hasExFlow        bool
 	hasExFlow2       bool
 
@@ -204,6 +207,9 @@ type Session struct {
 	titleSubFocus   int  // focused item index in active submenu (for highlight + tooltip)
 	titleRouteFocus int  // focused item index in route A..D sub-submenu
 	kodawari        bool // true=拘り表現 (default), false=通常表現
+	blindOff        bool // false=目隠しあり (default), true=目隠しなし (DLC2 sys_2)
+	gtMode          bool // msg_button.ini GOODTiming (GT機能 ON/OFF)
+	extensionMode   bool // msg_button.ini Extension (延長)
 	slotPage        int  // 0..9 normal pages, 10=QuickSave page
 	qSaveCursor     int
 	cgCat           int // 0=和樹とのエッチ, 1=金森とのエッチ
@@ -263,6 +269,8 @@ func New() *Session {
 		scriptCache:        make(map[string]*AdvScript),
 		kodawariToNormal:   make(map[string]string),
 		normalToKodawari:   make(map[string]string),
+		blindOnToOff:       make(map[string]string),
+		blindOffToOn:       make(map[string]string),
 		localVars:          make(map[string]int32),
 		globalVars:         make(map[string]int32),
 		pendingSprites:     make(map[int]spriteObj),
@@ -281,6 +289,7 @@ func New() *Session {
 		dirty:              true,
 		showMessageFrame:   true,
 		kodawari:           true,
+		gtMode:             true,
 		bgmVol:             0.85,
 		cgBarVisible:       true,
 		musicPlayingIdx:    -1,
@@ -340,6 +349,14 @@ func (s *Session) OpenExtras(dir string, _ []string, cacheDir string) (core.Info
 			parseChangeTextureListINI(raw, s.kodawariToNormal, s.normalToKodawari)
 		}
 	}
+
+	// Load DLC2 目隠しあり <-> 目隠しなし table (rinjin.exe 0x472117 / 0x4728a4)
+	s.blindOnToOff = make(map[string]string)
+	s.blindOffToOn = make(map[string]string)
+	if raw, err := st.Read("sys_2/cfg/change_blind_list.ini"); err == nil {
+		parseChangeTextureListINI(raw, s.blindOffToOn, s.blindOnToOff)
+	}
+	s.hasBlindDLC = len(s.blindOnToOff) > 0 || st.Has("sys_2/obj/h105_000.bmp")
 
 	// Load CG gallery (base + DLC1 + DLC3)
 	s.cgGroups = nil
@@ -1177,17 +1194,27 @@ func (s *Session) stopAudioAll() {
 // Image Caching, Texture Swapping (拘り表現/通常表現) & Atlas Blitting
 // =========================================================================
 
-// resolveTexturePath mirrors rinjin.exe 0x4727ed bidirectionally:
-// kodawari=true maps col0 (通常) -> col1 (拘り); kodawari=false maps col1 (拘り) -> col0 (通常).
+// resolveTexturePath mirrors rinjin.exe 0x47279e -> 0x4727ed (change_texture_list) -> 0x4728a4 (change_blind_list):
+// 1. kodawari=true maps col0 (通常) -> col1 (拘り); kodawari=false maps col1 (拘り) -> col0 (通常).
+// 2. blindOff=true maps col0 (目隠しあり) -> col1 (目隠しなし); blindOff=false maps col1 -> col0.
 func (s *Session) resolveTexturePath(rel string) string {
 	key := normalizeNekoPath(rel)
 	if s.kodawari {
 		if alt, ok := s.normalToKodawari[key]; ok {
-			return alt
+			key = alt
 		}
 	} else {
 		if alt, ok := s.kodawariToNormal[key]; ok {
-			return alt
+			key = alt
+		}
+	}
+	if s.blindOff {
+		if alt, ok := s.blindOnToOff[key]; ok {
+			key = alt
+		}
+	} else {
+		if alt, ok := s.blindOffToOn[key]; ok {
+			key = alt
 		}
 	}
 	return key
@@ -2911,7 +2938,11 @@ var (
 		{1240, 596, 24, 24}, // Voice
 		{1240, 624, 24, 24}, // LogMode
 	}
-	msgExpressRect = rect{907, 689, 63, 26} // cfg/msg_button.ini #inner EXpress (obj/l008_000.bmp col 0)
+	// Exact cfg/msg_button.ini bottom-right 4 buttons
+	msgExpressRect = rect{907, 689, 63, 26}  // EXpress (obj/l008_000.bmp col 0)
+	msgGTRect      = rect{980, 690, 126, 26} // GOODTiming (obj/l008_001.bmp col 0)
+	msgEjacRect    = rect{1116, 689, 63, 26} // Ejaculation (obj/l008_000.bmp col 1)
+	msgExtRect     = rect{1181, 689, 63, 26} // Extension (obj/l008_000.bmp col 2)
 	choiceBtnRects = [2]rect{
 		{467, 195, 345, 74},
 		{467, 308, 345, 74},
@@ -2969,79 +3000,162 @@ func (s *Session) renderGameplay() {
 		blitScaledAlpha(s.frame, img, dx, dy, dw, dh, uint8(a))
 	}
 
-	// Native message window (obj/l000_000.bmp at y=479) + exact msg_button.ini l001/l002/l008/k000
+	// 1:1 native message window matching cfg/init.ini + cfg/msg_button.ini + cfg/msg_button_playview.ini
 	if s.showMessageFrame && s.msgVisible && !s.hideMsgBox && (s.curText != "" || s.curSpeaker != "") {
 		if win := s.loadImage("obj/l000_000.bmp"); win != nil {
 			a := uint8(clampInt(s.userCfg.MsgOpacity, 0, 100) * 255 / 100)
 			blitAlpha(s.frame, win, win.Bounds(), 0, 479, a)
 		}
+
+		// Track hovered tutorial bar (cfg/msg_button.ini tutorial fields)
+		var tutImg string
+		var tutRows, tutRow, tutX, tutY int
+
+		// Right 3 buttons (obj/l001_000.bmp 3x5)
 		if l1 := s.loadImage("obj/l001_000.bmp"); l1 != nil {
 			for i := 0; i < 3; i++ {
 				row := 0
-				if i == 1 && s.lastVoice == "" && s.lastVoiceRel == "" {
+				disabled := i == 1 && s.lastVoice == "" && s.lastVoiceRel == ""
+				if disabled {
 					row = 4
 				} else if s.isHovered(msgRightBtnRects[i]) {
 					row = 1
+					tutImg, tutRows, tutRow, tutX, tutY = "obj/l004_000.bmp", 10, i, 932, 523
 				}
 				s.blitCell(l1, 3, 5, i, row, msgRightBtnRects[i].x, msgRightBtnRects[i].y)
 			}
 		}
+
+		// Bottom-left 9 buttons (obj/l002_000.bmp 9x5 + replay obj/k000_000.bmp 1x5)
 		if l2 := s.loadImage("obj/l002_000.bmp"); l2 != nil {
 			for i := 0; i < 9; i++ {
 				r := msgBottomBtnRect(i)
+				hov := s.isHovered(r)
 				if i == 8 && s.inReplay {
 					// cfg/msg_button_playview.ini: 鑑賞終了 (obj/k000_000.bmp) at (597, 690)
 					if k0 := s.loadImage("obj/k000_000.bmp"); k0 != nil {
 						kRow := 0
-						if s.isHovered(r) {
+						if hov {
 							kRow = 1
+							tutImg, tutRows, tutRow, tutX, tutY = "obj/k001_000.bmp", 1, 0, 932, 523
 						}
 						s.blitCell(k0, 1, 5, 0, kRow, r.x, r.y)
 						continue
 					}
 				}
 				row := 0
-				if (i == 0 || i == 2) && s.inReplay {
-					row = 4 // QuickSave & Save disabled during replay
-				} else if s.isHovered(r) {
+				disabled := (i == 0 || i == 2) && s.inReplay
+				active := (i == 4 && s.autoMode) || (i == 5 && s.skipMode)
+				if disabled {
+					row = 4
+				} else if active {
+					row = 2
+					if hov {
+						row = 3
+					}
+				} else if hov {
 					row = 1
+				}
+				if hov && !disabled {
+					switch i {
+					case 0:
+						tutImg, tutRows, tutRow, tutX, tutY = "obj/l004_001.bmp", 1, 0, 590, 523
+					case 1:
+						tutImg, tutRows, tutRow, tutX, tutY = "obj/l004_002.bmp", 1, 0, 832, 523
+					default:
+						tutImg, tutRows, tutRow, tutX, tutY = "obj/l004_000.bmp", 10, i+1, 932, 523
+					}
 				}
 				s.blitCell(l2, 9, 5, i, row, r.x, r.y)
 			}
 		}
-		// cfg/msg_button.ini #inner EXpress (obj/l008_000.bmp col 0 at 907, 689):
-		// row 0/1 = 拘り表現, row 2/3 = 通常表現, row 4 = 切替不可
+
+		// Bottom-right 4 buttons (cfg/msg_button.ini): EXpress(907,689), GOODTiming(980,690), Ejaculation(1116,689), Extension(1181,689)
 		if l8 := s.loadImage("obj/l008_000.bmp"); l8 != nil {
-			row := 4
+			// Col 0: EXpress (row 0/1 = 拘り表現, row 2/3 = 通常表現, row 4 = 切替不可)
+			expRow := 4
 			if s.hasActiveKodawariSprite() {
 				if s.kodawari {
-					row = 0
+					expRow = 0
 					if s.isHovered(msgExpressRect) {
-						row = 1
+						expRow = 1
+						tutImg, tutRows, tutRow, tutX, tutY = "obj/l009_000.bmp", 3, 0, 807, 523
 					}
 				} else {
-					row = 2
+					expRow = 2
 					if s.isHovered(msgExpressRect) {
-						row = 3
+						expRow = 3
+						tutImg, tutRows, tutRow, tutX, tutY = "obj/l009_000.bmp", 3, 0, 807, 523
 					}
 				}
 			}
-			s.blitCell(l8, 3, 5, 0, row, msgExpressRect.x, msgExpressRect.y)
+			s.blitCell(l8, 3, 5, 0, expRow, msgExpressRect.x, msgExpressRect.y)
+
+			// Col 1: Ejaculation (射精 — disabled row 4 outside interactive ejaculation loop)
+			ejacRow := 4
+			if s.isHovered(msgEjacRect) {
+				tutImg, tutRows, tutRow, tutX, tutY = "obj/l009_000.bmp", 3, 1, 807, 523
+			}
+			s.blitCell(l8, 3, 5, 1, ejacRow, msgEjacRect.x, msgEjacRect.y)
+
+			// Col 2: Extension (延長 — disabled row 4 outside active H-loop unless toggled)
+			extRow := 4
+			if s.extensionMode {
+				extRow = 2
+				if s.isHovered(msgExtRect) {
+					extRow = 3
+				}
+			}
+			if s.isHovered(msgExtRect) {
+				tutImg, tutRows, tutRow, tutX, tutY = "obj/l009_000.bmp", 3, 2, 807, 523
+			}
+			s.blitCell(l8, 3, 5, 2, extRow, msgExtRect.x, msgExtRect.y)
 		}
+
+		// GOODTiming (GT機能 ON/OFF: obj/l008_001.bmp 1x5 at 980, 690)
+		if l81 := s.loadImage("obj/l008_001.bmp"); l81 != nil {
+			gtRow := 2 // row 2/3 = GT機能 OFF
+			if s.gtMode {
+				gtRow = 0 // row 0/1 = GT機能 ON
+			}
+			if s.isHovered(msgGTRect) {
+				gtRow++
+				tutImg, tutRows, tutRow, tutX, tutY = "obj/l009_001.bmp", 1, 0, 893, 523
+			}
+			s.blitCell(l81, 1, 5, 0, gtRow, msgGTRect.x, msgGTRect.y)
+		}
+
+		// Hover tutorial text (cfg/msg_button.ini tutorial layer at y=523)
+		if tutImg != "" && s.userCfg.CheckFlags[5] {
+			if ti := s.loadImage(tutImg); ti != nil {
+				s.blitCell(ti, 1, tutRows, 0, tutRow, tutX, tutY)
+			}
+		}
+
+		// Click-wait mark (cfg/init.ini: MsgWaitMarkFilename=obj\l003_000.bmp at 1048, 637)
+		if s.step == core.StepAwaitInput {
+			if wm := s.loadImage("obj/l003_000.bmp"); wm != nil {
+				blitAlpha(s.frame, wm, wm.Bounds(), 1048, 637, 255)
+			}
+		}
+
+		// Exact cfg/init.ini speaker & dialogue coordinates/colors:
+		// MsgNamePosX=140, MsgNamePosY=558, MsgNameColor=255,255,255
+		// MsgStringPosX=140, MsgStringPosY=588, MsgFontSize=26, MsgLineInterval=5 (pitch 31), MsgMaxCharNum=64 (32 CJK), MsgMaxLineNum=3
 		if s.curSpeaker != "" {
 			s.textRuns = append(s.textRuns, core.TextRun{
 				Text:    s.curSpeaker,
 				X:       140,
-				Y:       556,
-				Size:    30,
-				Color:   0xFFFFE8A8,
-				Outline: 0xEE100D18,
+				Y:       582,
+				Size:    26,
+				Color:   0xFFFFFFFF,
+				Outline: 0xEE000000,
 				Shadow:  2,
 				Width:   420,
 				Bold:    true,
 			})
 		}
-		lines := wrapText(s.curText, 30)
+		lines := wrapText(s.curText, 32)
 		if len(lines) > 3 {
 			lines = lines[:3]
 		}
@@ -3049,10 +3163,10 @@ func (s *Session) renderGameplay() {
 			s.textRuns = append(s.textRuns, core.TextRun{
 				Text:    line,
 				X:       140,
-				Y:       int32(604 + i*38),
-				Size:    30,
-				Color:   0xFFF8F8FC,
-				Outline: 0xEE10101A,
+				Y:       int32(612 + i*31),
+				Size:    26,
+				Color:   0xFFFFFFFF,
+				Outline: 0xEE000000,
 				Shadow:  2,
 				Width:   1020,
 			})
@@ -3124,12 +3238,22 @@ func (s *Session) handleGameplayClick(px, py int) (core.Step, error) {
 			}
 			return s.step, nil
 		}
-		// Bottom-right EXpress button (l008_000 col 0: 拘り表現/通常表現 live toggle)
+		// Bottom-right 4 buttons (l008_000 + l008_001)
 		if msgExpressRect.contains(px, py) {
 			if s.hasActiveKodawariSprite() {
 				s.playClickSE()
 				s.setKodawari(!s.kodawari)
 			}
+			return s.step, nil
+		}
+		if msgGTRect.contains(px, py) {
+			s.playClickSE()
+			s.gtMode = !s.gtMode
+			s.dirty = true
+			return s.step, nil
+		}
+		if msgEjacRect.contains(px, py) || msgExtRect.contains(px, py) {
+			// Swallow click on disabled H-loop controls so it doesn't accidentally advance dialogue
 			return s.step, nil
 		}
 		// Bottom 9 buttons (l002_000 + replay k000_000)
@@ -3405,6 +3529,15 @@ func (s *Session) hitHoverKey(px, py int) string {
 			}
 			if msgExpressRect.contains(px, py) && s.hasActiveKodawariSprite() {
 				return "mb_express"
+			}
+			if msgGTRect.contains(px, py) {
+				return "mb_gt"
+			}
+			if msgEjacRect.contains(px, py) {
+				return "mb_ejac"
+			}
+			if msgExtRect.contains(px, py) {
+				return "mb_ext"
 			}
 			for i := 0; i < 9; i++ {
 				if (i == 0 || i == 2) && s.inReplay {
@@ -4291,9 +4424,15 @@ func (s *Session) SetOption(key uint32, value bool) {
 		s.showMessageFrame = value
 		s.dirty = true
 	case optSkipOverlay:
-		s.skipMode = value
+		if s.skipMode != value {
+			s.skipMode = value
+			s.dirty = true
+		}
 	case optAutoMode:
-		s.autoMode = value
+		if s.autoMode != value {
+			s.autoMode = value
+			s.dirty = true
+		}
 	}
 }
 func (s *Session) TextList() []core.TextUnit {
