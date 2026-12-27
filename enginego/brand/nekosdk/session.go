@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"image"
 	"image/color"
+	"math/rand"
 	"os"
 	"path/filepath"
 	"sort"
@@ -19,22 +20,26 @@ import (
 )
 
 const (
-	defaultWidth  = 1280
-	defaultHeight = 720
-	slotPages     = 5
-	slotsPerPage  = 20
-	slotCount     = slotPages * slotsPerPage
+	defaultWidth     = 1280
+	defaultHeight    = 720
+	normalSlotPages  = 10
+	slotsPerPage     = 8
+	normalSlotCount  = normalSlotPages * slotsPerPage // 80 normal slots (0..79)
+	quickSlotCount   = 8                              // 8 quick-save slots (80..87)
+	quickSlotPageIdx = 10
+	slotCount        = normalSlotCount + quickSlotCount // 88 total slots
 )
+
+// Exact flow01_000.txt route entry nodes verified from flow.pak.
+var routeEntryNodes = [4]int32{136, 119, 95, 138} // Route A, B, C, D
 
 type uiMode int
 
 const (
 	uiNone uiMode = iota
 	uiTitle
-	uiStartMenu
 	uiSave
 	uiLoad
-	uiSystem
 	uiCGGrid
 	uiCGView
 	uiReplay
@@ -62,7 +67,9 @@ type spriteObj struct {
 
 type saveData struct {
 	SavedAt    string            `json:"saved_at"`
+	Progress   string            `json:"progress,omitempty"`
 	Summary    string            `json:"summary"`
+	Locked     bool              `json:"locked,omitempty"`
 	FlowScript string            `json:"flow_script"`
 	FlowNodeID int32             `json:"flow_node_id"`
 	ScrScript  string            `json:"scr_script"`
@@ -79,7 +86,7 @@ type saveData struct {
 	ChoiceImg  string            `json:"choice_img,omitempty"`
 }
 
-// Chinese labels for the 13 choice graphics in 隣人に壊されていく俺の妻.
+// Chinese fallback labels for Choices() when Flutter non-native overlay is active.
 var choiceTranslations = map[string][2]string{
 	"obj/n001_000.bmp": {"喝", "不喝"},
 	"obj/n001_001.bmp": {"让我抱你", "帮我口交"},
@@ -105,12 +112,13 @@ type Session struct {
 	width  int
 	height int
 
-	scriptCache map[string]*AdvScript
-	cgGroups    []cgGroupEntry
-	replays     []replayEntry
-	bgmList     []string
-	hasExFlow   bool
-	hasExFlow2  bool
+	scriptCache      map[string]*AdvScript
+	cgGroups         []cgGroupEntry
+	replays          []replayEntry
+	bgmList          []string
+	kodawariToNormal map[string]string
+	hasExFlow        bool
+	hasExFlow2       bool
 
 	// VM state
 	flowScript string
@@ -121,6 +129,7 @@ type Session struct {
 	localVars  map[string]int32
 	globalVars map[string]int32
 	inReplay   bool
+	returnToCG bool
 	step       core.Step
 
 	// Stage state
@@ -151,17 +160,27 @@ type Session struct {
 	audioQueue   []core.AudioEvent
 	audioMatPath map[string]string
 
-	// Native UI state
+	// Native 1:1 rinjin.exe UI state
 	ui              uiMode
 	uiPrev          uiMode
-	slotPage        int
-	slotHover       int
+	titleSub        int  // 0=none, 1=start submenu, 2=gallery submenu
+	titleRouteSub   bool // route A..D sub-submenu open
+	kodawari        bool // true=拘り表現 (default), false=通常表現
+	slotPage        int  // 0..9 normal pages, 10=QuickSave page
+	qSaveCursor     int
+	cgCat           int // 0=和樹とのエッチ, 1=金森とのエッチ
 	cgPage          int
-	cgGroupIdx      int
+	cgGroupIdx      int // index into s.cgGroups
 	cgVarIdx        int
+	cgZoom          int // 0=100%, 1=125%, 2=150%
+	cgBarVisible    bool
+	replayCat       int // 0=和樹とのエッチ, 1=金森とのエッチ
 	replayPage      int
 	musicPlayingIdx int
-	hoverIdx        int
+	musicLoop       bool
+	hoverX          int
+	hoverY          int
+	hoverValid      bool
 	hostReq         string
 	hostReqSerial   uint32
 	lastErr         string
@@ -172,6 +191,7 @@ func New() *Session {
 		width:            defaultWidth,
 		height:           defaultHeight,
 		scriptCache:      make(map[string]*AdvScript),
+		kodawariToNormal: make(map[string]string),
 		localVars:        make(map[string]int32),
 		globalVars:       make(map[string]int32),
 		pendingSprites:   make(map[int]spriteObj),
@@ -182,13 +202,14 @@ func New() *Session {
 		frame:            image.NewRGBA(image.Rect(0, 0, defaultWidth, defaultHeight)),
 		dirty:            true,
 		showMessageFrame: true,
-		slotHover:        -1,
+		kodawari:         true,
+		cgBarVisible:     true,
 		musicPlayingIdx:  -1,
-		hoverIdx:         -1,
+		musicLoop:        true,
 	}
 }
 
-// ComposeWritesBGRA tells capi.go that our Compose writes RGBA directly so capi does NOT swap R/B.
+// ComposeWritesBGRA tells capi.go that Compose writes RGBA directly so capi does NOT swap R/B.
 func (s *Session) ComposeWritesBGRA() bool { return true }
 
 func (s *Session) Open(dir string) (core.Info, error) {
@@ -222,6 +243,14 @@ func (s *Session) OpenExtras(dir string, _ []string, cacheDir string) (core.Info
 
 	s.hasExFlow = s.cfg.ExFlow != "" && st.Has(s.cfg.ExFlow)
 	s.hasExFlow2 = s.cfg.ExFlow2 != "" && st.Has(s.cfg.ExFlow2)
+
+	// Load 拘り表現 <-> 通常表現 texture swap tables (base + DLC1 + DLC3)
+	s.kodawariToNormal = make(map[string]string)
+	for _, p := range []string{"cfg/change_texture_list.ini", "sys_1/cfg/change_texture_list.ini", "sys_3/cfg/change_texture_list.ini"} {
+		if raw, err := st.Read(p); err == nil {
+			parseChangeTextureListINI(raw, s.kodawariToNormal)
+		}
+	}
 
 	// Load CG gallery (base + DLC1 + DLC3)
 	s.cgGroups = nil
@@ -276,26 +305,42 @@ func (s *Session) Info() core.Info {
 	}
 }
 
+func (s *Session) emitHostRequest(req string) {
+	s.hostReq = req
+	s.hostReqSerial++
+}
+
+func (s *Session) playClickSE() {
+	if s.cfg.ClickSE != "" {
+		s.playSE(s.cfg.ClickSE, 0.75, false, 0)
+	}
+}
+
 func (s *Session) enterTitle() {
 	s.ui = uiTitle
 	s.uiPrev = uiTitle
+	s.titleSub = 0
+	s.titleRouteSub = false
 	s.inReplay = false
+	s.returnToCG = false
 	s.flowScript = ""
 	s.scrScript = ""
 	s.choices = nil
+	s.choiceImg = ""
 	s.curSpeaker = ""
 	s.curText = ""
 	s.msgVisible = false
 	s.hideMsgBox = false
+	s.musicPlayingIdx = -1
 	s.step = core.StepAwaitTitle
 	s.stopAudioAll()
 	if s.cfg.TitleBGM != "" {
-		s.playBGM(s.cfg.TitleBGM, 0.85)
+		s.playBGM(s.cfg.TitleBGM, 0.85, true)
 	}
 	s.dirty = true
 }
 
-func (s *Session) startFlow(flowPath string, replay bool) {
+func (s *Session) startFlowAt(flowPath string, startNode int32, replay bool) {
 	s.ui = uiNone
 	s.uiPrev = uiNone
 	s.inReplay = replay
@@ -315,13 +360,21 @@ func (s *Session) startFlow(flowPath string, replay bool) {
 	s.stopAudioAll()
 
 	if sc, err := s.loadScript(flowPath); err == nil {
-		s.flowNodeID = sc.StartID
+		if startNode > 0 && sc.Node(startNode) != nil {
+			s.flowNodeID = startNode
+		} else {
+			s.flowNodeID = sc.StartID
+		}
 	} else {
 		s.lastErr = err.Error()
 		s.flowNodeID = -1
 	}
 	s.step = core.StepContinue
 	s.dirty = true
+}
+
+func (s *Session) startFlow(flowPath string, replay bool) {
+	s.startFlowAt(flowPath, 0, replay)
 }
 
 func (s *Session) Start(entry uint32) (core.Step, error) {
@@ -331,6 +384,7 @@ func (s *Session) Start(entry uint32) (core.Step, error) {
 	}
 	idx := int(entry) - 1
 	if idx >= 0 && idx < len(s.replays) {
+		s.returnToCG = false
 		s.startFlow(s.replays[idx].Flow, true)
 		return s.Run(4096)
 	}
@@ -415,22 +469,30 @@ func (s *Session) Run(budget uint32) (core.Step, error) {
 	}
 	for i := uint32(0); i < budget; i++ {
 		if s.scrScript != "" {
-			stop := s.stepScr()
-			if stop {
+			if s.stepScr() {
 				return s.step, nil
 			}
 			continue
 		}
 		if s.flowScript != "" {
-			stop := s.stepFlow()
-			if stop {
+			if s.stepFlow() {
 				return s.step, nil
 			}
 			continue
 		}
 		if s.inReplay {
-			s.ui = uiReplay
 			s.inReplay = false
+			if s.returnToCG {
+				s.returnToCG = false
+				s.ui = uiCGView
+				s.cgBarVisible = true
+				s.playCurrentCGBGM()
+			} else {
+				s.ui = uiReplay
+				if s.cfg.TitleBGM != "" {
+					s.playBGM(s.cfg.TitleBGM, 0.85, true)
+				}
+			}
 			s.step = core.StepAwaitInput
 			s.dirty = true
 			return s.step, nil
@@ -455,9 +517,9 @@ func (s *Session) stepFlow() bool {
 		return false
 	}
 	switch n.Op {
-	case 0, 43: // Start / DebugOut
+	case 0, 43:
 		s.flowNodeID = n.Ints[36]
-	case 1: // Call episode script
+	case 1:
 		target := strings.TrimSpace(decodeSJISBytes(n.Strs[0]))
 		s.flowNodeID = n.Ints[36]
 		if target != "" {
@@ -466,13 +528,13 @@ func (s *Session) stepFlow() bool {
 				s.scrNodeID = sub.StartID
 			}
 		}
-	case 2: // Conversation scene end / staffroll
+	case 2:
 		if n.Ints[36] > 0 {
 			s.flowNodeID = n.Ints[36]
 		} else {
 			s.flowScript = ""
 		}
-	case 3: // Choice
+	case 3:
 		img := strings.TrimSpace(decodeSJISBytes(n.Strs[0]))
 		cmt := strings.TrimSpace(decodeSJISBytes(n.Strs[31]))
 		s.choiceImg = img
@@ -481,13 +543,13 @@ func (s *Session) stepFlow() bool {
 		s.step = core.StepAwaitChoice
 		s.dirty = true
 		return true
-	case 4: // Choice branch
+	case 4:
 		if s.lastChoice == int(n.Ints[4]) {
 			s.flowNodeID = n.Ints[36]
 		} else {
 			s.flowNodeID = n.Ints[37]
 		}
-	case 5: // Condition branch
+	case 5:
 		v := s.getVar(n.Ints[4], n.Ints[5], n.Ints[6])
 		target := n.Ints[7]
 		matched := false
@@ -512,12 +574,12 @@ func (s *Session) stepFlow() bool {
 		} else {
 			s.flowNodeID = n.Ints[37]
 		}
-	case 6: // Variable assign / modify
+	case 6:
 		s.setVar(n.Ints[4], n.Ints[5], n.Ints[6], n.Ints[8], n.Ints[9])
 		s.flowNodeID = n.Ints[36]
-	case 22: // Recollection end
+	case 22:
 		s.flowScript = ""
-	case 31: // Jump to another flowchart
+	case 31:
 		nextFlow := strings.TrimSpace(decodeSJISBytes(n.Strs[0]))
 		if nextFlow != "" {
 			if sub, err := s.loadScript(nextFlow); err == nil {
@@ -561,16 +623,16 @@ func (s *Session) stepScr() bool {
 		return false
 	}
 	switch n.Op {
-	case 0, 1, 2: // Start / Comment / Wait
+	case 0, 1, 2:
 		if n.Op == 2 && s.pendingDirty {
 			s.commitPendingSprites()
 		}
 		s.scrNodeID = n.Ints[36]
-	case 4: // Hide text window
+	case 4:
 		s.msgVisible = false
 		s.dirty = true
 		s.scrNodeID = n.Ints[36]
-	case 5: // Display text
+	case 5:
 		if s.pendingDirty {
 			s.commitPendingSprites()
 		}
@@ -588,10 +650,10 @@ func (s *Session) stepScr() bool {
 		s.step = core.StepAwaitInput
 		s.dirty = true
 		return true
-	case 9: // Screen update / commit
+	case 9:
 		s.commitPendingSprites()
 		s.scrNodeID = n.Ints[36]
-	case 15: // Image load
+	case 15:
 		slot := int(n.Ints[7])
 		path := strings.TrimSpace(decodeSJISBytes(n.Strs[0]))
 		if path != "" {
@@ -608,18 +670,18 @@ func (s *Session) stepScr() bool {
 			s.pendingDirty = true
 		}
 		s.scrNodeID = n.Ints[36]
-	case 17: // Image delete
+	case 17:
 		delete(s.pendingSprites, int(n.Ints[4]))
 		s.pendingDirty = true
 		s.scrNodeID = n.Ints[36]
-	case 18, 25: // Image transform / Image transform EX
+	case 18, 25:
 		slot := int(n.Ints[7])
 		if sp, ok := s.pendingSprites[slot]; ok {
-			if n.Ints[20] != 0 { // move
+			if n.Ints[20] != 0 {
 				sp.X = int(n.Ints[5])
 				sp.Y = int(n.Ints[6])
 			}
-			if n.Ints[21] != 0 { // scale
+			if n.Ints[21] != 0 {
 				if n.Ints[8] > 0 {
 					sp.ScaleX = int(n.Ints[8])
 				}
@@ -627,7 +689,7 @@ func (s *Session) stepScr() bool {
 					sp.ScaleY = int(n.Ints[9])
 				}
 			}
-			if n.Ints[23] != 0 { // alpha
+			if n.Ints[23] != 0 {
 				a := int(n.Ints[19])
 				if a < 0 {
 					a = 0
@@ -641,11 +703,11 @@ func (s *Session) stepScr() bool {
 			s.pendingDirty = true
 		}
 		s.scrNodeID = n.Ints[36]
-	case 22: // Delete all images
+	case 22:
 		s.pendingSprites = make(map[int]spriteObj)
 		s.pendingDirty = true
 		s.scrNodeID = n.Ints[36]
-	case 23: // Diff image load (preserve transform on slot)
+	case 23:
 		slot := int(n.Ints[7])
 		path := strings.TrimSpace(decodeSJISBytes(n.Strs[0]))
 		if path != "" {
@@ -659,20 +721,20 @@ func (s *Session) stepScr() bool {
 			s.pendingDirty = true
 		}
 		s.scrNodeID = n.Ints[36]
-	case 30: // BGM play
+	case 30:
 		p := strings.TrimSpace(decodeSJISBytes(n.Strs[0]))
 		vol := float64(n.Ints[5]) / 100.0
 		if vol <= 0 || vol > 1.0 {
 			vol = 0.8
 		}
 		if p != "" {
-			s.playBGM(p, vol)
+			s.playBGM(p, vol, true)
 		}
 		s.scrNodeID = n.Ints[36]
-	case 31, 32: // BGM stop
+	case 31, 32:
 		s.stopBGM()
 		s.scrNodeID = n.Ints[36]
-	case 35: // SE play
+	case 35:
 		p := strings.TrimSpace(decodeSJISBytes(n.Strs[0]))
 		vol := float64(n.Ints[5]) / 100.0
 		if vol <= 0 || vol > 1.0 {
@@ -682,13 +744,13 @@ func (s *Session) stepScr() bool {
 			s.playSE(p, vol, n.Ints[8] != 0, uint32(n.Ints[4]))
 		}
 		s.scrNodeID = n.Ints[36]
-	case 36, 37: // SE stop
+	case 36, 37:
 		s.audioQueue = append(s.audioQueue, core.AudioEvent{Kind: 4})
 		s.scrNodeID = n.Ints[36]
-	case 40: // Stop all sound
+	case 40:
 		s.stopAudioAll()
 		s.scrNodeID = n.Ints[36]
-	case 41: // Background / loop voice play
+	case 41:
 		p := strings.TrimSpace(decodeSJISBytes(n.Strs[0]))
 		vol := float64(n.Ints[5]) / 100.0
 		if vol <= 0 || vol > 1.0 {
@@ -698,10 +760,10 @@ func (s *Session) stepScr() bool {
 			s.playVoice(p, vol)
 		}
 		s.scrNodeID = n.Ints[36]
-	case 42, 43: // Voice stop
+	case 42, 43:
 		s.audioQueue = append(s.audioQueue, core.AudioEvent{Kind: 5})
 		s.scrNodeID = n.Ints[36]
-	case 60: // Is recollection replay?
+	case 60:
 		if s.inReplay {
 			s.scrNodeID = n.Ints[36]
 		} else {
@@ -766,7 +828,7 @@ func (s *Session) materializeAudio(rel, defaultSubdir string) string {
 	return out
 }
 
-func (s *Session) playBGM(rel string, vol float64) {
+func (s *Session) playBGM(rel string, vol float64, loop bool) {
 	p := s.materializeAudio(rel, "bgm")
 	if p == "" {
 		return
@@ -777,7 +839,7 @@ func (s *Session) playBGM(rel string, vol float64) {
 		Kind:    0,
 		Path:    p,
 		Volume:  vol,
-		Loop:    true,
+		Loop:    loop,
 		Channel: 0,
 	})
 }
@@ -823,14 +885,24 @@ func (s *Session) stopAudioAll() {
 }
 
 // =========================================================================
-// Image Caching & Blitting
+// Image Caching, Texture Swapping (拘り表現/通常表現) & Atlas Blitting
 // =========================================================================
 
-func (s *Session) loadImage(rel string) *image.RGBA {
-	if rel == "" {
+// resolveTexturePath maps こだわり表現 -> 通常表現 when s.kodawari is false.
+func (s *Session) resolveTexturePath(rel string) string {
+	key := normalizeNekoPath(rel)
+	if !s.kodawari && len(s.kodawariToNormal) > 0 {
+		if alt, ok := s.kodawariToNormal[key]; ok {
+			return alt
+		}
+	}
+	return key
+}
+
+func (s *Session) loadImageRaw(key string) *image.RGBA {
+	if key == "" {
 		return nil
 	}
-	key := normalizeNekoPath(rel)
 	if img, ok := s.imgCache[key]; ok {
 		return img
 	}
@@ -841,11 +913,11 @@ func (s *Session) loadImage(rel string) *image.RGBA {
 	if err != nil {
 		return nil
 	}
-	if len(s.imgCache) >= 36 {
+	if len(s.imgCache) >= 48 {
 		for k := range s.imgCache {
-			if !strings.HasPrefix(k, "obj/") {
+			if !strings.HasPrefix(k, "obj/") && !strings.HasPrefix(k, "sys_1/obj/") && !strings.HasPrefix(k, "sys_3/obj/") {
 				delete(s.imgCache, k)
-				if len(s.imgCache) <= 24 {
+				if len(s.imgCache) <= 32 {
 					break
 				}
 			}
@@ -855,17 +927,36 @@ func (s *Session) loadImage(rel string) *image.RGBA {
 	return img
 }
 
+func (s *Session) loadImage(rel string) *image.RGBA {
+	if rel == "" {
+		return nil
+	}
+	resolved := s.resolveTexturePath(rel)
+	if img := s.loadImageRaw(resolved); img != nil {
+		return img
+	}
+	orig := normalizeNekoPath(rel)
+	if orig != resolved {
+		return s.loadImageRaw(orig)
+	}
+	return nil
+}
+
 func (s *Session) loadThumb(rel string, tw, th int) *image.RGBA {
 	if rel == "" {
 		return nil
 	}
-	key := fmt.Sprintf("%s@%dx%d", normalizeNekoPath(rel), tw, th)
+	resolved := s.resolveTexturePath(rel)
+	key := fmt.Sprintf("%s@%dx%d", resolved, tw, th)
 	if img, ok := s.thumbCache[key]; ok {
 		return img
 	}
 	src := s.loadImage(rel)
 	if src == nil {
 		return nil
+	}
+	if src.Bounds().Dx() == tw && src.Bounds().Dy() == th {
+		return src
 	}
 	dst := scaleRGBA(src, tw, th)
 	if len(s.thumbCache) >= 96 {
@@ -892,6 +983,22 @@ func scaleRGBA(src *image.RGBA, tw, th int) *image.RGBA {
 		}
 	}
 	return dst
+}
+
+func cellRect(img *image.RGBA, cols, rows, c, r int) image.Rectangle {
+	if img == nil || cols <= 0 || rows <= 0 {
+		return image.Rectangle{}
+	}
+	cw := img.Bounds().Dx() / cols
+	ch := img.Bounds().Dy() / rows
+	return image.Rect(c*cw, r*ch, (c+1)*cw, (r+1)*ch)
+}
+
+func (s *Session) blitCell(img *image.RGBA, cols, rows, c, r, dx, dy int) {
+	if img == nil {
+		return
+	}
+	blitAlpha(s.frame, img, cellRect(img, cols, rows, c, r), dx, dy, 255)
 }
 
 func blitAlpha(dst *image.RGBA, src *image.RGBA, srcRect image.Rectangle, dx, dy int, alpha uint8) {
@@ -1017,15 +1124,38 @@ func fillRectAlpha(dst *image.RGBA, r rect, c color.RGBA) {
 	}
 }
 
-func drawBorder(dst *image.RGBA, r rect, c color.RGBA) {
-	fillRectAlpha(dst, rect{r.x, r.y, r.w, 2}, c)
-	fillRectAlpha(dst, rect{r.x, r.y + r.h - 2, r.w, 2}, c)
-	fillRectAlpha(dst, rect{r.x, r.y, 2, r.h}, c)
-	fillRectAlpha(dst, rect{r.x + r.w - 2, r.y, 2, r.h}, c)
+func (s *Session) drawDigits(digitsImg *image.RGBA, text string, x, y int, slashImg *image.RGBA) {
+	if digitsImg == nil {
+		return
+	}
+	dw := digitsImg.Bounds().Dx() / 10
+	dh := digitsImg.Bounds().Dy()
+	cx := x
+	for i := 0; i < len(text); i++ {
+		ch := text[i]
+		if ch >= '0' && ch <= '9' {
+			d := int(ch - '0')
+			blitAlpha(s.frame, digitsImg, image.Rect(d*dw, 0, (d+1)*dw, dh), cx, y, 255)
+			cx += dw
+		} else if ch == '/' && slashImg != nil {
+			blitAlpha(s.frame, slashImg, slashImg.Bounds(), cx, y-1, 255)
+			cx += slashImg.Bounds().Dx()
+		} else {
+			cx += dw / 2
+		}
+	}
+}
+
+func (s *Session) isHovered(r rect) bool {
+	return s.hoverValid && r.contains(s.hoverX, s.hoverY)
+}
+
+func (s *Session) canSaveNow() bool {
+	return !s.inReplay && (s.flowScript != "" || s.scrScript != "")
 }
 
 // =========================================================================
-// Frame Composition & Native 1280x720 UI
+// Frame Composition & 1:1 Native rinjin.exe 1280x720 UI
 // =========================================================================
 
 func (s *Session) Compose(dst unsafe.Pointer, n int) (bool, error) {
@@ -1050,12 +1180,8 @@ func (s *Session) render() {
 	switch s.ui {
 	case uiTitle:
 		s.renderTitle()
-	case uiStartMenu:
-		s.renderStartMenu()
 	case uiSave, uiLoad:
 		s.renderSlots()
-	case uiSystem:
-		s.renderSystem()
 	case uiCGGrid:
 		s.renderCGGrid()
 	case uiCGView:
@@ -1069,78 +1195,1313 @@ func (s *Session) render() {
 	}
 }
 
-func titleBtnRects() []rect {
-	out := make([]rect, 6)
-	for i := 0; i < 6; i++ {
-		out[i] = rect{x: 64, y: 290 + i*64, w: 300, h: 52}
+// -------------------------------------------------------------------------
+// Right Sidebar Menubar (CMenuBar: e003_000 + e004_000)
+// -------------------------------------------------------------------------
+
+var rightMenuYs = [9]int{120, 170, 220, 270, 320, 370, 440, 490, 646}
+
+func rightMenuRect(i int) rect {
+	return rect{1150, rightMenuYs[i], 108, 29}
+}
+
+func (s *Session) renderRightMenubar(activeCol int) {
+	if bar := s.loadImage("obj/e003_000.bmp"); bar != nil {
+		blitAlpha(s.frame, bar, bar.Bounds(), 1118, 0, 255)
 	}
-	return out
+	e4 := s.loadImage("obj/e004_000.bmp")
+	if e4 == nil {
+		return
+	}
+	for c := 0; c < 9; c++ {
+		r := rightMenuRect(c)
+		row := 0
+		if c == 0 && !s.canSaveNow() {
+			row = 4 // セーブ disabled when not in gameplay
+		} else if c == activeCol {
+			row = 2
+		} else if s.isHovered(r) {
+			row = 1
+		}
+		s.blitCell(e4, 9, 5, c, row, r.x, r.y)
+	}
+}
+
+func (s *Session) handleRightMenubarClick(px, py int) (bool, core.Step, error) {
+	for c := 0; c < 9; c++ {
+		if !rightMenuRect(c).contains(px, py) {
+			continue
+		}
+		s.playClickSE()
+		switch c {
+		case 0: // セーブ
+			if s.canSaveNow() {
+				s.ui = uiSave
+				s.dirty = true
+			}
+		case 1: // ロード
+			s.ui = uiLoad
+			s.dirty = true
+		case 2: // CG鑑賞
+			s.ui = uiCGGrid
+			s.dirty = true
+		case 3: // シーン鑑賞
+			s.ui = uiReplay
+			s.dirty = true
+		case 4: // 音楽鑑賞
+			s.ui = uiMusic
+			s.dirty = true
+		case 5: // 環境設定
+			s.emitHostRequest("settings")
+		case 6: // タイトルへ
+			s.enterTitle()
+		case 7: // ゲーム終了
+			s.emitHostRequest("exit")
+		case 8: // 戻る
+			st, err := s.handleCancel()
+			return true, st, err
+		}
+		return true, s.step, nil
+	}
+	return false, s.step, nil
+}
+
+// -------------------------------------------------------------------------
+// 1. Title Screen (rinjin.exe 0x42d200..0x42f650)
+// -------------------------------------------------------------------------
+
+var titleMainYs = [8]int{185, 241, 297, 353, 409, 465, 521, 577}
+
+func titleMainRect(i int) rect {
+	return rect{150, titleMainYs[i], 170, 48}
+}
+
+func titleStartSubRect(i int) rect {
+	return rect{362, 185 + i*56, 170, 48}
+}
+
+func titleRouteSubRect(i int) rect {
+	return rect{574, 297 + i*56, 170, 48}
+}
+
+func titleGallerySubRect(i int) rect {
+	return rect{362, 353 + i*56, 170, 48}
 }
 
 func (s *Session) renderTitle() {
 	if bg := s.loadImage("obj/d000_000.bmp"); bg != nil {
 		blitScaledAlpha(s.frame, bg, 0, 0, s.width, s.height, 255)
 	}
+	if ov := s.loadImage("obj/d001_000.bmp"); ov != nil {
+		blitAlpha(s.frame, ov, ov.Bounds(), 0, 0, 255)
+	}
 	if logo := s.loadImage("obj/d002_000.bmp"); logo != nil {
 		b := logo.Bounds()
-		// Scale logo cleanly to fit top-left over the dark band
-		lw := b.Dx() * 72 / 100
-		lh := b.Dy() * 72 / 100
-		blitScaledAlpha(s.frame, logo, 28, 28, lw, lh, 255)
+		blitScaledAlpha(s.frame, logo, 32, 14, b.Dx()/2, b.Dy()/2, 255)
 	}
-	labels := []string{"开始游戏", "读取存档", "CG 鉴赏", "回想鉴赏", "音乐鉴赏", "退出游戏"}
-	for i, r := range titleBtnRects() {
-		s.drawMenuButton(r, labels[i], s.hoverIdx == i)
+	if cp := s.loadImage("obj/d004_000.bmp"); cp != nil {
+		blitAlpha(s.frame, cp, cp.Bounds(), 14, 690, 255)
+	}
+
+	// Tooltip tracking
+	tipImg := ""
+	tipRows, tipRow := 1, 0
+
+	// Main 8 menu buttons: obj/d006_000.bmp (8x5, 170x48)
+	if d6 := s.loadImage("obj/d006_000.bmp"); d6 != nil {
+		for i := 0; i < 8; i++ {
+			r := titleMainRect(i)
+			row := 0
+			disabled := i == 5 || i == 7 // 説明書 & Webアンケート
+			if disabled {
+				row = 4
+			} else if (i == 0 && s.titleSub == 1) || (i == 3 && s.titleSub == 2) {
+				row = 2
+			} else if s.isHovered(r) {
+				row = 1
+				tipImg, tipRows, tipRow = "obj/d007_000.bmp", 8, i
+			}
+			s.blitCell(d6, 8, 5, i, row, r.x, r.y)
+		}
+	}
+
+	// Start Submenu (X=362)
+	if s.titleSub == 1 {
+		d61 := s.loadImage("obj/d006_001.bmp")
+		for i := 0; i < 3; i++ {
+			r := titleStartSubRect(i)
+			row := 0
+			if i == 2 && s.titleRouteSub {
+				row = 2
+			} else if s.isHovered(r) {
+				row = 1
+				tipImg, tipRows, tipRow = "obj/d007_001.bmp", 3, i
+			}
+			s.blitCell(d61, 3, 5, i, row, r.x, r.y)
+		}
+		// 桃華視点
+		if d64 := s.loadImage("obj/d006_004.bmp"); d64 != nil {
+			r := titleStartSubRect(3)
+			row := 0
+			if s.isHovered(r) {
+				row = 1
+				tipImg, tipRows, tipRow = "obj/d007_004.bmp", 1, 0
+			}
+			s.blitCell(d64, 1, 5, 0, row, r.x, r.y)
+		}
+		// 金森視点 (DLC1)
+		if s.hasExFlow {
+			if d24 := s.loadImage("sys_1/obj/d206_004.bmp"); d24 != nil {
+				r := titleStartSubRect(4)
+				row := 0
+				if s.isHovered(r) {
+					row = 1
+					tipImg, tipRows, tipRow = "sys_1/obj/d207_005.bmp", 1, 0
+				}
+				s.blitCell(d24, 1, 5, 0, row, r.x, r.y)
+			}
+		}
+		// 高宮夫妻のその後 (DLC3)
+		if s.hasExFlow2 {
+			if d34 := s.loadImage("sys_3/obj/d306_004.bmp"); d34 != nil {
+				r := titleStartSubRect(5)
+				row := 0
+				if s.isHovered(r) {
+					row = 1
+					tipImg, tipRows, tipRow = "sys_3/obj/d307_005.bmp", 1, 0
+				}
+				s.blitCell(d34, 1, 5, 0, row, r.x, r.y)
+			}
+		}
+		// Route sub-submenu (X=574: ルートA~D)
+		if s.titleRouteSub {
+			if d62 := s.loadImage("obj/d006_002.bmp"); d62 != nil {
+				for i := 0; i < 4; i++ {
+					r := titleRouteSubRect(i)
+					row := 0
+					if s.isHovered(r) {
+						row = 1
+						tipImg, tipRows, tipRow = "obj/d007_002.bmp", 4, i
+					}
+					s.blitCell(d62, 4, 5, i, row, r.x, r.y)
+				}
+			}
+		}
+	}
+
+	// Gallery Submenu (X=362)
+	if s.titleSub == 2 {
+		if d63 := s.loadImage("obj/d006_003.bmp"); d63 != nil {
+			for i := 0; i < 3; i++ {
+				r := titleGallerySubRect(i)
+				row := 0
+				if s.isHovered(r) {
+					row = 1
+					tipImg, tipRows, tipRow = "obj/d007_003.bmp", 3, i
+				}
+				s.blitCell(d63, 3, 5, i, row, r.x, r.y)
+			}
+		}
+	}
+
+	// Tooltip bar at (150, 666)
+	if tipImg != "" {
+		if tip := s.loadImage(tipImg); tip != nil {
+			s.blitCell(tip, 1, tipRows, 0, tipRow, 150, 666)
+		}
 	}
 }
 
-type startMenuItem struct {
-	label string
-	flow  string
+func (s *Session) handleTitleClick(px, py int) (core.Step, error) {
+	// Route sub-submenu (X=574)
+	if s.titleSub == 1 && s.titleRouteSub {
+		for i := 0; i < 4; i++ {
+			if titleRouteSubRect(i).contains(px, py) {
+				s.playClickSE()
+				s.startFlowAt(s.cfg.MainFlow, routeEntryNodes[i], false)
+				return s.Run(4096)
+			}
+		}
+	}
+	// Start submenu (X=362)
+	if s.titleSub == 1 {
+		for i := 0; i < 6; i++ {
+			if !titleStartSubRect(i).contains(px, py) {
+				continue
+			}
+			switch i {
+			case 0: // プロローグから
+				s.playClickSE()
+				s.startFlow(s.cfg.FirstFlow, false)
+				return s.Run(4096)
+			case 1: // 本編から
+				s.playClickSE()
+				s.startFlow(s.cfg.MainFlow, false)
+				return s.Run(4096)
+			case 2: // ルート選択
+				s.playClickSE()
+				s.titleRouteSub = !s.titleRouteSub
+				s.dirty = true
+				return s.step, nil
+			case 3: // 桃華視点
+				s.playClickSE()
+				s.startFlow(s.cfg.SubFlow, false)
+				return s.Run(4096)
+			case 4: // 金森視点
+				if s.hasExFlow {
+					s.playClickSE()
+					s.startFlow(s.cfg.ExFlow, false)
+					return s.Run(4096)
+				}
+			case 5: // 高宮夫妻のその後
+				if s.hasExFlow2 {
+					s.playClickSE()
+					s.startFlow(s.cfg.ExFlow2, false)
+					return s.Run(4096)
+				}
+			}
+		}
+	}
+	// Gallery submenu (X=362)
+	if s.titleSub == 2 {
+		for i := 0; i < 3; i++ {
+			if !titleGallerySubRect(i).contains(px, py) {
+				continue
+			}
+			s.playClickSE()
+			s.uiPrev = uiTitle
+			s.step = core.StepAwaitInput
+			switch i {
+			case 0:
+				s.ui = uiCGGrid
+			case 1:
+				s.ui = uiReplay
+			case 2:
+				s.ui = uiMusic
+			}
+			s.dirty = true
+			return s.step, nil
+		}
+	}
+	// Main 8 menu buttons (X=150)
+	for i := 0; i < 8; i++ {
+		if !titleMainRect(i).contains(px, py) {
+			continue
+		}
+		switch i {
+		case 0: // はじめる
+			s.playClickSE()
+			if s.titleSub == 1 {
+				s.titleSub = 0
+				s.titleRouteSub = false
+			} else {
+				s.titleSub = 1
+				s.titleRouteSub = false
+			}
+			s.dirty = true
+		case 1: // つづきから
+			s.playClickSE()
+			s.uiPrev = uiTitle
+			s.ui = uiLoad
+			s.step = core.StepAwaitInput
+			s.dirty = true
+		case 2: // クイックロード
+			s.playClickSE()
+			if st, err := s.quickLoadLatest(); err == nil {
+				return st, nil
+			}
+			s.uiPrev = uiTitle
+			s.slotPage = quickSlotPageIdx
+			s.ui = uiLoad
+			s.step = core.StepAwaitInput
+			s.dirty = true
+		case 3: // 鑑賞モード
+			s.playClickSE()
+			if s.titleSub == 2 {
+				s.titleSub = 0
+			} else {
+				s.titleSub = 2
+				s.titleRouteSub = false
+			}
+			s.dirty = true
+		case 4: // 環境設定
+			s.playClickSE()
+			s.emitHostRequest("settings")
+		case 6: // ゲーム終了
+			s.playClickSE()
+			s.emitHostRequest("exit")
+		}
+		return s.step, nil
+	}
+	// Clicking empty space closes open submenus
+	if s.titleSub != 0 {
+		s.titleSub = 0
+		s.titleRouteSub = false
+		s.dirty = true
+	}
+	return s.step, nil
 }
 
-func (s *Session) startMenuItems() []startMenuItem {
-	items := []startMenuItem{
-		{"从序章开始", s.cfg.FirstFlow},
-		{"从本篇开始", s.cfg.MainFlow},
-		{"桃华视角剧情", s.cfg.SubFlow},
+// -------------------------------------------------------------------------
+// 2 & 4. Shared Native Gallery Architecture (CG & Replay: f000..f006)
+// -------------------------------------------------------------------------
+
+func galleryCatRect(cat int) rect {
+	if cat == 0 {
+		return rect{57, 601, 154, 46}
 	}
-	if s.hasExFlow {
-		items = append(items, startMenuItem{"金森视角 (特典1)", s.cfg.ExFlow})
-	}
-	if s.hasExFlow2 {
-		items = append(items, startMenuItem{"高宫夫妻的之后 (特典2)", s.cfg.ExFlow2})
-	}
-	items = append(items, startMenuItem{"返回标题", ""})
-	return items
+	return rect{231, 601, 154, 46}
 }
 
-func (s *Session) startMenuRects() []rect {
-	items := s.startMenuItems()
-	out := make([]rect, len(items))
-	for i := range items {
-		out[i] = rect{x: 64, y: 260 + i*66, w: 340, h: 54}
+func galleryKodawariRect(isKodawariBtn bool) rect {
+	if isKodawariBtn {
+		return rect{231, 655, 75, 38}
+	}
+	return rect{311, 655, 75, 38}
+}
+
+func galleryPageRect(p int) rect {
+	return rect{410 + p*56, 26, 44, 44}
+}
+
+func galleryCardRect(i int) rect {
+	c, r := i%4, i/4
+	return rect{476 + c*199, 136 + r*163, 180, 150}
+}
+
+var galleryBackRect = rect{1148, 34, 108, 29}
+
+func (s *Session) cgIndicesForCat(cat int) []int {
+	var out []int
+	for i, g := range s.cgGroups {
+		if g.Category == cat {
+			out = append(out, i)
+		}
 	}
 	return out
 }
 
-func (s *Session) renderStartMenu() {
-	if bg := s.loadImage("obj/d000_000.bmp"); bg != nil {
-		blitScaledAlpha(s.frame, bg, 0, 0, s.width, s.height, 255)
+func (s *Session) replayIndicesForCat(cat int) []int {
+	var out []int
+	for i, r := range s.replays {
+		if r.Page == cat {
+			out = append(out, i)
+		}
 	}
-	if logo := s.loadImage("obj/d002_000.bmp"); logo != nil {
-		b := logo.Bounds()
-		blitScaledAlpha(s.frame, logo, 28, 28, b.Dx()*72/100, b.Dy()*72/100, 255)
+	return out
+}
+
+func (s *Session) renderGalleryChrome(isReplay bool, cat, curPage, totalPages int) {
+	if cat == 0 {
+		if bg := s.loadImage("obj/f000_000.bmp"); bg != nil {
+			blitScaledAlpha(s.frame, bg, 0, 0, s.width, s.height, 255)
+		}
+	} else {
+		if bg := s.loadImage("obj/f000_001.bmp"); bg != nil {
+			blitScaledAlpha(s.frame, bg, 0, 0, s.width, s.height, 255)
+		}
 	}
-	items := s.startMenuItems()
-	rects := s.startMenuRects()
-	for i, it := range items {
-		s.drawMenuButton(rects[i], it.label, s.hoverIdx == i)
+	if ov := s.loadImage("obj/e001_000.bmp"); ov != nil {
+		blitAlpha(s.frame, ov, ov.Bounds(), 0, 0, 255)
+	}
+	// Dual standing sprites matching rinjin.exe 0x437260
+	if cat == 0 {
+		if sp1 := s.loadImage("obj/f002_001.bmp"); sp1 != nil {
+			blitAlpha(s.frame, sp1, sp1.Bounds(), -74, 52, 255)
+		}
+		if sp0 := s.loadImage("obj/f002_000.bmp"); sp0 != nil {
+			blitAlpha(s.frame, sp0, sp0.Bounds(), 52, 58, 255)
+		}
+	} else {
+		if sp3 := s.loadImage("obj/f002_003.bmp"); sp3 != nil {
+			blitAlpha(s.frame, sp3, sp3.Bounds(), -93, 52, 255)
+		}
+		if sp2 := s.loadImage("obj/f002_002.bmp"); sp2 != nil {
+			blitAlpha(s.frame, sp2, sp2.Bounds(), 52, 58, 255)
+		}
+	}
+	if panel := s.loadImage("obj/f003_001.bmp"); panel != nil {
+		blitAlpha(s.frame, panel, panel.Bounds(), 0, 557, 255)
+	}
+	if f1 := s.loadImage("obj/f001_000.bmp"); f1 != nil {
+		hdrRow := 0
+		if isReplay {
+			hdrRow = 1
+		}
+		s.blitCell(f1, 1, 2, 0, hdrRow, 0, 0)
+	}
+	// Category tabs f003_000 (2x5)
+	if f3 := s.loadImage("obj/f003_000.bmp"); f3 != nil {
+		for c := 0; c < 2; c++ {
+			r := galleryCatRect(c)
+			row := 0
+			if c == cat {
+				row = 2
+			} else if s.isHovered(r) {
+				row = 1
+			}
+			s.blitCell(f3, 2, 5, c, row, r.x, r.y)
+		}
+	}
+	// Texture expression toggle f004_000 (2x5: col0=拘り表現, col1=通常表現)
+	if f4 := s.loadImage("obj/f004_000.bmp"); f4 != nil {
+		r0 := galleryKodawariRect(true)
+		row0 := 0
+		if s.kodawari {
+			row0 = 2
+		} else if s.isHovered(r0) {
+			row0 = 1
+		}
+		s.blitCell(f4, 2, 5, 0, row0, r0.x, r0.y)
+
+		r1 := galleryKodawariRect(false)
+		row1 := 0
+		if !s.kodawari {
+			row1 = 2
+		} else if s.isHovered(r1) {
+			row1 = 1
+		}
+		s.blitCell(f4, 2, 5, 1, row1, r1.x, r1.y)
+	}
+	// Page numbers e006_000 (10x5)
+	if e6 := s.loadImage("obj/e006_000.bmp"); e6 != nil {
+		if totalPages > 10 {
+			totalPages = 10
+		}
+		for p := 0; p < totalPages; p++ {
+			r := galleryPageRect(p)
+			row := 0
+			if p == curPage {
+				row = 2
+			} else if s.isHovered(r) {
+				row = 1
+			}
+			s.blitCell(e6, 10, 5, p, row, r.x, r.y)
+		}
+	}
+	// Top-right Back button (e004 col 8 戻る)
+	if e4 := s.loadImage("obj/e004_000.bmp"); e4 != nil {
+		row := 0
+		if s.isHovered(galleryBackRect) {
+			row = 1
+		}
+		s.blitCell(e4, 9, 5, 8, row, galleryBackRect.x, galleryBackRect.y)
 	}
 }
 
+func (s *Session) renderCGGrid() {
+	indices := s.cgIndicesForCat(s.cgCat)
+	const perPage = 12
+	maxPage := (len(indices) + perPage - 1) / perPage
+	if maxPage < 1 {
+		maxPage = 1
+	}
+	if s.cgPage >= maxPage {
+		s.cgPage = 0
+	}
+	s.renderGalleryChrome(false, s.cgCat, s.cgPage, maxPage)
+
+	f5 := s.loadImage("obj/f005_000.bmp")
+	f6d := s.loadImage("obj/f006_000.bmp")
+	f6s := s.loadImage("obj/f006_001.bmp")
+
+	for i := 0; i < perPage; i++ {
+		pos := s.cgPage*perPage + i
+		if pos >= len(indices) {
+			break
+		}
+		g := s.cgGroups[indices[pos]]
+		r := galleryCardRect(i)
+		row := 0
+		if s.isHovered(r) {
+			row = 1
+		}
+		s.blitCell(f5, 1, 5, 0, row, r.x, r.y)
+
+		srcName := g.Thumb
+		if srcName == "" && len(g.Variants) > 0 {
+			srcName = g.Variants[0]
+		}
+		if th := s.loadThumb(srcName, 160, 90); th != nil {
+			blitAlpha(s.frame, th, th.Bounds(), r.x+10, r.y+14, 255)
+		} else if len(g.Variants) > 0 {
+			if th := s.loadThumb(g.Variants[0], 160, 90); th != nil {
+				blitAlpha(s.frame, th, th.Bounds(), r.x+10, r.y+14, 255)
+			}
+		}
+		n := len(g.Variants)
+		s.drawDigits(f6d, fmt.Sprintf("%d/%d", n, n), r.x+104, r.y+122, f6s)
+	}
+}
+
+func (s *Session) handleCGGridClick(px, py int) (core.Step, error) {
+	if galleryBackRect.contains(px, py) {
+		s.playClickSE()
+		return s.handleCancel()
+	}
+	for c := 0; c < 2; c++ {
+		if galleryCatRect(c).contains(px, py) {
+			s.playClickSE()
+			if s.cgCat != c {
+				s.cgCat = c
+				s.cgPage = 0
+				s.dirty = true
+			}
+			return s.step, nil
+		}
+	}
+	if galleryKodawariRect(true).contains(px, py) {
+		s.playClickSE()
+		if !s.kodawari {
+			s.kodawari = true
+			s.dirty = true
+		}
+		return s.step, nil
+	}
+	if galleryKodawariRect(false).contains(px, py) {
+		s.playClickSE()
+		if s.kodawari {
+			s.kodawari = false
+			s.dirty = true
+		}
+		return s.step, nil
+	}
+	indices := s.cgIndicesForCat(s.cgCat)
+	const perPage = 12
+	maxPage := (len(indices) + perPage - 1) / perPage
+	if maxPage < 1 {
+		maxPage = 1
+	}
+	for p := 0; p < maxPage && p < 10; p++ {
+		if galleryPageRect(p).contains(px, py) {
+			s.playClickSE()
+			s.cgPage = p
+			s.dirty = true
+			return s.step, nil
+		}
+	}
+	for i := 0; i < perPage; i++ {
+		pos := s.cgPage*perPage + i
+		if pos >= len(indices) {
+			break
+		}
+		if galleryCardRect(i).contains(px, py) {
+			s.playClickSE()
+			s.cgGroupIdx = indices[pos]
+			s.cgVarIdx = 0
+			s.cgZoom = 0
+			s.cgBarVisible = true
+			s.ui = uiCGView
+			s.playCurrentCGBGM()
+			s.dirty = true
+			return s.step, nil
+		}
+	}
+	return s.step, nil
+}
+
+// -------------------------------------------------------------------------
+// 3. CG Viewer (rinjin.exe 0x43fe00: j000..j003 + l001)
+// -------------------------------------------------------------------------
+
+var (
+	cgHideBarRect  = rect{1240, 569, 24, 24}
+	cgZoomRects    = [3]rect{{511, 644, 32, 32}, {547, 644, 32, 32}, {583, 644, 32, 32}}
+	cgActRects     = [3]rect{{636, 643, 81, 34}, {721, 643, 81, 34}, {1182, 643, 81, 34}}
+	cgNavRects     = [5]rect{{806, 643, 51, 34}, {861, 643, 51, 34}, {1006, 643, 51, 34}, {1061, 643, 51, 34}, {1121, 643, 51, 34}}
+)
+
+func (s *Session) playCurrentCGBGM() {
+	if s.cgGroupIdx >= 0 && s.cgGroupIdx < len(s.cgGroups) {
+		if b := s.cgGroups[s.cgGroupIdx].BGM; b != "" {
+			s.playBGM(b, 0.85, true)
+		}
+	}
+}
+
+func (s *Session) renderCGView() {
+	if s.cgGroupIdx < 0 || s.cgGroupIdx >= len(s.cgGroups) {
+		return
+	}
+	g := s.cgGroups[s.cgGroupIdx]
+	if s.cgVarIdx < 0 || s.cgVarIdx >= len(g.Variants) {
+		return
+	}
+	if img := s.loadImage(g.Variants[s.cgVarIdx]); img != nil {
+		scalePct := 100
+		if s.cgZoom == 1 {
+			scalePct = 125
+		} else if s.cgZoom == 2 {
+			scalePct = 150
+		}
+		dw := s.width * scalePct / 100
+		dh := s.height * scalePct / 100
+		dx := (s.width - dw) / 2
+		dy := (s.height - dh) / 2
+		blitScaledAlpha(s.frame, img, dx, dy, dw, dh, 255)
+	}
+	if !s.cgBarVisible {
+		return
+	}
+	if bar := s.loadImage("obj/j000_000.bmp"); bar != nil {
+		blitAlpha(s.frame, bar, bar.Bounds(), 0, 479, 255)
+	}
+	if l1 := s.loadImage("obj/l001_000.bmp"); l1 != nil {
+		row := 0
+		if s.isHovered(cgHideBarRect) {
+			row = 1
+		}
+		s.blitCell(l1, 3, 5, 0, row, cgHideBarRect.x, cgHideBarRect.y)
+	}
+	if j3 := s.loadImage("obj/j003_000.bmp"); j3 != nil {
+		for i := 0; i < 3; i++ {
+			row := 0
+			if (i == 0 && s.cgZoom == 0) || (i == 2 && s.cgZoom == 2) {
+				row = 4
+			} else if s.isHovered(cgZoomRects[i]) {
+				row = 1
+			}
+			s.blitCell(j3, 3, 5, i, row, cgZoomRects[i].x, cgZoomRects[i].y)
+		}
+	}
+	if j10 := s.loadImage("obj/j001_000.bmp"); j10 != nil {
+		// col 0: 拘り表現 toggle
+		row0 := 0
+		if s.kodawari {
+			row0 = 2
+		}
+		if s.isHovered(cgActRects[0]) {
+			row0 = 1
+		}
+		s.blitCell(j10, 3, 5, 0, row0, cgActRects[0].x, cgActRects[0].y)
+
+		// col 1: シーン再生
+		row1 := 0
+		if g.Flow == "" {
+			row1 = 4
+		} else if s.isHovered(cgActRects[1]) {
+			row1 = 1
+		}
+		s.blitCell(j10, 3, 5, 1, row1, cgActRects[1].x, cgActRects[1].y)
+
+		// col 2: 鑑賞終了
+		row2 := 0
+		if s.isHovered(cgActRects[2]) {
+			row2 = 1
+		}
+		s.blitCell(j10, 3, 5, 2, row2, cgActRects[2].x, cgActRects[2].y)
+	}
+	if j11 := s.loadImage("obj/j001_001.bmp"); j11 != nil {
+		for i := 0; i < 5; i++ {
+			row := 0
+			if s.isHovered(cgNavRects[i]) {
+				row = 1
+			}
+			s.blitCell(j11, 5, 5, i, row, cgNavRects[i].x, cgNavRects[i].y)
+		}
+	}
+	if j2 := s.loadImage("obj/j002_000.bmp"); j2 != nil {
+		s.drawDigits(j2, fmt.Sprintf("%02d", s.cgVarIdx+1), 922, 648, nil)
+		s.drawDigits(j2, fmt.Sprintf("%02d", len(g.Variants)), 968, 648, nil)
+	}
+}
+
+func (s *Session) stepCGGroup(delta int) {
+	indices := s.cgIndicesForCat(s.cgCat)
+	if len(indices) == 0 {
+		return
+	}
+	pos := 0
+	for i, idx := range indices {
+		if idx == s.cgGroupIdx {
+			pos = i
+			break
+		}
+	}
+	pos = (pos + delta + len(indices)) % len(indices)
+	s.cgGroupIdx = indices[pos]
+	s.cgVarIdx = 0
+	s.cgZoom = 0
+	s.playCurrentCGBGM()
+	s.dirty = true
+}
+
+func (s *Session) advanceCGVariant(delta int) {
+	if s.cgGroupIdx < 0 || s.cgGroupIdx >= len(s.cgGroups) {
+		s.ui = uiCGGrid
+		s.dirty = true
+		return
+	}
+	g := s.cgGroups[s.cgGroupIdx]
+	next := s.cgVarIdx + delta
+	if next < 0 {
+		next = len(g.Variants) - 1
+	} else if next >= len(g.Variants) {
+		next = 0
+	}
+	s.cgVarIdx = next
+	s.dirty = true
+}
+
+func (s *Session) handleCGViewClick(px, py int) (core.Step, error) {
+	if !s.cgBarVisible {
+		s.cgBarVisible = true
+		s.dirty = true
+		return s.step, nil
+	}
+	if cgHideBarRect.contains(px, py) {
+		s.playClickSE()
+		s.cgBarVisible = false
+		s.dirty = true
+		return s.step, nil
+	}
+	// Zoom buttons (-, 1:1, +)
+	for i := 0; i < 3; i++ {
+		if !cgZoomRects[i].contains(px, py) {
+			continue
+		}
+		s.playClickSE()
+		switch i {
+		case 0:
+			if s.cgZoom > 0 {
+				s.cgZoom--
+			}
+		case 1:
+			s.cgZoom = 0
+		case 2:
+			if s.cgZoom < 2 {
+				s.cgZoom++
+			}
+		}
+		s.dirty = true
+		return s.step, nil
+	}
+	// Action buttons (拘り表現, シーン再生, 鑑賞終了)
+	if cgActRects[0].contains(px, py) {
+		s.playClickSE()
+		s.kodawari = !s.kodawari
+		s.dirty = true
+		return s.step, nil
+	}
+	if cgActRects[1].contains(px, py) {
+		if s.cgGroupIdx >= 0 && s.cgGroupIdx < len(s.cgGroups) {
+			if fl := s.cgGroups[s.cgGroupIdx].Flow; fl != "" {
+				s.playClickSE()
+				s.returnToCG = true
+				s.startFlow(fl, true)
+				return s.Run(4096)
+			}
+		}
+		return s.step, nil
+	}
+	if cgActRects[2].contains(px, py) {
+		s.playClickSE()
+		s.ui = uiCGGrid
+		if s.cfg.TitleBGM != "" {
+			s.playBGM(s.cfg.TitleBGM, 0.85, true)
+		}
+		s.dirty = true
+		return s.step, nil
+	}
+	// Nav buttons (<< < > >> ▶)
+	for i := 0; i < 5; i++ {
+		if !cgNavRects[i].contains(px, py) {
+			continue
+		}
+		s.playClickSE()
+		switch i {
+		case 0:
+			s.stepCGGroup(-1)
+		case 1:
+			s.advanceCGVariant(-1)
+		case 2:
+			s.advanceCGVariant(1)
+		case 3:
+			s.stepCGGroup(1)
+		case 4:
+			if s.cgGroupIdx >= 0 && s.cgGroupIdx < len(s.cgGroups) && s.cgVarIdx+1 < len(s.cgGroups[s.cgGroupIdx].Variants) {
+				s.advanceCGVariant(1)
+			} else {
+				s.stepCGGroup(1)
+			}
+		}
+		return s.step, nil
+	}
+	// Tapping CG area above bar advances variant
+	if py < 610 {
+		s.advanceCGVariant(1)
+	}
+	return s.step, nil
+}
+
+// -------------------------------------------------------------------------
+// 4. Replay Gallery (シーン鑑賞: shared f000..f005 chrome)
+// -------------------------------------------------------------------------
+
+func (s *Session) renderReplay() {
+	indices := s.replayIndicesForCat(s.replayCat)
+	const perPage = 12
+	maxPage := (len(indices) + perPage - 1) / perPage
+	if maxPage < 1 {
+		maxPage = 1
+	}
+	if s.replayPage >= maxPage {
+		s.replayPage = 0
+	}
+	s.renderGalleryChrome(true, s.replayCat, s.replayPage, maxPage)
+
+	f5 := s.loadImage("obj/f005_000.bmp")
+	for i := 0; i < perPage; i++ {
+		pos := s.replayPage*perPage + i
+		if pos >= len(indices) {
+			break
+		}
+		rep := s.replays[indices[pos]]
+		r := galleryCardRect(i)
+		row := 0
+		if s.isHovered(r) {
+			row = 1
+		}
+		s.blitCell(f5, 1, 5, 0, row, r.x, r.y)
+		if th := s.loadThumb(rep.Thumb, 160, 90); th != nil {
+			blitAlpha(s.frame, th, th.Bounds(), r.x+10, r.y+14, 255)
+		}
+	}
+}
+
+func (s *Session) handleReplayClick(px, py int) (core.Step, error) {
+	if galleryBackRect.contains(px, py) {
+		s.playClickSE()
+		return s.handleCancel()
+	}
+	for c := 0; c < 2; c++ {
+		if galleryCatRect(c).contains(px, py) {
+			s.playClickSE()
+			if s.replayCat != c {
+				s.replayCat = c
+				s.replayPage = 0
+				s.dirty = true
+			}
+			return s.step, nil
+		}
+	}
+	if galleryKodawariRect(true).contains(px, py) {
+		s.playClickSE()
+		if !s.kodawari {
+			s.kodawari = true
+			s.dirty = true
+		}
+		return s.step, nil
+	}
+	if galleryKodawariRect(false).contains(px, py) {
+		s.playClickSE()
+		if s.kodawari {
+			s.kodawari = false
+			s.dirty = true
+		}
+		return s.step, nil
+	}
+	indices := s.replayIndicesForCat(s.replayCat)
+	const perPage = 12
+	maxPage := (len(indices) + perPage - 1) / perPage
+	if maxPage < 1 {
+		maxPage = 1
+	}
+	for p := 0; p < maxPage && p < 10; p++ {
+		if galleryPageRect(p).contains(px, py) {
+			s.playClickSE()
+			s.replayPage = p
+			s.dirty = true
+			return s.step, nil
+		}
+	}
+	for i := 0; i < perPage; i++ {
+		pos := s.replayPage*perPage + i
+		if pos >= len(indices) {
+			break
+		}
+		if galleryCardRect(i).contains(px, py) {
+			s.playClickSE()
+			s.returnToCG = false
+			s.startFlow(s.replays[indices[pos]].Flow, true)
+			return s.Run(4096)
+		}
+	}
+	return s.step, nil
+}
+
+// -------------------------------------------------------------------------
+// 5. Music Gallery (rinjin.exe 0x44c340: g000..g007 + right menubar)
+// -------------------------------------------------------------------------
+
+func musicTrackRect(idx int) rect {
+	c, r := idx/5, idx%5
+	return rect{51 + c*500, 95 + r*86, 500, 72}
+}
+
+func musicCtrlRect(i int) rect {
+	return rect{380 + i*44, 575, 40, 40}
+}
+
+func (s *Session) renderMusic() {
+	if bg := s.loadImage("obj/g000_000.bmp"); bg != nil {
+		blitScaledAlpha(s.frame, bg, 0, 0, s.width, s.height, 255)
+	}
+	if ov := s.loadImage("obj/e001_000.bmp"); ov != nil {
+		blitAlpha(s.frame, ov, ov.Bounds(), 0, 0, 255)
+	}
+	if hdr := s.loadImage("obj/g001_000.bmp"); hdr != nil {
+		blitAlpha(s.frame, hdr, hdr.Bounds(), 0, 0, 255)
+	}
+	if g2 := s.loadImage("obj/g002_000.bmp"); g2 != nil {
+		maxTracks := len(s.bgmList)
+		if maxTracks > 10 {
+			maxTracks = 10
+		}
+		for i := 0; i < maxTracks; i++ {
+			r := musicTrackRect(i)
+			row := 0
+			if s.musicPlayingIdx == i {
+				row = 2
+			} else if s.isHovered(r) {
+				row = 1
+			}
+			s.blitCell(g2, 10, 5, i, row, r.x, r.y)
+		}
+	}
+	if deck := s.loadImage("obj/g003_000.bmp"); deck != nil {
+		blitAlpha(s.frame, deck, deck.Bounds(), 360, 558, 255)
+	}
+	tipRow := 0
+	if s.musicPlayingIdx >= 0 {
+		tipRow = 1
+	}
+	if g4 := s.loadImage("obj/g004_000.bmp"); g4 != nil {
+		for i := 0; i < 7; i++ {
+			r := musicCtrlRect(i)
+			row := 0
+			if (i == 1 && s.musicPlayingIdx >= 0) || (i == 5 && s.musicLoop) {
+				row = 2
+			}
+			if s.isHovered(r) {
+				row = 1
+				tipRow = i + 1
+			}
+			s.blitCell(g4, 7, 5, i, row, r.x, r.y)
+		}
+	}
+	if g7 := s.loadImage("obj/g007_000.bmp"); g7 != nil {
+		if tipRow >= 8 {
+			tipRow = 7
+		}
+		s.blitCell(g7, 1, 8, 0, tipRow, 380, 666)
+	}
+	s.renderRightMenubar(4)
+}
+
+func (s *Session) playMusicTrack(idx int) {
+	if len(s.bgmList) == 0 {
+		return
+	}
+	idx = (idx + len(s.bgmList)) % len(s.bgmList)
+	s.musicPlayingIdx = idx
+	s.playBGM(s.bgmList[idx], 0.9, s.musicLoop)
+	s.dirty = true
+}
+
+func (s *Session) handleMusicClick(px, py int) (core.Step, error) {
+	if handled, st, err := s.handleRightMenubarClick(px, py); handled {
+		if s.ui == uiTitle && s.cfg.TitleBGM != "" {
+			s.musicPlayingIdx = -1
+		}
+		return st, err
+	}
+	for i := 0; i < len(s.bgmList) && i < 10; i++ {
+		if musicTrackRect(i).contains(px, py) {
+			s.playClickSE()
+			s.playMusicTrack(i)
+			return s.step, nil
+		}
+	}
+	for i := 0; i < 7; i++ {
+		if !musicCtrlRect(i).contains(px, py) {
+			continue
+		}
+		s.playClickSE()
+		switch i {
+		case 0: // Prev
+			if s.musicPlayingIdx < 0 {
+				s.playMusicTrack(len(s.bgmList) - 1)
+			} else {
+				s.playMusicTrack(s.musicPlayingIdx - 1)
+			}
+		case 1: // Play
+			if s.musicPlayingIdx < 0 {
+				s.playMusicTrack(0)
+			} else {
+				s.playMusicTrack(s.musicPlayingIdx)
+			}
+		case 2, 3: // Pause / Stop
+			s.musicPlayingIdx = -1
+			s.stopBGM()
+			s.dirty = true
+		case 4: // Next
+			if s.musicPlayingIdx < 0 {
+				s.playMusicTrack(0)
+			} else {
+				s.playMusicTrack(s.musicPlayingIdx + 1)
+			}
+		case 5: // Loop toggle
+			s.musicLoop = !s.musicLoop
+			if s.musicPlayingIdx >= 0 {
+				s.playMusicTrack(s.musicPlayingIdx)
+			} else {
+				s.dirty = true
+			}
+		case 6: // Random
+			if len(s.bgmList) > 0 {
+				s.playMusicTrack(rand.Intn(len(s.bgmList)))
+			}
+		}
+		return s.step, nil
+	}
+	return s.step, nil
+}
+
+// -------------------------------------------------------------------------
+// 6. Save / Load (rinjin.exe 0x450840: e000..e013 + right menubar)
+// -------------------------------------------------------------------------
+
+func slotPageRect(p int) rect {
+	return rect{410 + p*50, 26, 44, 44}
+}
+
+var slotQuickTabRect = rect{910, 26, 150, 44}
+
+func slotCardRect(i int) rect {
+	c, r := i/4, i%4
+	return rect{26 + c*546, 95 + r*140, 531, 132}
+}
+
+func slotLockRect(i int) rect {
+	c, r := i/4, i%4
+	return rect{472 + c*546, 158 + r*140, 26, 26}
+}
+
+func slotDelRect(i int) rect {
+	c, r := i/4, i%4
+	return rect{502 + c*546, 158 + r*140, 26, 26}
+}
+
+func (s *Session) renderSlots() {
+	if bg := s.loadImage("obj/e000_000.bmp"); bg != nil {
+		blitScaledAlpha(s.frame, bg, 0, 0, s.width, s.height, 255)
+	}
+	if ov := s.loadImage("obj/e001_000.bmp"); ov != nil {
+		blitAlpha(s.frame, ov, ov.Bounds(), 0, 0, 255)
+	}
+	if e2 := s.loadImage("obj/e002_000.bmp"); e2 != nil {
+		hdrRow := 0
+		if s.ui == uiLoad {
+			hdrRow = 1
+		}
+		s.blitCell(e2, 1, 2, 0, hdrRow, 0, 0)
+	}
+	if e6 := s.loadImage("obj/e006_000.bmp"); e6 != nil {
+		for p := 0; p < normalSlotPages; p++ {
+			r := slotPageRect(p)
+			row := 0
+			if s.slotPage == p {
+				row = 2
+			} else if s.isHovered(r) {
+				row = 1
+			}
+			s.blitCell(e6, 10, 5, p, row, r.x, r.y)
+		}
+	}
+	if e6q := s.loadImage("obj/e006_001.bmp"); e6q != nil {
+		row := 0
+		if s.slotPage == quickSlotPageIdx {
+			row = 2
+		} else if s.isHovered(slotQuickTabRect) {
+			row = 1
+		}
+		s.blitCell(e6q, 1, 5, 0, row, slotQuickTabRect.x, slotQuickTabRect.y)
+	}
+
+	e7 := s.loadImage("obj/e007_000.bmp")
+	e12 := s.loadImage("obj/e012_000.bmp")
+	e13 := s.loadImage("obj/e013_000.bmp")
+
+	for i := 0; i < slotsPerPage; i++ {
+		idx := s.slotPage*slotsPerPage + i
+		r := slotCardRect(i)
+		row := 0
+		if s.isHovered(r) {
+			row = 1
+		}
+		s.blitCell(e7, 1, 5, 0, row, r.x, r.y)
+
+		var sd saveData
+		b, err := os.ReadFile(s.savePath(uint32(idx)))
+		if err != nil || json.Unmarshal(b, &sd) != nil {
+			continue
+		}
+		// 160x90 screenshot thumbnail at (x+14, y+21)
+		thumbPath := ""
+		for _, sk := range []int{102, 100} {
+			if sp, ok := sd.Sprites[sk]; ok && sp.Path != "" {
+				thumbPath = sp.Path
+				break
+			}
+		}
+		if thumbPath != "" {
+			if th := s.loadThumb(thumbPath, 160, 90); th != nil {
+				blitAlpha(s.frame, th, th.Bounds(), r.x+14, r.y+21, 255)
+			}
+		}
+		prog := sd.Progress
+		if prog == "" {
+			prog = "本篇剧情"
+		}
+		s.textRuns = append(s.textRuns, core.TextRun{
+			Text:    prog,
+			X:       int32(r.x + 276),
+			Y:       int32(r.y + 52),
+			Size:    18,
+			Color:   0xFFFFE8A8,
+			Outline: 0xEE100E18,
+			Shadow:  1,
+			Width:   180,
+		})
+		s.textRuns = append(s.textRuns, core.TextRun{
+			Text:    sd.SavedAt,
+			X:       int32(r.x + 258),
+			Y:       int32(r.y + 76),
+			Size:    18,
+			Color:   0xFFF8F8FC,
+			Outline: 0xEE100E18,
+			Shadow:  1,
+			Width:   195,
+		})
+		sum := sd.Summary
+		if len([]rune(sum)) > 17 {
+			sum = string([]rune(sum)[:17]) + "…"
+		}
+		s.textRuns = append(s.textRuns, core.TextRun{
+			Text:    sum,
+			X:       int32(r.x + 190),
+			Y:       int32(r.y + 110),
+			Size:    18,
+			Color:   0xFFF8F8FC,
+			Outline: 0xEE100E18,
+			Shadow:  1,
+			Width:   320,
+		})
+		// Lock & Delete buttons
+		lr := slotLockRect(i)
+		lRow := 0
+		if sd.Locked {
+			lRow = 2
+		} else if s.isHovered(lr) {
+			lRow = 1
+		}
+		s.blitCell(e12, 1, 5, 0, lRow, lr.x, lr.y)
+
+		dr := slotDelRect(i)
+		dRow := 0
+		if sd.Locked {
+			dRow = 4
+		} else if s.isHovered(dr) {
+			dRow = 1
+		}
+		s.blitCell(e13, 1, 5, 0, dRow, dr.x, dr.y)
+	}
+
+	activeCol := 0
+	if s.ui == uiLoad {
+		activeCol = 1
+	}
+	s.renderRightMenubar(activeCol)
+}
+
+func (s *Session) handleSlotClick(px, py int) (core.Step, error) {
+	if handled, st, err := s.handleRightMenubarClick(px, py); handled {
+		return st, err
+	}
+	for p := 0; p < normalSlotPages; p++ {
+		if slotPageRect(p).contains(px, py) {
+			s.playClickSE()
+			s.slotPage = p
+			s.dirty = true
+			return s.step, nil
+		}
+	}
+	if slotQuickTabRect.contains(px, py) {
+		s.playClickSE()
+		s.slotPage = quickSlotPageIdx
+		s.dirty = true
+		return s.step, nil
+	}
+	for i := 0; i < slotsPerPage; i++ {
+		slot := uint32(s.slotPage*slotsPerPage + i)
+		// Check Lock / Delete buttons first
+		if slotLockRect(i).contains(px, py) {
+			if s.toggleSlotLock(slot) {
+				s.playClickSE()
+				s.dirty = true
+			}
+			return s.step, nil
+		}
+		if slotDelRect(i).contains(px, py) {
+			if s.deleteSlot(slot) {
+				s.playClickSE()
+				s.dirty = true
+			}
+			return s.step, nil
+		}
+		if slotCardRect(i).contains(px, py) {
+			s.playClickSE()
+			if s.ui == uiSave {
+				if s.slotPage == quickSlotPageIdx {
+					return s.step, nil // QuickSave tab is read-only in manual Save screen
+				}
+				if !s.isSlotLocked(slot) {
+					_ = s.Save(slot, "")
+					s.dirty = true
+				}
+				return s.step, nil
+			}
+			if st, err := s.Load(slot); err == nil {
+				return st, nil
+			}
+			return s.step, nil
+		}
+	}
+	return s.step, nil
+}
+
+// -------------------------------------------------------------------------
+// 7 & 8. Gameplay (cfg/msg_button.ini l000/l001/l002 + rinjin.exe n000/n001)
+// -------------------------------------------------------------------------
+
+var (
+	msgRightBtnRects = [3]rect{
+		{1240, 569, 24, 24}, // HideWin
+		{1240, 596, 24, 24}, // Voice
+		{1240, 624, 24, 24}, // LogMode
+	}
+	choiceBtnRects = [2]rect{
+		{467, 195, 345, 74},
+		{467, 308, 345, 74},
+	}
+)
+
+func msgBottomBtnRect(i int) rect {
+	return rect{13 + i*73, 690, 71, 26}
+}
+
 func (s *Session) renderGameplay() {
-	// Draw active sprites sorted by ascending slot ID (100=BG, 102=CG, 110/120=overlay, 200/300=char, 1000+=FX)
 	slots := make([]int, 0, len(s.activeSprites))
 	for k := range s.activeSprites {
 		slots = append(slots, k)
@@ -1184,27 +2545,41 @@ func (s *Session) renderGameplay() {
 		blitScaledAlpha(s.frame, img, dx, dy, dw, dh, uint8(a))
 	}
 
-	// Native choice overlay
-	if s.step == core.StepAwaitChoice && len(s.choices) > 0 && s.showMessageFrame {
-		for i, r := range choiceRects(len(s.choices)) {
-			s.drawMenuButton(r, s.choices[i], s.hoverIdx == i)
-		}
-	}
-
-	// Native message window (obj/l000_000.bmp at y=479, 1280x241)
+	// Native message window (obj/l000_000.bmp at y=479) + exact msg_button.ini l001/l002
 	if s.showMessageFrame && s.msgVisible && !s.hideMsgBox && (s.curText != "" || s.curSpeaker != "") {
 		if win := s.loadImage("obj/l000_000.bmp"); win != nil {
 			blitAlpha(s.frame, win, win.Bounds(), 0, 479, 255)
-		} else {
-			fillRectAlpha(s.frame, rect{0, 495, s.width, 225}, color.RGBA{12, 14, 24, 210})
+		}
+		if l1 := s.loadImage("obj/l001_000.bmp"); l1 != nil {
+			for i := 0; i < 3; i++ {
+				row := 0
+				if i == 1 && s.lastVoice == "" {
+					row = 4
+				} else if s.isHovered(msgRightBtnRects[i]) {
+					row = 1
+				}
+				s.blitCell(l1, 3, 5, i, row, msgRightBtnRects[i].x, msgRightBtnRects[i].y)
+			}
+		}
+		if l2 := s.loadImage("obj/l002_000.bmp"); l2 != nil {
+			for i := 0; i < 9; i++ {
+				r := msgBottomBtnRect(i)
+				row := 0
+				if (i == 0 || i == 2) && s.inReplay {
+					row = 4 // QuickSave & Save disabled during replay
+				} else if s.isHovered(r) {
+					row = 1
+				}
+				s.blitCell(l2, 9, 5, i, row, r.x, r.y)
+			}
 		}
 		if s.curSpeaker != "" {
 			s.textRuns = append(s.textRuns, core.TextRun{
 				Text:    s.curSpeaker,
-				X:       132,
-				Y:       548,
+				X:       140,
+				Y:       556,
 				Size:    30,
-				Color:   0xFFFFE6A8,
+				Color:   0xFFFFE8A8,
 				Outline: 0xEE100D18,
 				Shadow:  2,
 				Width:   420,
@@ -1218,349 +2593,115 @@ func (s *Session) renderGameplay() {
 		for i, line := range lines {
 			s.textRuns = append(s.textRuns, core.TextRun{
 				Text:    line,
-				X:       132,
-				Y:       int32(592 + i*40),
-				Size:    31,
+				X:       140,
+				Y:       int32(604 + i*38),
+				Size:    30,
 				Color:   0xFFF8F8FC,
 				Outline: 0xEE10101A,
 				Shadow:  2,
-				Width:   1010,
+				Width:   1020,
 			})
 		}
-		// Compact bottom-right quick buttons
-		for _, qb := range gameplayQuickButtons() {
-			fillRectAlpha(s.frame, qb.r, color.RGBA{24, 26, 40, 185})
-			drawBorder(s.frame, qb.r, color.RGBA{165, 170, 200, 190})
-			s.addCenteredText(qb.label, qb.r, 18, 0xFFE6EAF5, false)
+	}
+
+	// 1:1 rinjin.exe (0x411900 / 0x412c45) native choice overlay
+	if s.step == core.StepAwaitChoice && len(s.choices) > 0 && s.showMessageFrame {
+		fillRectAlpha(s.frame, rect{0, 0, s.width, s.height}, color.RGBA{8, 8, 18, 125})
+		if hdr := s.loadImage("obj/n000_000.bmp"); hdr != nil {
+			blitAlpha(s.frame, hdr, hdr.Bounds(), 483, 107, 255)
 		}
-	}
-}
-
-type quickBtn struct {
-	key   string
-	label string
-	r     rect
-}
-
-func gameplayQuickButtons() []quickBtn {
-	return []quickBtn{
-		{"save", "存档", rect{936, 682, 62, 30}},
-		{"load", "读档", rect{1004, 682, 62, 30}},
-		{"voice", "重听", rect{1072, 682, 62, 30}},
-		{"hide", "隐藏", rect{1140, 682, 62, 30}},
-		{"menu", "菜单", rect{1208, 682, 62, 30}},
-	}
-}
-
-func (s *Session) renderSlots() {
-	if bg := s.loadImage("obj/e000_000.bmp"); bg != nil {
-		blitScaledAlpha(s.frame, bg, 0, 0, s.width, s.height, 255)
-	}
-	fillRectAlpha(s.frame, rect{0, 0, s.width, s.height}, color.RGBA{10, 12, 20, 165})
-
-	header := "读取存档 (LOAD)"
-	if s.ui == uiSave {
-		header = "保存进度 (SAVE)"
-	}
-	s.textRuns = append(s.textRuns, core.TextRun{
-		Text:    fmt.Sprintf("%s   第 %d / %d 页", header, s.slotPage+1, slotPages),
-		X:       48,
-		Y:       54,
-		Size:    30,
-		Color:   0xFFFFE6A8,
-		Outline: 0xFF0E0E16,
-		Bold:    true,
-	})
-
-	// 2 columns x 10 rows per page = 20 slots/page
-	var previewBG string
-	if s.ui == uiSave {
-		previewBG = s.currentPrimaryImage()
-	}
-	for i := 0; i < slotsPerPage; i++ {
-		idx := s.slotPage*slotsPerPage + i
-		col := i / 10
-		row := i % 10
-		r := rect{x: 340 + col*460, y: 80 + row*55, w: 444, h: 48}
-		bgCol := color.RGBA{22, 24, 38, 215}
-		if s.slotHover == idx {
-			bgCol = color.RGBA{64, 58, 102, 235}
-		}
-		fillRectAlpha(s.frame, r, bgCol)
-		drawBorder(s.frame, r, color.RGBA{140, 145, 175, 200})
-
-		var sd saveData
-		exists := false
-		if b, err := os.ReadFile(s.savePath(uint32(idx))); err == nil && json.Unmarshal(b, &sd) == nil {
-			exists = true
-			if s.slotHover == idx || previewBG == "" {
-				for _, slotKey := range []int{102, 100} {
-					if sp, ok := sd.Sprites[slotKey]; ok && sp.Path != "" {
-						previewBG = sp.Path
-						break
-					}
+		if n1 := s.loadImage(s.choiceImg); n1 != nil {
+			for i := 0; i < 2 && i < len(s.choices); i++ {
+				row := 0
+				if s.isHovered(choiceBtnRects[i]) {
+					row = 1
 				}
+				s.blitCell(n1, 2, 5, i, row, choiceBtnRects[i].x, choiceBtnRects[i].y)
 			}
 		}
-		label := fmt.Sprintf("No.%03d  --/-- --:--", idx+1)
-		clr := uint32(0xFF9EA6BC)
-		if exists {
-			sum := sd.Summary
-			if len([]rune(sum)) > 16 {
-				sum = string([]rune(sum)[:16]) + "…"
+	}
+}
+
+func (s *Session) handleGameplayClick(px, py int) (core.Step, error) {
+	if s.hideMsgBox {
+		s.hideMsgBox = false
+		s.dirty = true
+		return s.step, nil
+	}
+	if s.step == core.StepAwaitChoice && len(s.choices) > 0 {
+		for i := 0; i < 2 && i < len(s.choices); i++ {
+			if choiceBtnRects[i].contains(px, py) {
+				s.playClickSE()
+				return s.Choose(uint32(i))
 			}
-			label = fmt.Sprintf("No.%03d  %s  %s", idx+1, sd.SavedAt, sum)
-			clr = 0xFFFFFFFF
 		}
-		s.textRuns = append(s.textRuns, core.TextRun{
-			Text:    label,
-			X:       int32(r.x + 14),
-			Y:       int32(r.y + 32),
-			Size:    21,
-			Color:   clr,
-			Outline: 0xFF101018,
-			Width:   int32(r.w - 24),
-		})
+		return s.step, nil
 	}
-
-	// Left-side 240x135 preview box
-	pr := rect{x: 48, y: 96, w: 240, h: 135}
-	fillRectAlpha(s.frame, pr, color.RGBA{18, 20, 30, 230})
-	if previewBG != "" {
-		if th := s.loadThumb(previewBG, pr.w, pr.h); th != nil {
-			blitAlpha(s.frame, th, th.Bounds(), pr.x, pr.y, 255)
-		}
-	}
-	drawBorder(s.frame, pr, color.RGBA{200, 195, 220, 240})
-
-	// Bottom navigation buttons
-	s.drawMenuButton(rect{48, 646, 170, 50}, "上一页", false)
-	s.drawMenuButton(rect{236, 646, 170, 50}, "下一页", false)
-	s.drawMenuButton(rect{1060, 646, 170, 50}, "返回", false)
-}
-
-func (s *Session) renderSystem() {
-	if bg := s.loadImage("obj/e000_000.bmp"); bg != nil {
-		blitScaledAlpha(s.frame, bg, 0, 0, s.width, s.height, 255)
-	}
-	fillRectAlpha(s.frame, rect{0, 0, s.width, s.height}, color.RGBA{8, 10, 18, 170})
-	box := rect{430, 150, 420, 410}
-	fillRectAlpha(s.frame, box, color.RGBA{18, 20, 32, 230})
-	drawBorder(s.frame, box, color.RGBA{175, 180, 210, 230})
-	s.addCenteredText("系统菜单", rect{430, 166, 420, 44}, 30, 0xFFFFE6A8, true)
-	s.drawMenuButton(rect{490, 234, 300, 56}, "保存进度 (SAVE)", false)
-	s.drawMenuButton(rect{490, 306, 300, 56}, "读取进度 (LOAD)", false)
-	s.drawMenuButton(rect{490, 378, 300, 56}, "返回标题画面", false)
-	s.drawMenuButton(rect{490, 450, 300, 56}, "继续游戏", false)
-}
-
-func (s *Session) renderCGGrid() {
-	if bg := s.loadImage("obj/f000_000.bmp"); bg != nil {
-		blitScaledAlpha(s.frame, bg, 0, 0, s.width, s.height, 255)
-	}
-	fillRectAlpha(s.frame, rect{0, 0, s.width, s.height}, color.RGBA{10, 12, 20, 160})
-
-	const perPage = 12 // 4 cols x 3 rows
-	maxPage := (len(s.cgGroups) + perPage - 1) / perPage
-	if maxPage < 1 {
-		maxPage = 1
-	}
-	page := s.cgPage % maxPage
-	s.textRuns = append(s.textRuns, core.TextRun{
-		Text:    fmt.Sprintf("CG 鉴赏 (全 %d 组解锁)   第 %d / %d 页", len(s.cgGroups), page+1, maxPage),
-		X:       54,
-		Y:       50,
-		Size:    28,
-		Color:   0xFFFFE6A8,
-		Outline: 0xFF0E0E16,
-		Bold:    true,
-	})
-
-	for i := 0; i < perPage; i++ {
-		idx := page*perPage + i
-		if idx >= len(s.cgGroups) {
-			break
-		}
-		col, row := i%4, i/4
-		r := rect{x: 68 + col*292, y: 80 + row*182, w: 268, h: 151}
-		g := s.cgGroups[idx]
-		srcName := g.Thumb
-		if srcName == "" && len(g.Variants) > 0 {
-			srcName = g.Variants[0]
-		}
-		if th := s.loadThumb(srcName, r.w, r.h); th != nil {
-			blitAlpha(s.frame, th, th.Bounds(), r.x, r.y, 255)
-		} else if len(g.Variants) > 0 {
-			if th := s.loadThumb(g.Variants[0], r.w, r.h); th != nil {
-				blitAlpha(s.frame, th, th.Bounds(), r.x, r.y, 255)
+	if s.showMessageFrame && s.msgVisible {
+		// Right 3 buttons (l001_000)
+		for i := 0; i < 3; i++ {
+			if !msgRightBtnRects[i].contains(px, py) {
+				continue
 			}
-		} else {
-			fillRectAlpha(s.frame, r, color.RGBA{30, 32, 46, 230})
+			s.playClickSE()
+			switch i {
+			case 0: // HideWin
+				s.hideMsgBox = true
+				s.dirty = true
+			case 1: // Voice repeat
+				if s.lastVoice != "" {
+					s.audioQueue = append(s.audioQueue, core.AudioEvent{
+						Kind:    2,
+						Path:    s.lastVoice,
+						Volume:  1.0,
+						Channel: 1,
+					})
+				}
+			case 2: // LogMode
+				s.emitHostRequest("backlog")
+			}
+			return s.step, nil
 		}
-		bc := color.RGBA{175, 180, 210, 220}
-		if s.hoverIdx == i {
-			bc = color.RGBA{255, 220, 130, 255}
-		}
-		drawBorder(s.frame, r, bc)
-		// Variant count badge
-		badge := rect{r.x + r.w - 64, r.y + r.h - 28, 60, 24}
-		fillRectAlpha(s.frame, badge, color.RGBA{12, 14, 22, 195})
-		s.addCenteredText(fmt.Sprintf("%d张", len(g.Variants)), badge, 16, 0xFFFFFFFF, false)
-	}
-
-	s.drawMenuButton(rect{68, 646, 170, 50}, "上一页", false)
-	s.drawMenuButton(rect{256, 646, 170, 50}, "下一页", false)
-	s.drawMenuButton(rect{1042, 646, 170, 50}, "返回标题", false)
-}
-
-func (s *Session) renderCGView() {
-	if s.cgGroupIdx < 0 || s.cgGroupIdx >= len(s.cgGroups) {
-		return
-	}
-	g := s.cgGroups[s.cgGroupIdx]
-	if s.cgVarIdx < 0 || s.cgVarIdx >= len(g.Variants) {
-		return
-	}
-	if img := s.loadImage(g.Variants[s.cgVarIdx]); img != nil {
-		blitScaledAlpha(s.frame, img, 0, 0, s.width, s.height, 255)
-	}
-	// Subtle top-left back hint + counter
-	back := rect{18, 16, 152, 40}
-	fillRectAlpha(s.frame, back, color.RGBA{14, 16, 26, 165})
-	drawBorder(s.frame, back, color.RGBA{190, 195, 220, 180})
-	s.addCenteredText(fmt.Sprintf("返回 (%d/%d)", s.cgVarIdx+1, len(g.Variants)), back, 18, 0xFFFFFFFF, false)
-}
-
-func (s *Session) renderReplay() {
-	if bg := s.loadImage("obj/g000_000.bmp"); bg != nil {
-		blitScaledAlpha(s.frame, bg, 0, 0, s.width, s.height, 255)
-	}
-	fillRectAlpha(s.frame, rect{0, 0, s.width, s.height}, color.RGBA{10, 12, 20, 160})
-
-	const perPage = 12
-	maxPage := (len(s.replays) + perPage - 1) / perPage
-	if maxPage < 1 {
-		maxPage = 1
-	}
-	page := s.replayPage % maxPage
-	s.textRuns = append(s.textRuns, core.TextRun{
-		Text:    fmt.Sprintf("回想鉴赏 (全 %d 场景解锁)   第 %d / %d 页", len(s.replays), page+1, maxPage),
-		X:       54,
-		Y:       50,
-		Size:    28,
-		Color:   0xFFFFE6A8,
-		Outline: 0xFF0E0E16,
-		Bold:    true,
-	})
-
-	for i := 0; i < perPage; i++ {
-		idx := page*perPage + i
-		if idx >= len(s.replays) {
-			break
-		}
-		col, row := i%4, i/4
-		r := rect{x: 68 + col*292, y: 80 + row*182, w: 268, h: 151}
-		rep := s.replays[idx]
-		if th := s.loadThumb(rep.Thumb, r.w, r.h); th != nil {
-			blitAlpha(s.frame, th, th.Bounds(), r.x, r.y, 255)
-		} else {
-			fillRectAlpha(s.frame, r, color.RGBA{30, 32, 46, 230})
-		}
-		bc := color.RGBA{175, 180, 210, 220}
-		if s.hoverIdx == i {
-			bc = color.RGBA{255, 220, 130, 255}
-		}
-		drawBorder(s.frame, r, bc)
-		bar := rect{r.x, r.y + r.h - 30, r.w, 30}
-		fillRectAlpha(s.frame, bar, color.RGBA{12, 14, 22, 195})
-		s.addCenteredText(rep.Title, bar, 18, 0xFFFFFFFF, false)
-	}
-
-	s.drawMenuButton(rect{68, 646, 170, 50}, "上一页", false)
-	s.drawMenuButton(rect{256, 646, 170, 50}, "下一页", false)
-	s.drawMenuButton(rect{1042, 646, 170, 50}, "返回标题", false)
-}
-
-func (s *Session) renderMusic() {
-	if bg := s.loadImage("obj/h000_000.bmp"); bg != nil {
-		blitScaledAlpha(s.frame, bg, 0, 0, s.width, s.height, 255)
-	}
-	fillRectAlpha(s.frame, rect{0, 0, s.width, s.height}, color.RGBA{10, 12, 20, 165})
-	s.textRuns = append(s.textRuns, core.TextRun{
-		Text:    "音乐鉴赏 (BGM)",
-		X:       68,
-		Y:       56,
-		Size:    32,
-		Color:   0xFFFFE6A8,
-		Outline: 0xFF0E0E16,
-		Bold:    true,
-	})
-	for i, bgm := range s.bgmList {
-		col, row := i/5, i%5
-		r := rect{x: 120 + col*520, y: 120 + row*88, w: 460, h: 66}
-		active := s.musicPlayingIdx == i
-		label := fmt.Sprintf("BGM %02d  —  %s", i+1, filepath.Base(bgm))
-		if active {
-			label = "▶  " + label
-		}
-		s.drawMenuButton(r, label, active || s.hoverIdx == i)
-	}
-	s.drawMenuButton(rect{120, 620, 200, 52}, "停止播放", false)
-	s.drawMenuButton(rect{960, 620, 200, 52}, "返回标题", false)
-}
-
-func (s *Session) drawMenuButton(r rect, label string, highlight bool) {
-	bg := color.RGBA{24, 26, 42, 218}
-	bd := color.RGBA{170, 176, 208, 225}
-	tc := uint32(0xFFFFFFFF)
-	if highlight {
-		bg = color.RGBA{72, 58, 112, 240}
-		bd = color.RGBA{255, 224, 140, 255}
-		tc = 0xFFFFEAAC
-	}
-	fillRectAlpha(s.frame, r, bg)
-	drawBorder(s.frame, r, bd)
-	s.addCenteredText(label, r, 24, tc, highlight)
-}
-
-func (s *Session) addCenteredText(text string, r rect, size int32, clr uint32, bold bool) {
-	est := 0.0
-	for _, ch := range text {
-		if ch < 128 {
-			est += float64(size) * 0.54
-		} else {
-			est += float64(size) * 1.0
+		// Bottom 9 buttons (l002_000)
+		for i := 0; i < 9; i++ {
+			if !msgBottomBtnRect(i).contains(px, py) {
+				continue
+			}
+			s.playClickSE()
+			switch i {
+			case 0: // クイックセーブ
+				if !s.inReplay {
+					_ = s.quickSaveNext()
+				}
+			case 1: // クイックロード
+				if st, err := s.quickLoadLatest(); err == nil {
+					return st, nil
+				}
+			case 2: // セーブ
+				if !s.inReplay {
+					s.uiPrev = uiNone
+					s.ui = uiSave
+					s.dirty = true
+				}
+			case 3: // ロード
+				s.uiPrev = uiNone
+				s.ui = uiLoad
+				s.dirty = true
+			case 4: // オート
+				s.emitHostRequest("auto")
+			case 5: // スキップ
+				s.emitHostRequest("skip")
+			case 6: // 環境設定
+				s.emitHostRequest("settings")
+			case 7: // タイトルへ
+				s.enterTitle()
+			case 8: // ゲーム終了
+				s.emitHostRequest("exit")
+			}
+			return s.step, nil
 		}
 	}
-	tx := r.x + int((float64(r.w)-est)/2)
-	if tx < r.x+8 {
-		tx = r.x + 8
-	}
-	ty := r.y + r.h/2 + int(size)/3
-	s.textRuns = append(s.textRuns, core.TextRun{
-		Text:    text,
-		X:       int32(tx),
-		Y:       int32(ty),
-		Size:    size,
-		Color:   clr,
-		Outline: 0xCC000000,
-		Shadow:  1,
-		Width:   int32(r.w - 16),
-		Bold:    bold,
-	})
-}
-
-func choiceRects(count int) []rect {
-	out := make([]rect, count)
-	totalH := count*76 - 16
-	startY := (440 - totalH) / 2
-	if startY < 80 {
-		startY = 80
-	}
-	for i := 0; i < count; i++ {
-		out[i] = rect{x: 340, y: startY + i*76, w: 600, h: 60}
-	}
-	return out
+	return s.Advance()
 }
 
 func wrapText(text string, maxUnits int) []string {
@@ -1633,7 +2774,10 @@ func (s *Session) Choose(index uint32) (core.Step, error) {
 func (s *Session) Pointer(op uint32, x int32, y int32) (core.Step, error) {
 	px, py := int(x), int(y)
 	if op == 1 {
-		s.updateHover(px, py)
+		if !s.hoverValid || s.hoverX != px || s.hoverY != py {
+			s.hoverX, s.hoverY, s.hoverValid = px, py, true
+			s.dirty = true
+		}
 		return s.step, nil
 	}
 	if op == 4 {
@@ -1645,26 +2789,12 @@ func (s *Session) Pointer(op uint32, x int32, y int32) (core.Step, error) {
 	switch s.ui {
 	case uiTitle:
 		return s.handleTitleClick(px, py)
-	case uiStartMenu:
-		return s.handleStartMenuClick(px, py)
 	case uiSave, uiLoad:
 		return s.handleSlotClick(px, py)
-	case uiSystem:
-		return s.handleSystemClick(px, py)
 	case uiCGGrid:
 		return s.handleCGGridClick(px, py)
 	case uiCGView:
-		if (rect{0, 0, 180, 68}).contains(px, py) {
-			s.ui = uiCGGrid
-			s.dirty = true
-			return s.step, nil
-		}
-		if px < s.width/4 {
-			s.advanceCGVariant(-1)
-		} else {
-			s.advanceCGVariant(1)
-		}
-		return s.step, nil
+		return s.handleCGViewClick(px, py)
 	case uiReplay:
 		return s.handleReplayClick(px, py)
 	case uiMusic:
@@ -1677,13 +2807,27 @@ func (s *Session) Pointer(op uint32, x int32, y int32) (core.Step, error) {
 
 func (s *Session) handleCancel() (core.Step, error) {
 	switch s.ui {
+	case uiTitle:
+		if s.titleRouteSub {
+			s.titleRouteSub = false
+			s.dirty = true
+		} else if s.titleSub != 0 {
+			s.titleSub = 0
+			s.dirty = true
+		}
 	case uiCGView:
 		s.ui = uiCGGrid
+		if s.cfg.TitleBGM != "" {
+			s.playBGM(s.cfg.TitleBGM, 0.85, true)
+		}
 		s.dirty = true
-	case uiStartMenu, uiCGGrid, uiReplay, uiMusic:
-		s.ui = uiTitle
-		s.step = core.StepAwaitTitle
-		s.dirty = true
+	case uiCGGrid, uiReplay, uiMusic:
+		if s.uiPrev == uiNone && (s.flowScript != "" || s.scrScript != "") {
+			s.ui = uiNone
+			s.dirty = true
+		} else {
+			s.enterTitle()
+		}
 	case uiSave, uiLoad:
 		if s.uiPrev != uiNone {
 			s.ui = s.uiPrev
@@ -1694,382 +2838,17 @@ func (s *Session) handleCancel() (core.Step, error) {
 			s.step = core.StepAwaitTitle
 		}
 		s.dirty = true
-	case uiSystem:
-		s.ui = uiNone
-		s.dirty = true
 	case uiNone:
 		if s.hideMsgBox {
 			s.hideMsgBox = false
+		} else if s.inReplay {
+			s.uiPrev = uiNone
+			s.ui = uiLoad
 		} else {
 			s.uiPrev = uiNone
-			s.ui = uiSystem
+			s.ui = uiSave
 		}
 		s.dirty = true
-	}
-	return s.step, nil
-}
-
-func (s *Session) updateHover(px, py int) {
-	prev := s.hoverIdx
-	s.hoverIdx = -1
-	switch s.ui {
-	case uiTitle:
-		for i, r := range titleBtnRects() {
-			if r.contains(px, py) {
-				s.hoverIdx = i
-				break
-			}
-		}
-	case uiStartMenu:
-		for i, r := range s.startMenuRects() {
-			if r.contains(px, py) {
-				s.hoverIdx = i
-				break
-			}
-		}
-	case uiSave, uiLoad:
-		prevSlot := s.slotHover
-		s.slotHover = -1
-		for i := 0; i < slotsPerPage; i++ {
-			col, row := i/10, i%10
-			if (rect{340 + col*460, 80 + row*55, 444, 48}).contains(px, py) {
-				s.slotHover = s.slotPage*slotsPerPage + i
-				break
-			}
-		}
-		if s.slotHover != prevSlot {
-			s.dirty = true
-		}
-		return
-	case uiCGGrid, uiReplay:
-		for i := 0; i < 12; i++ {
-			col, row := i%4, i/4
-			if (rect{68 + col*292, 80 + row*182, 268, 151}).contains(px, py) {
-				s.hoverIdx = i
-				break
-			}
-		}
-	case uiMusic:
-		for i := range s.bgmList {
-			col, row := i/5, i%5
-			if (rect{120 + col*520, 120 + row*88, 460, 66}).contains(px, py) {
-				s.hoverIdx = i
-				break
-			}
-		}
-	case uiNone:
-		if s.step == core.StepAwaitChoice {
-			for i, r := range choiceRects(len(s.choices)) {
-				if r.contains(px, py) {
-					s.hoverIdx = i
-					break
-				}
-			}
-		}
-	}
-	if s.hoverIdx != prev {
-		s.dirty = true
-	}
-}
-
-func (s *Session) handleTitleClick(px, py int) (core.Step, error) {
-	for i, r := range titleBtnRects() {
-		if !r.contains(px, py) {
-			continue
-		}
-		switch i {
-		case 0:
-			s.ui = uiStartMenu
-			s.hoverIdx = -1
-			s.step = core.StepAwaitInput
-			s.dirty = true
-		case 1:
-			s.uiPrev = uiTitle
-			s.ui = uiLoad
-			s.step = core.StepAwaitInput
-			s.dirty = true
-		case 2:
-			s.uiPrev = uiTitle
-			s.ui = uiCGGrid
-			s.step = core.StepAwaitInput
-			s.dirty = true
-		case 3:
-			s.uiPrev = uiTitle
-			s.ui = uiReplay
-			s.step = core.StepAwaitInput
-			s.dirty = true
-		case 4:
-			s.uiPrev = uiTitle
-			s.ui = uiMusic
-			s.step = core.StepAwaitInput
-			s.dirty = true
-		case 5:
-			s.hostReq = "exit"
-			s.hostReqSerial++
-		}
-		return s.step, nil
-	}
-	return s.step, nil
-}
-
-func (s *Session) handleStartMenuClick(px, py int) (core.Step, error) {
-	items := s.startMenuItems()
-	for i, r := range s.startMenuRects() {
-		if !r.contains(px, py) {
-			continue
-		}
-		if items[i].flow == "" {
-			s.ui = uiTitle
-			s.step = core.StepAwaitTitle
-			s.dirty = true
-			return s.step, nil
-		}
-		s.startFlow(items[i].flow, false)
-		return s.Run(4096)
-	}
-	return s.step, nil
-}
-
-func (s *Session) handleGameplayClick(px, py int) (core.Step, error) {
-	if s.hideMsgBox {
-		s.hideMsgBox = false
-		s.dirty = true
-		return s.step, nil
-	}
-	if s.step == core.StepAwaitChoice && len(s.choices) > 0 {
-		for i, r := range choiceRects(len(s.choices)) {
-			if r.contains(px, py) {
-				return s.Choose(uint32(i))
-			}
-		}
-		return s.step, nil
-	}
-	if s.showMessageFrame && s.msgVisible {
-		for _, qb := range gameplayQuickButtons() {
-			if !qb.r.contains(px, py) {
-				continue
-			}
-			switch qb.key {
-			case "save":
-				if !s.inReplay {
-					s.uiPrev = uiNone
-					s.ui = uiSave
-					s.dirty = true
-				}
-			case "load":
-				s.uiPrev = uiNone
-				s.ui = uiLoad
-				s.dirty = true
-			case "voice":
-				if s.lastVoice != "" {
-					s.audioQueue = append(s.audioQueue, core.AudioEvent{
-						Kind:    2,
-						Path:    s.lastVoice,
-						Volume:  1.0,
-						Channel: 1,
-					})
-				}
-			case "hide":
-				s.hideMsgBox = true
-				s.dirty = true
-			case "menu":
-				s.uiPrev = uiNone
-				s.ui = uiSystem
-				s.dirty = true
-			}
-			return s.step, nil
-		}
-	}
-	return s.Advance()
-}
-
-func (s *Session) handleSlotClick(px, py int) (core.Step, error) {
-	if (rect{48, 646, 170, 50}).contains(px, py) {
-		if s.slotPage > 0 {
-			s.slotPage--
-			s.dirty = true
-		}
-		return s.step, nil
-	}
-	if (rect{236, 646, 170, 50}).contains(px, py) {
-		if s.slotPage < slotPages-1 {
-			s.slotPage++
-			s.dirty = true
-		}
-		return s.step, nil
-	}
-	if (rect{1060, 646, 170, 50}).contains(px, py) {
-		return s.handleCancel()
-	}
-	for i := 0; i < slotsPerPage; i++ {
-		col, row := i/10, i%10
-		if (rect{340 + col*460, 80 + row*55, 444, 48}).contains(px, py) {
-			slot := uint32(s.slotPage*slotsPerPage + i)
-			s.slotHover = int(slot)
-			if s.ui == uiSave {
-				_ = s.Save(slot, "")
-				s.dirty = true
-				return s.step, nil
-			}
-			if st, err := s.Load(slot); err == nil {
-				return st, nil
-			}
-			return s.step, nil
-		}
-	}
-	return s.step, nil
-}
-
-func (s *Session) handleSystemClick(px, py int) (core.Step, error) {
-	btns := []struct {
-		key string
-		r   rect
-	}{
-		{"save", rect{490, 234, 300, 56}},
-		{"load", rect{490, 306, 300, 56}},
-		{"title", rect{490, 378, 300, 56}},
-		{"resume", rect{490, 450, 300, 56}},
-	}
-	for _, b := range btns {
-		if !b.r.contains(px, py) {
-			continue
-		}
-		switch b.key {
-		case "save":
-			if !s.inReplay {
-				s.uiPrev = uiSystem
-				s.ui = uiSave
-				s.dirty = true
-			}
-		case "load":
-			s.uiPrev = uiSystem
-			s.ui = uiLoad
-			s.dirty = true
-		case "title":
-			s.enterTitle()
-		case "resume":
-			s.ui = uiNone
-			s.dirty = true
-		}
-		return s.step, nil
-	}
-	return s.step, nil
-}
-
-func (s *Session) handleCGGridClick(px, py int) (core.Step, error) {
-	const perPage = 12
-	maxPage := (len(s.cgGroups) + perPage - 1) / perPage
-	if maxPage < 1 {
-		maxPage = 1
-	}
-	if (rect{68, 646, 170, 50}).contains(px, py) {
-		s.cgPage = (s.cgPage + maxPage - 1) % maxPage
-		s.dirty = true
-		return s.step, nil
-	}
-	if (rect{256, 646, 170, 50}).contains(px, py) {
-		s.cgPage = (s.cgPage + 1) % maxPage
-		s.dirty = true
-		return s.step, nil
-	}
-	if (rect{1042, 646, 170, 50}).contains(px, py) {
-		s.ui = uiTitle
-		s.step = core.StepAwaitTitle
-		s.dirty = true
-		return s.step, nil
-	}
-	for i := 0; i < perPage; i++ {
-		idx := (s.cgPage%maxPage)*perPage + i
-		if idx >= len(s.cgGroups) {
-			break
-		}
-		col, row := i%4, i/4
-		if (rect{68 + col*292, 80 + row*182, 268, 151}).contains(px, py) {
-			s.cgGroupIdx = idx
-			s.cgVarIdx = 0
-			s.ui = uiCGView
-			s.dirty = true
-			return s.step, nil
-		}
-	}
-	return s.step, nil
-}
-
-func (s *Session) advanceCGVariant(delta int) {
-	if s.cgGroupIdx < 0 || s.cgGroupIdx >= len(s.cgGroups) {
-		s.ui = uiCGGrid
-		s.dirty = true
-		return
-	}
-	g := s.cgGroups[s.cgGroupIdx]
-	next := s.cgVarIdx + delta
-	if next < 0 {
-		next = len(g.Variants) - 1
-	} else if next >= len(g.Variants) {
-		s.ui = uiCGGrid
-		s.dirty = true
-		return
-	}
-	s.cgVarIdx = next
-	s.dirty = true
-}
-
-func (s *Session) handleReplayClick(px, py int) (core.Step, error) {
-	const perPage = 12
-	maxPage := (len(s.replays) + perPage - 1) / perPage
-	if maxPage < 1 {
-		maxPage = 1
-	}
-	if (rect{68, 646, 170, 50}).contains(px, py) {
-		s.replayPage = (s.replayPage + maxPage - 1) % maxPage
-		s.dirty = true
-		return s.step, nil
-	}
-	if (rect{256, 646, 170, 50}).contains(px, py) {
-		s.replayPage = (s.replayPage + 1) % maxPage
-		s.dirty = true
-		return s.step, nil
-	}
-	if (rect{1042, 646, 170, 50}).contains(px, py) {
-		s.ui = uiTitle
-		s.step = core.StepAwaitTitle
-		s.dirty = true
-		return s.step, nil
-	}
-	for i := 0; i < perPage; i++ {
-		idx := (s.replayPage%maxPage)*perPage + i
-		if idx >= len(s.replays) {
-			break
-		}
-		col, row := i%4, i/4
-		if (rect{68 + col*292, 80 + row*182, 268, 151}).contains(px, py) {
-			s.startFlow(s.replays[idx].Flow, true)
-			return s.Run(4096)
-		}
-	}
-	return s.step, nil
-}
-
-func (s *Session) handleMusicClick(px, py int) (core.Step, error) {
-	if (rect{120, 620, 200, 52}).contains(px, py) {
-		s.musicPlayingIdx = -1
-		s.stopBGM()
-		s.dirty = true
-		return s.step, nil
-	}
-	if (rect{960, 620, 200, 52}).contains(px, py) {
-		s.musicPlayingIdx = -1
-		s.enterTitle()
-		return s.step, nil
-	}
-	for i, bgm := range s.bgmList {
-		col, row := i/5, i%5
-		if (rect{120 + col*520, 120 + row*88, 460, 66}).contains(px, py) {
-			s.musicPlayingIdx = i
-			s.playBGM(bgm, 0.9)
-			s.dirty = true
-			return s.step, nil
-		}
 	}
 	return s.step, nil
 }
@@ -2095,14 +2874,24 @@ func (s *Session) TitleMenu() []core.TitleMenuItem {
 	if s.ui != uiTitle {
 		return nil
 	}
-	labels := []string{"开始游戏", "读取存档", "CG 鉴赏", "回想鉴赏", "音乐鉴赏", "退出游戏"}
-	keys := []string{"start", "load", "cg", "replay", "music", "exit"}
-	rects := titleBtnRects()
-	out := make([]core.TitleMenuItem, len(keys))
-	for i, r := range rects {
+	items := []struct {
+		idx   int
+		key   string
+		label string
+	}{
+		{0, "start", "はじめる"},
+		{1, "load", "つづきから"},
+		{2, "qload", "クイックロード"},
+		{3, "gallery", "鑑賞モード"},
+		{4, "settings", "環境設定"},
+		{6, "exit", "ゲーム終了"},
+	}
+	out := make([]core.TitleMenuItem, len(items))
+	for i, it := range items {
+		r := titleMainRect(it.idx)
 		out[i] = core.TitleMenuItem{
-			Key:     keys[i],
-			Label:   labels[i],
+			Key:     it.key,
+			Label:   it.label,
 			X:       int32(r.x),
 			Y:       int32(r.y),
 			Width:   uint32(r.w),
@@ -2116,13 +2905,25 @@ func (s *Session) TitleMenu() []core.TitleMenuItem {
 func (s *Session) SelectTitleItem(key string) (core.Step, error) {
 	switch key {
 	case "start":
-		s.ui = uiStartMenu
-		s.step = core.StepAwaitInput
+		s.titleSub = 1
+		s.titleRouteSub = false
 		s.dirty = true
 	case "load":
 		s.uiPrev = uiTitle
 		s.ui = uiLoad
 		s.step = core.StepAwaitInput
+		s.dirty = true
+	case "qload":
+		if st, err := s.quickLoadLatest(); err == nil {
+			return st, nil
+		}
+		s.uiPrev = uiTitle
+		s.slotPage = quickSlotPageIdx
+		s.ui = uiLoad
+		s.step = core.StepAwaitInput
+		s.dirty = true
+	case "gallery":
+		s.titleSub = 2
 		s.dirty = true
 	case "cg":
 		s.uiPrev = uiTitle
@@ -2139,28 +2940,99 @@ func (s *Session) SelectTitleItem(key string) (core.Step, error) {
 		s.ui = uiMusic
 		s.step = core.StepAwaitInput
 		s.dirty = true
+	case "settings":
+		s.emitHostRequest("settings")
 	case "exit":
-		s.hostReq = "exit"
-		s.hostReqSerial++
+		s.emitHostRequest("exit")
 	}
 	return s.step, nil
 }
 
 // =========================================================================
-// Save / Load (persisted under <gameDir>/savedata/)
+// Save / Load / QuickSave / Lock / Delete (persisted under <gameDir>/savedata/)
 // =========================================================================
 
 func (s *Session) savePath(slot uint32) string {
 	return filepath.Join(s.dir, "savedata", fmt.Sprintf("nekosdk_slot_%02d.json", slot))
 }
 
-func (s *Session) currentPrimaryImage() string {
-	for _, slot := range []int{102, 100} {
-		if sp, ok := s.activeSprites[slot]; ok && sp.Path != "" {
-			return sp.Path
+func (s *Session) currentProgressLabel() string {
+	fl := normalizeNekoPath(s.flowScript)
+	switch {
+	case strings.Contains(fl, "flow00_"):
+		return "序章剧情"
+	case strings.Contains(fl, "flow02_"):
+		return "桃华视角"
+	case strings.Contains(fl, "flow_ex2_"):
+		return "夫妻后日谈"
+	case strings.Contains(fl, "flow_ex_"):
+		return "金森视角"
+	default:
+		return "本篇剧情"
+	}
+}
+
+func (s *Session) isSlotLocked(slot uint32) bool {
+	b, err := os.ReadFile(s.savePath(slot))
+	if err != nil {
+		return false
+	}
+	var sd saveData
+	return json.Unmarshal(b, &sd) == nil && sd.Locked
+}
+
+func (s *Session) toggleSlotLock(slot uint32) bool {
+	p := s.savePath(slot)
+	b, err := os.ReadFile(p)
+	if err != nil {
+		return false
+	}
+	var sd saveData
+	if json.Unmarshal(b, &sd) != nil {
+		return false
+	}
+	sd.Locked = !sd.Locked
+	raw, err := json.MarshalIndent(sd, "", "  ")
+	if err != nil {
+		return false
+	}
+	return os.WriteFile(p, raw, 0o644) == nil
+}
+
+func (s *Session) deleteSlot(slot uint32) bool {
+	if s.isSlotLocked(slot) {
+		return false
+	}
+	return os.Remove(s.savePath(slot)) == nil
+}
+
+func (s *Session) quickSaveNext() error {
+	for tries := 0; tries < quickSlotCount; tries++ {
+		slot := uint32(normalSlotCount + ((s.qSaveCursor + tries) % quickSlotCount))
+		if !s.isSlotLocked(slot) {
+			s.qSaveCursor = (s.qSaveCursor + tries + 1) % quickSlotCount
+			return s.Save(slot, "")
 		}
 	}
-	return ""
+	return errors.New("nekosdk: all quick save slots locked")
+}
+
+func (s *Session) quickLoadLatest() (core.Step, error) {
+	var bestSlot int = -1
+	var bestMod time.Time
+	for i := 0; i < quickSlotCount; i++ {
+		slot := uint32(normalSlotCount + i)
+		if fi, err := os.Stat(s.savePath(slot)); err == nil {
+			if bestSlot < 0 || fi.ModTime().After(bestMod) {
+				bestSlot = int(slot)
+				bestMod = fi.ModTime()
+			}
+		}
+	}
+	if bestSlot < 0 {
+		return s.step, errors.New("nekosdk: no quick save found")
+	}
+	return s.Load(uint32(bestSlot))
 }
 
 func (s *Session) Slots() []core.Slot {
@@ -2192,13 +3064,18 @@ func (s *Session) Save(slot uint32, title string) error {
 	}
 	summary := title
 	if summary == "" {
-		summary = s.curText
+		if s.curSpeaker != "" {
+			summary = s.curSpeaker + s.curText
+		} else {
+			summary = s.curText
+		}
 		if summary == "" {
 			summary = filepath.Base(s.scrScript)
 		}
 	}
 	sd := saveData{
-		SavedAt:    time.Now().Format("01/02 15:04"),
+		SavedAt:    time.Now().Format("2006/01/02 15:04"),
+		Progress:   s.currentProgressLabel(),
 		Summary:    summary,
 		FlowScript: s.flowScript,
 		FlowNodeID: s.flowNodeID,
@@ -2234,6 +3111,7 @@ func (s *Session) Load(slot uint32) (core.Step, error) {
 	s.ui = uiNone
 	s.uiPrev = uiNone
 	s.inReplay = false
+	s.returnToCG = false
 	s.flowScript = sd.FlowScript
 	s.flowNodeID = sd.FlowNodeID
 	s.scrScript = sd.ScrScript
@@ -2260,7 +3138,7 @@ func (s *Session) Load(slot uint32) (core.Step, error) {
 	s.lastVoice = sd.LastVoice
 	s.stopAudioAll()
 	if sd.BgmRel != "" {
-		s.playBGM(sd.BgmRel, 0.8)
+		s.playBGM(sd.BgmRel, 0.8, true)
 	}
 	if len(s.choices) > 0 {
 		s.step = core.StepAwaitChoice

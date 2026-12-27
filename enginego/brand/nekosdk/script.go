@@ -207,6 +207,7 @@ func parseInitINI(data []byte) gameConfig {
 }
 
 type cgGroupEntry struct {
+	Category int // 0=和樹とのエッチ, 1=金森とのエッチ
 	Name     string
 	Thumb    string
 	BGM      string
@@ -231,7 +232,8 @@ func parseCGViewINI(data []byte) []cgGroupEntry {
 		if strings.HasPrefix(line, "#p ") {
 			fields := strings.Fields(line)
 			if len(fields) >= 3 {
-				g := cgGroupEntry{Thumb: fields[2]}
+				cat, _ := strconv.Atoi(fields[1])
+				g := cgGroupEntry{Category: cat, Thumb: fields[2]}
 				if len(fields) >= 5 {
 					g.BGM = fields[4]
 				}
@@ -271,6 +273,30 @@ func parseCGViewINI(data []byte) []cgGroupEntry {
 		}
 	}
 	return filtered
+}
+
+// parseChangeTextureListINI parses cfg/change_texture_list.ini (col0=通常表現, col1=こだわり表現)
+// into a map from normalized こだわり表現 path -> normalized 通常表現 path.
+func parseChangeTextureListINI(data []byte, dst map[string]string) {
+	if dst == nil {
+		return
+	}
+	text := decodeSJISBytes(data)
+	sc := bufio.NewScanner(strings.NewReader(text))
+	for sc.Scan() {
+		line := sc.Text()
+		if idx := strings.Index(line, "//"); idx >= 0 {
+			line = line[:idx]
+		}
+		fields := strings.Fields(line)
+		if len(fields) >= 2 {
+			normal := normalizeNekoPath(fields[0])
+			kodawari := normalizeNekoPath(fields[1])
+			if normal != "" && kodawari != "" {
+				dst[kodawari] = normal
+			}
+		}
+	}
 }
 
 type replayEntry struct {

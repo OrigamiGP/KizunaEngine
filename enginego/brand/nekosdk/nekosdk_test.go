@@ -48,8 +48,7 @@ func buildTestPak4A(t *testing.T, items []struct {
 		payloads = append(payloads, enc)
 	}
 
-	// Calculate index size
-	idxLen := 4 // trailing zero nlen
+	idxLen := 4
 	for _, it := range items {
 		idxLen += 4 + len(it.name) + 1 + 8
 	}
@@ -81,7 +80,6 @@ func buildTestPak4A(t *testing.T, items []struct {
 }
 
 func TestNekoPack4ASignedHashAndDecode(t *testing.T) {
-	// Include a non-ASCII Shift-JIS byte (0x83, 0x5E) to verify signed int8 sum hash!
 	sjisName := []byte{'a', 0x83, 0x5E, '.', 't', 'x', 't'}
 	p := buildTestPak4A(t, []struct {
 		name []byte
@@ -107,7 +105,6 @@ func TestNekoPack4ASignedHashAndDecode(t *testing.T) {
 }
 
 func TestDecodeBMP24WithAlphaSkinTone(t *testing.T) {
-	// 1x1 24-bit BMP with skin tone RGB=(0xF8, 0xC8, 0xA8) -> stored in BMP as BGR=(0xA8, 0xC8, 0xF8) + 1 pad byte
 	raw := make([]byte, 54+4)
 	raw[0], raw[1] = 'B', 'M'
 	binary.LittleEndian.PutUint32(raw[10:14], 54)
@@ -154,7 +151,6 @@ func TestComposeWritesBGRAAndSkinTonePreserved(t *testing.T) {
 		t.Fatalf("Compose color channel corrupted: got %x %x %x %x", buf[0], buf[1], buf[2], buf[3])
 	}
 
-	// ComposeImages must pre-swap R/B to compensate for capi.go unconditional swapRB
 	frame, ok := s.ComposeImages([]string{"cg/skin.bmp"})
 	if !ok || len(frame.Pixels) < 4 {
 		t.Fatal("ComposeImages failed")
@@ -164,14 +160,102 @@ func TestComposeWritesBGRAAndSkinTonePreserved(t *testing.T) {
 	}
 }
 
+func TestParseChangeTextureListAndKodawariSwap(t *testing.T) {
+	ini := []byte("// 通常表現 <- -> こだわり表現\ncg\\a_001.bmp\tcg\\a_000.bmp\nobj\\small\\cg\\a_001.bmp\tobj\\small\\cg\\a_000.bmp\n")
+	s := New()
+	parseChangeTextureListINI(ini, s.kodawariToNormal)
+
+	if got := s.resolveTexturePath(`cg\a_000.bmp`); got != "cg/a_000.bmp" {
+		t.Fatalf("kodawari=true should keep original path, got %q", got)
+	}
+	s.kodawari = false
+	if got := s.resolveTexturePath(`cg\a_000.bmp`); got != "cg/a_001.bmp" {
+		t.Fatalf("kodawari=false should swap to normal texture, got %q", got)
+	}
+	if got := s.resolveTexturePath(`obj\small\cg\a_000.bmp`); got != "obj/small/cg/a_001.bmp" {
+		t.Fatalf("kodawari=false should swap thumbnail texture, got %q", got)
+	}
+}
+
+func TestParseCGViewCategoryAndNativeGalleryFlow(t *testing.T) {
+	ini := []byte(`
+#p 0 obj\small\cg\a.bmp 0 bgm\bgm03.ogg flow\pv_000_000.txt
+0,0,cg\a_0.bmp
+0,1,cg\a_1.bmp
+##
+#p 1 obj\small\cg\b.bmp 0 bgm\bgm04.ogg flow\pv_001_000.txt
+0,10,cg\b_0.bmp
+##
+`)
+	groups := parseCGViewINI(ini)
+	if len(groups) != 2 || groups[0].Category != 0 || groups[1].Category != 1 {
+		t.Fatalf("unexpected cg groups: %+v", groups)
+	}
+	s := New()
+	s.cgGroups = groups
+	if len(s.cgIndicesForCat(0)) != 1 || len(s.cgIndicesForCat(1)) != 1 {
+		t.Fatalf("category filtering broken")
+	}
+
+	// Click category 1 tab (231, 601) in CG Grid
+	s.ui = uiCGGrid
+	_, _ = s.Pointer(3, 250, 620)
+	if s.cgCat != 1 {
+		t.Fatalf("expected cgCat=1 after clicking cat 1 tab, got %d", s.cgCat)
+	}
+	// Click 通常表現 button (311, 655)
+	_, _ = s.Pointer(3, 330, 670)
+	if s.kodawari {
+		t.Fatalf("expected kodawari=false after clicking 通常表現")
+	}
+	// Click first card (476, 136) -> opens CG viewer for cat 1 group (index 1)
+	_, _ = s.Pointer(3, 500, 180)
+	if s.ui != uiCGView || s.cgGroupIdx != 1 {
+		t.Fatalf("expected uiCGView group 1, got ui=%v group=%d", s.ui, s.cgGroupIdx)
+	}
+	// Click 拘り表現 toggle in CG viewer (636, 643)
+	_, _ = s.Pointer(3, 660, 655)
+	if !s.kodawari {
+		t.Fatalf("expected kodawari=true after clicking CG viewer toggle")
+	}
+}
+
+func TestSaveLockDeleteAndQuickSave(t *testing.T) {
+	s := New()
+	s.dir = t.TempDir()
+	s.flowScript = "flow\\flow01_000.txt"
+	s.scrScript = "scr\\ep_000.txt"
+	s.curSpeaker = "桃华"
+	s.curText = "你好"
+
+	if err := s.Save(0, ""); err != nil {
+		t.Fatalf("Save failed: %v", err)
+	}
+	if !s.toggleSlotLock(0) || !s.isSlotLocked(0) {
+		t.Fatal("Lock toggle failed")
+	}
+	if s.deleteSlot(0) {
+		t.Fatal("Locked slot must not be deletable")
+	}
+	if !s.toggleSlotLock(0) || !s.deleteSlot(0) {
+		t.Fatal("Unlocked slot should be deletable")
+	}
+	if err := s.quickSaveNext(); err != nil {
+		t.Fatalf("quickSaveNext failed: %v", err)
+	}
+	if _, err := s.quickLoadLatest(); err != nil {
+		t.Fatalf("quickLoadLatest failed: %v", err)
+	}
+}
+
 func TestParseAdvScript2Minimal(t *testing.T) {
 	var b bytes.Buffer
 	b.WriteString(advScriptMagic)
 	_ = binary.Write(&b, binary.LittleEndian, uint32(1))
 	var ints [53]int32
-	ints[0] = 7  // ID
-	ints[3] = 5  // Text op
-	ints[36] = 8 // Next ID
+	ints[0] = 7
+	ints[3] = 5
+	ints[36] = 8
 	for _, v := range ints {
 		_ = binary.Write(&b, binary.LittleEndian, v)
 	}
