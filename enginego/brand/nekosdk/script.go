@@ -189,6 +189,11 @@ type gameConfig struct {
 	SysSelectSE    string
 	SysCancelSE    string
 	SysIntersectSE string
+	TestBGM        string
+	TestSE         string
+	TestSEH        string
+	TestVoice      string
+	TestBack       string
 	FirstFlow      string
 	MainFlow       string
 	SubFlow        string
@@ -206,6 +211,11 @@ func parseInitINI(data []byte) gameConfig {
 		SysSelectSE:    "sys\\sys_select.ogg",
 		SysCancelSE:    "sys\\sys_cancel.ogg",
 		SysIntersectSE: "sys\\sys_intersect.ogg",
+		TestBGM:        "bgm\\bgm05.ogg",
+		TestSE:         "se\\se_11.ogg",
+		TestSEH:        "se\\hse_002_004.ogg",
+		TestVoice:      "voice\\tou0_0055.ogg",
+		TestBack:       "voice\\tou9_0003.ogg",
 		FirstFlow:      "flow\\flow00_000.txt",
 		MainFlow:       "flow\\flow01_000.txt",
 		SubFlow:        "flow\\flow02_000.txt",
@@ -245,6 +255,16 @@ func parseInitINI(data []byte) gameConfig {
 			cfg.SysCancelSE = v
 		case "SYSTEM_INTERSECT":
 			cfg.SysIntersectSE = v
+		case "Test_BGM":
+			cfg.TestBGM = v
+		case "Test_SE":
+			cfg.TestSE = v
+		case "Test_SE_H":
+			cfg.TestSEH = v
+		case "Test_VOICE":
+			cfg.TestVoice = v
+		case "Test_BACK":
+			cfg.TestBack = v
 		case "FirstFlow":
 			cfg.FirstFlow = v
 		case "MainFlow1":

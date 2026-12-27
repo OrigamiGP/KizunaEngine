@@ -414,6 +414,70 @@ func TestPerGameAudioCacheIsolation(t *testing.T) {
 	}
 }
 
+func TestNativeConfigScreenAndNoDialogueClickSE(t *testing.T) {
+	s := New()
+	s.dir = t.TempDir()
+	s.enterTitle()
+
+	// Title "settings" opens native uiConfig instead of hostRequest="settings"
+	st, err := s.SelectTitleItem("settings")
+	if err != nil || s.ui != uiConfig || st != core.StepAwaitInput {
+		t.Fatalf("settings must open native uiConfig, got ui=%v st=%v err=%v", s.ui, st, err)
+	}
+	if s.State().HostRequest == "settings" {
+		t.Fatal("settings must not redirect to host app settings menu")
+	}
+
+	// Switch to Tab 1 (文字・操作設定) and enable SkipAll (全て) + AutoSpeed=3 (即時)
+	_, _ = s.Pointer(ptrTap, 360, 50)
+	if s.configTab != 1 {
+		t.Fatalf("expected configTab=1, got %d", s.configTab)
+	}
+	_, _ = s.Pointer(ptrTap, 710, 125) // SkipAll=true
+	_, _ = s.Pointer(ptrTap, 450, 215) // AutoSpeed=3
+	if !s.State().SkipUnread || s.State().AutoWait != 95 {
+		t.Fatalf("config changes not reflected in State(): SkipUnread=%v AutoWait=%d", s.State().SkipUnread, s.State().AutoWait)
+	}
+
+	// Switch to Tab 2 (音設定) and mute BGM + toggle 桃華 voice off
+	_, _ = s.Pointer(ptrTap, 480, 50)
+	if s.configTab != 2 {
+		t.Fatalf("expected configTab=2, got %d", s.configTab)
+	}
+	_, _ = s.Pointer(ptrTap, 490, 185) // Mute BGM
+	if s.effectiveBGMVol(1.0) != 0 {
+		t.Fatal("muted BGM must produce 0 effective volume")
+	}
+	_, _ = s.Pointer(ptrTap, 680, 320) // Toggle 桃華 voice off
+	if s.effectiveVoiceVol("voice/tou0_0055.ogg", 1.0, false) != 0 {
+		t.Fatal("disabled character voice must produce 0 effective volume")
+	}
+
+	// Click 設定終了 (991, 27) -> persists to nekosdk_config.json and returns to Title
+	_, _ = s.Pointer(ptrTap, 1010, 45)
+	if s.ui != uiTitle {
+		t.Fatalf("expected return to uiTitle after 設定終了, got %v", s.ui)
+	}
+	s2 := New()
+	s2.dir = s.dir
+	s2.loadUserConfig()
+	if !s2.userCfg.SkipAll || s2.userCfg.AutoSpeed != 3 || !s2.userCfg.Mutes[1] || s2.userCfg.CharVoiceOn[0] {
+		t.Fatalf("persisted userConfig mismatch: %+v", s2.userCfg)
+	}
+
+	// Advance() during dialogue/replay must NOT emit ClickSE (only optional stopVoice)
+	s.ui = uiNone
+	s.inReplay = true
+	s.step = core.StepAwaitInput
+	_ = s.Audio()
+	_, _ = s.Advance()
+	for _, ev := range s.Audio() {
+		if ev.Kind == audioKindSE {
+			t.Fatalf("Advance() during gameplay/replay must NOT emit SE, got %+v", ev)
+		}
+	}
+}
+
 func TestParseAdvScript2Minimal(t *testing.T) {
 	var b bytes.Buffer
 	b.WriteString(advScriptMagic)

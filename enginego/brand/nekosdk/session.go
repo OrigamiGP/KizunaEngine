@@ -44,6 +44,7 @@ const (
 	uiCGView
 	uiReplay
 	uiMusic
+	uiConfig
 )
 
 type rect struct {
@@ -171,9 +172,12 @@ type Session struct {
 	activeBGVoiceChs map[uint32]bool
 	uiSERing         uint32
 
-	// Native 1:1 rinjin.exe UI state
+	// Native 1:1 rinjin.exe UI & config state
 	ui              uiMode
 	uiPrev          uiMode
+	configTab       int // 0=画面設定, 1=文字・操作設定, 2=音設定
+	userCfg         userConfig
+	userCfgBackup   userConfig
 	titleSub        int  // 0=none, 1=start submenu, 2=gallery submenu
 	titleRouteSub   bool // route A..D sub-submenu open
 	titleSubFocus   int  // focused item index in active submenu (for highlight + tooltip)
@@ -208,6 +212,7 @@ const (
 	audioKindStopBGM   = uint32(3)
 	audioKindStopVoice = uint32(4)
 	audioKindStopSE    = uint32(5)
+	audioKindVolume    = uint32(7)
 	audioKindStopAll   = uint32(9)
 
 	ptrMove       = uint32(0)
@@ -246,6 +251,8 @@ func New() *Session {
 		activeSEChs:      make(map[uint32]bool),
 		activeBGVoiceChs: make(map[uint32]bool),
 		readSet:          make(map[string]bool),
+		userCfg:          defaultUserConfig(),
+		userCfgBackup:    defaultUserConfig(),
 		frame:            image.NewRGBA(image.Rect(0, 0, defaultWidth, defaultHeight)),
 		dirty:            true,
 		showMessageFrame: true,
@@ -271,6 +278,7 @@ func (s *Session) OpenExtras(dir string, _ []string, cacheDir string) (core.Info
 		s.cacheDir = filepath.Join(dir, ".kizuna_cache", "audio")
 	}
 	s.loadReadSet()
+	s.loadUserConfig()
 
 	st, err := OpenAssetStore(dir)
 	if err != nil {
@@ -333,6 +341,7 @@ func (s *Session) OpenExtras(dir string, _ []string, cacheDir string) (core.Info
 
 func (s *Session) Close() error {
 	s.flushReadSet()
+	s.saveUserConfig()
 	if s.store != nil {
 		_ = s.store.Close()
 		s.store = nil
@@ -951,7 +960,7 @@ func (s *Session) playBGM(rel string, vol float64, loop bool) {
 	s.audioQueue = append(s.audioQueue, core.AudioEvent{
 		Kind:    audioKindBGM,
 		Path:    p,
-		Volume:  vol,
+		Volume:  s.effectiveBGMVol(vol),
 		Loop:    loop,
 		Channel: audioChBGM,
 		Group:   audioNoTarget,
@@ -965,6 +974,10 @@ func (s *Session) stopBGM() {
 }
 
 func (s *Session) playSE(rel string, vol float64, loop bool, ch uint32) {
+	eff := s.effectiveSEVol(rel, vol)
+	if eff <= 0 {
+		return
+	}
 	p := s.materializeAudio(rel, "se")
 	if p == "" {
 		return
@@ -972,7 +985,7 @@ func (s *Session) playSE(rel string, vol float64, loop bool, ch uint32) {
 	s.audioQueue = append(s.audioQueue, core.AudioEvent{
 		Kind:    audioKindSE,
 		Path:    p,
-		Volume:  vol,
+		Volume:  eff,
 		Loop:    loop,
 		Channel: ch,
 		Group:   audioNoTarget,
@@ -980,6 +993,10 @@ func (s *Session) playSE(rel string, vol float64, loop bool, ch uint32) {
 }
 
 func (s *Session) playVoice(rel string, vol float64) {
+	eff := s.effectiveVoiceVol(rel, vol, false)
+	if eff <= 0 {
+		return
+	}
 	p := s.materializeAudio(rel, "voice")
 	if p == "" {
 		return
@@ -988,13 +1005,17 @@ func (s *Session) playVoice(rel string, vol float64) {
 	s.audioQueue = append(s.audioQueue, core.AudioEvent{
 		Kind:    audioKindVoice,
 		Path:    p,
-		Volume:  vol,
+		Volume:  eff,
 		Channel: audioChVoice,
 		Group:   audioNoTarget,
 	})
 }
 
 func (s *Session) playBGVoice(rel string, vol float64, loop bool, ch uint32) {
+	eff := s.effectiveVoiceVol(rel, vol, true)
+	if eff <= 0 {
+		return
+	}
 	p := s.materializeAudio(rel, "voice")
 	if p == "" {
 		return
@@ -1002,7 +1023,7 @@ func (s *Session) playBGVoice(rel string, vol float64, loop bool, ch uint32) {
 	s.audioQueue = append(s.audioQueue, core.AudioEvent{
 		Kind:    audioKindVoice,
 		Path:    p,
-		Volume:  vol,
+		Volume:  eff,
 		Loop:    loop,
 		Channel: ch,
 		Group:   audioNoTarget,
@@ -1323,6 +1344,8 @@ func (s *Session) render() {
 		s.renderReplay()
 	case uiMusic:
 		s.renderMusic()
+	case uiConfig:
+		s.renderConfig()
 	case uiNone:
 		s.renderGameplay()
 	}
@@ -1387,7 +1410,7 @@ func (s *Session) handleRightMenubarClick(px, py int) (bool, core.Step, error) {
 			s.ui = uiMusic
 			s.dirty = true
 		case 5: // 環境設定
-			s.emitHostRequest("settings")
+			s.openConfig()
 		case 6: // タイトルへ
 			s.enterTitle()
 		case 7: // ゲーム終了
@@ -1682,7 +1705,7 @@ func (s *Session) handleTitleClick(px, py int) (core.Step, error) {
 			s.dirty = true
 		case 4: // 環境設定
 			s.playClickSE()
-			s.emitHostRequest("settings")
+			s.openConfig()
 		case 6: // ゲーム終了
 			s.playClickSE()
 			s.emitHostRequest("exit")
@@ -2734,7 +2757,8 @@ func (s *Session) renderGameplay() {
 	// Native message window (obj/l000_000.bmp at y=479) + exact msg_button.ini l001/l002
 	if s.showMessageFrame && s.msgVisible && !s.hideMsgBox && (s.curText != "" || s.curSpeaker != "") {
 		if win := s.loadImage("obj/l000_000.bmp"); win != nil {
-			blitAlpha(s.frame, win, win.Bounds(), 0, 479, 255)
+			a := uint8(clampInt(s.userCfg.MsgOpacity, 0, 100) * 255 / 100)
+			blitAlpha(s.frame, win, win.Bounds(), 0, 479, a)
 		}
 		if l1 := s.loadImage("obj/l001_000.bmp"); l1 != nil {
 			for i := 0; i < 3; i++ {
@@ -2879,7 +2903,7 @@ func (s *Session) handleGameplayClick(px, py int) (core.Step, error) {
 			case 5: // スキップ
 				s.emitHostRequest("skip")
 			case 6: // 環境設定
-				s.emitHostRequest("settings")
+				s.openConfig()
 			case 7: // タイトルへ
 				s.enterTitle()
 			case 8: // ゲーム終了
@@ -2943,7 +2967,10 @@ func (s *Session) Advance() (core.Step, error) {
 	if s.step == core.StepAwaitChoice {
 		return s.step, nil
 	}
-	s.playDialogueClickSE()
+	// Native rinjin.exe does NOT play ClickSE on dialogue/replay advance (ClickSE is title-only).
+	if s.userCfg.StopVoiceOnClick {
+		s.audioQueue = append(s.audioQueue, core.AudioEvent{Kind: audioKindStopVoice, Channel: audioChVoice, Group: audioNoTarget})
+	}
 	s.step = core.StepContinue
 	return s.Run(4096)
 }
@@ -3073,6 +3100,8 @@ func (s *Session) hitHoverKey(px, py int) string {
 				return fmt.Sprintf("sl_c_%d", i)
 			}
 		}
+	case uiConfig:
+		return s.hitConfigHoverKey(px, py)
 	case uiNone:
 		if s.step == core.StepAwaitChoice {
 			for i := 0; i < 2; i++ {
@@ -3131,6 +3160,8 @@ func (s *Session) Pointer(op uint32, x int32, y int32) (core.Step, error) {
 		return s.handleReplayClick(px, py)
 	case uiMusic:
 		return s.handleMusicClick(px, py)
+	case uiConfig:
+		return s.handleConfigClick(px, py)
 	case uiNone:
 		return s.handleGameplayClick(px, py)
 	}
@@ -3175,16 +3206,33 @@ func (s *Session) handleCancel() (core.Step, error) {
 			s.step = core.StepAwaitTitle
 		}
 		s.dirty = true
+	case uiConfig:
+		s.playCancelSE()
+		s.closeConfig(true)
 	case uiNone:
 		s.playCancelSE()
 		if s.hideMsgBox {
 			s.hideMsgBox = false
-		} else if s.inReplay {
+			s.dirty = true
+			return s.step, nil
+		}
+		switch s.userCfg.RightClickAction {
+		case 0: // WIN開閉
+			s.hideMsgBox = true
+		case 1: // テキストスキップ
+			s.emitHostRequest("skip")
+		case 2: // 環境設定
+			s.openConfig()
+		case 3: // セーブ
+			if !s.inReplay {
+				s.uiPrev = uiNone
+				s.ui = uiSave
+			}
+		case 4: // ロード
 			s.uiPrev = uiNone
 			s.ui = uiLoad
-		} else {
-			s.uiPrev = uiNone
-			s.ui = uiSave
+		default:
+			s.hideMsgBox = true
 		}
 		s.dirty = true
 	}
@@ -3368,7 +3416,7 @@ func (s *Session) SelectTitleItem(key string) (core.Step, error) {
 		s.step = core.StepAwaitInput
 		s.dirty = true
 	case "settings":
-		s.emitHostRequest("settings")
+		s.openConfig()
 	case "exit":
 		s.emitHostRequest("exit")
 	}
@@ -3830,8 +3878,8 @@ func (s *Session) State() core.State {
 		HostRequestSerial:    s.hostReqSerial,
 		MessageUnread:        s.messageUnread,
 		CeaseSkip:            true,
-		SkipUnread:           false,
-		AutoWait:             50,
+		SkipUnread:           s.userCfg.SkipAll,
+		AutoWait:             s.autoWaitValue(),
 	}
 }
 
