@@ -827,12 +827,15 @@ func (s *Session) stopAudioAll() {
 // =========================================================================
 
 func (s *Session) loadImage(rel string) *image.RGBA {
-	if s.store == nil || rel == "" {
+	if rel == "" {
 		return nil
 	}
 	key := normalizeNekoPath(rel)
 	if img, ok := s.imgCache[key]; ok {
 		return img
+	}
+	if s.store == nil {
+		return nil
 	}
 	img, err := s.store.DecodeImage(key)
 	if err != nil {
