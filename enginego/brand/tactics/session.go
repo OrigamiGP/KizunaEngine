@@ -25,11 +25,37 @@ import (
 )
 
 const (
-	screenWidth  = 800
-	screenHeight = 600
-	slotPages    = 5
-	slotsPerPage = 20
-	slotCount    = slotPages * slotsPerPage // 100 native slots (5 pages x 20 rows, SaveDialog.bin)
+	screenWidth       = 800
+	screenHeight      = 600
+	slotPages         = 5
+	slotsPerPage      = 20
+	slotCount         = slotPages * slotsPerPage // 100 native slots (5 pages x 20 rows, SaveDialog.bin)
+	maxBacklogEntries = 500
+
+	// Protocol constants aligned verbatim with app/lib/core/bridge/protocol_consts.dart.
+	audioKindBGM       = uint32(0)
+	audioKindSE        = uint32(1)
+	audioKindVoice     = uint32(2)
+	audioKindStopBGM   = uint32(3)
+	audioKindStopVoice = uint32(4)
+	audioKindStopSE    = uint32(5)
+	audioKindVolume    = uint32(7)
+	audioKindStopAll   = uint32(9)
+
+	ptrMove       = uint32(0)
+	ptrPress      = uint32(1)
+	ptrRelease    = uint32(2)
+	ptrTap        = uint32(3)
+	ptrRightClick = uint32(4)
+
+	optShowMessageFrame = uint32(0)
+	optSkipOverlay      = uint32(1)
+	optAutoMode         = uint32(2)
+
+	audioNoTarget = uint32(0xFFFFFFFF)
+	audioChBGM    = uint32(1)
+	audioChVoice  = uint32(2)
+	audioChSEBase = uint32(100)
 )
 
 type uiMode int
@@ -65,21 +91,40 @@ type replayEntry struct {
 	thumb  string
 }
 
+type savedSE struct {
+	Name string  `json:"name"`
+	Vol  float64 `json:"vol"`
+	Loop bool    `json:"loop"`
+}
+
 type saveData struct {
-	SavedAt     string         `json:"saved_at"`
-	Summary     string         `json:"summary"`
-	Frames      []scriptFrame  `json:"frames"`
-	LocalFlags  map[int]bool   `json:"local_flags,omitempty"`
-	LocalVars   map[int]int32  `json:"local_vars,omitempty"`
-	Layers      [20]layerObj   `json:"layers"`
-	VoicePrefix string         `json:"voice_prefix"`
-	VoiceExt    string         `json:"voice_ext"`
-	Bgm         string         `json:"bgm"`
-	LastVoice   string         `json:"last_voice"`
-	Speaker     string         `json:"speaker"`
-	Text        string         `json:"text"`
-	MsgVisible  bool           `json:"msg_visible"`
-	Choices     []vmChoice     `json:"choices,omitempty"`
+	SavedAt      string             `json:"saved_at"`
+	Chapter      string             `json:"chapter,omitempty"`
+	Summary      string             `json:"summary"`
+	Frames       []scriptFrame      `json:"frames"`
+	LocalFlags   map[int]bool       `json:"local_flags,omitempty"`
+	LocalVars    map[int]int32      `json:"local_vars,omitempty"`
+	GlobalFlags  map[int]bool       `json:"global_flags,omitempty"`
+	GlobalVars   map[int]int32      `json:"global_vars,omitempty"`
+	CGFlags      map[int]bool       `json:"cg_flags,omitempty"`
+	Layers       [20]layerObj       `json:"layers"`
+	VoicePrefix  string             `json:"voice_prefix"`
+	VoiceExt     string             `json:"voice_ext"`
+	Bgm          string             `json:"bgm"`
+	BgmVol       float64            `json:"bgm_vol,omitempty"`
+	LastVoice    string             `json:"last_voice"`
+	LastVoiceRel string             `json:"last_voice_rel,omitempty"`
+	ActiveSE     map[uint32]savedSE `json:"active_se,omitempty"`
+	Speaker      string             `json:"speaker"`
+	Text         string             `json:"text"`
+	MsgVisible   bool               `json:"msg_visible"`
+	Choices      []vmChoice         `json:"choices,omitempty"`
+}
+
+type globalPersist struct {
+	GlobalFlags map[int]bool  `json:"global_flags,omitempty"`
+	GlobalVars  map[int]int32 `json:"global_vars,omitempty"`
+	CGFlags     map[int]bool  `json:"cg_flags,omitempty"`
 }
 
 type Session struct {
@@ -99,17 +144,18 @@ type Session struct {
 	bgmNames    []string
 
 	// VM state
-	frames      []scriptFrame
-	exprStack   []int32
-	localFlags  map[int]bool
-	globalFlags map[int]bool
-	cgFlags     map[int]bool
-	localVars   map[int]int32
-	globalVars  map[int]int32
-	step        core.Step
-	waitMs      uint32
-	retCode     uint32
-	inReplay    bool
+	frames       []scriptFrame
+	exprStack    []int32
+	localFlags   map[int]bool
+	globalFlags  map[int]bool
+	cgFlags      map[int]bool
+	localVars    map[int]int32
+	globalVars   map[int]int32
+	globalDirty  bool
+	step         core.Step
+	waitMs       uint32
+	retCode      uint32
+	inReplay     bool
 
 	// Graphics state
 	layers     [20]layerObj
@@ -119,26 +165,37 @@ type Session struct {
 	dirty      bool
 	textRuns   []core.TextRun
 
-	// Dialogue & choice state
+	// Dialogue, backlog, read-tracking & choice state
 	curSpeaker       string
 	curText          string
 	msgVisible       bool
 	hideMsgBox       bool
 	showMessageFrame bool
+	skipMode         bool
+	autoMode         bool
 	choices          []vmChoice
 	selectedChoice   int
+	backlog          []core.TextUnit
+	readSet          map[string]bool
+	readDirty        bool
+	messageUnread    bool
 
 	// Audio state
 	voicePrefix  string
 	voiceExt     string
 	bgm          string
+	bgmVol       float64
 	lastVoice    string
+	lastVoiceRel string
+	seVols       map[uint32]float64
+	activeSE     map[uint32]savedSE
 	audioQueue   []core.AudioEvent
 	audioMatPath map[string]string
 
-	// Native UI state
+	// Native UI & persistent config state
 	ui              uiMode
 	uiPrev          uiMode
+	userCfg         userConfig
 	slotPage        int
 	slotHover       int
 	cgPage          int
@@ -147,6 +204,9 @@ type Session struct {
 	replayPage      int
 	musicPlayingIdx int
 	hoverIdx        int
+	hoverX          int
+	hoverY          int
+	hoverValid      bool
 	hostReq         string
 	hostReqSerial   uint32
 	lastErr         string
@@ -163,10 +223,15 @@ func New() *Session {
 		imgCache:         make(map[string]*image.RGBA),
 		thumbCache:       make(map[string]*image.RGBA),
 		audioMatPath:     make(map[string]string),
+		readSet:          make(map[string]bool),
+		seVols:           make(map[uint32]float64),
+		activeSE:         make(map[uint32]savedSE),
+		userCfg:          defaultUserConfig(),
 		layers:           defaultLayers(),
 		frame:            image.NewRGBA(image.Rect(0, 0, screenWidth, screenHeight)),
 		dirty:            true,
 		showMessageFrame: true,
+		bgmVol:           0.75,
 		slotHover:        -1,
 		musicPlayingIdx:  -1,
 		hoverIdx:         -1,
@@ -179,10 +244,14 @@ func (s *Session) Open(dir string) (core.Info, error) {
 
 func (s *Session) OpenExtras(dir string, _ []string, cacheDir string) (core.Info, error) {
 	s.dir = dir
-	if cacheDir == "" {
-		cacheDir = filepath.Join(dir, ".kizuna_cache")
+	if cacheDir != "" {
+		s.cacheDir = filepath.Join(core.GameCacheDir(cacheDir, dir), "audio")
+	} else {
+		s.cacheDir = filepath.Join(dir, ".kizuna_cache", "audio")
 	}
-	s.cacheDir = cacheDir
+	s.loadUserConfig()
+	s.loadReadSet()
+	s.loadGlobalState()
 
 	var err error
 	s.binArc, err = OpenTacticsArchive(filepath.Join(dir, "bin.arc"))
@@ -206,13 +275,14 @@ func (s *Session) OpenExtras(dir string, _ []string, cacheDir string) (core.Info
 	// Build CG groups from CG_*.bin, replays from Rec_*.bin, and BGM list
 	s.buildCatalogs()
 
-	s.ui = uiTitle
-	s.step = core.StepAwaitInput
-	s.dirty = true
+	s.enterTitle()
 	return s.Info(), nil
 }
 
 func (s *Session) Close() error {
+	s.flushReadSet()
+	s.flushGlobalState()
+	s.saveUserConfig()
 	if s.binArc != nil {
 		_ = s.binArc.Close()
 		s.binArc = nil
@@ -349,6 +419,9 @@ func (s *Session) Start(entry uint32) (core.Step, error) {
 		s.startReplay(int(entry - 1))
 		return s.Run(4096)
 	}
+	if s.ui == uiTitle && s.step == core.StepAwaitTitle && (s.bgm != "" || len(s.bgmNames) == 0) {
+		return s.step, nil
+	}
 	s.enterTitle()
 	return s.step, nil
 }
@@ -361,12 +434,27 @@ func (s *Session) enterTitle() {
 	s.choices = nil
 	s.curSpeaker = ""
 	s.curText = ""
+	s.lastVoice = ""
+	s.lastVoiceRel = ""
 	s.msgVisible = false
 	s.hideMsgBox = false
+	s.musicPlayingIdx = -1
 	s.layers = defaultLayers()
 	s.stopAudioAll()
+	// Exact match with title.bin pc=504 (op 42: ogg\bgm_12.ogg).
 	if len(s.bgmNames) > 0 {
-		s.playBGM("ogg\\bgm_01.ogg")
+		titleBGM := "ogg\\bgm_12.ogg"
+		found := false
+		for _, b := range s.bgmNames {
+			if strings.EqualFold(b, titleBGM) {
+				found = true
+				break
+			}
+		}
+		if !found {
+			titleBGM = s.bgmNames[0]
+		}
+		s.playBGM(titleBGM)
 	}
 	s.step = core.StepAwaitTitle
 	s.dirty = true
@@ -382,6 +470,10 @@ func (s *Session) startNewGame() {
 	s.choices = nil
 	s.curSpeaker = ""
 	s.curText = ""
+	s.lastVoice = ""
+	s.lastVoiceRel = ""
+	s.backlog = s.backlog[:0]
+	s.messageUnread = false
 	s.msgVisible = false
 	s.hideMsgBox = false
 	s.layers = defaultLayers()
@@ -410,6 +502,10 @@ func (s *Session) startReplay(idx int) {
 	s.choices = nil
 	s.curSpeaker = ""
 	s.curText = ""
+	s.lastVoice = ""
+	s.lastVoiceRel = ""
+	s.backlog = s.backlog[:0]
+	s.messageUnread = false
 	s.msgVisible = false
 	s.hideMsgBox = false
 	s.layers = defaultLayers()
@@ -526,6 +622,7 @@ func (s *Session) storeVar(buf []byte, pc *int, v int32) {
 		s.localVars[int(idx)] = v
 	case 3:
 		s.globalVars[int(idx)] = v
+		s.globalDirty = true
 	}
 }
 
@@ -550,6 +647,7 @@ func (s *Session) execOne(f *scriptFrame, buf []byte) bool {
 		switch s.retCode {
 		case 1: // Wait for player click after text
 			s.retCode = 0
+			s.recordDialogueWait(f.Script, f.PC)
 			s.step = core.StepAwaitInput
 			s.dirty = true
 			return true
@@ -618,42 +716,41 @@ func (s *Session) execOne(f *scriptFrame, buf []byte) bool {
 		v := s.popExpr()
 		s.storeVar(buf, &f.PC, v)
 	case 15: // ADD
-		a, b := s.popExpr(), s.popExpr()
-		s.pushExpr(a + b)
-	case 16: // SUB
-		a, b := s.popExpr(), s.popExpr()
-		s.pushExpr(a - b)
+		right, left := s.popExpr(), s.popExpr()
+		s.pushExpr(left + right)
+	case 16: // SUB (push left, push right -> left - right)
+		right, left := s.popExpr(), s.popExpr()
+		s.pushExpr(left - right)
 	case 17: // MUL
-		a, b := s.popExpr(), s.popExpr()
-		s.pushExpr(a * b)
+		right, left := s.popExpr(), s.popExpr()
+		s.pushExpr(left * right)
 	case 18: // DIV
-		a, b := s.popExpr(), s.popExpr()
-		if b != 0 {
-			s.pushExpr(a / b)
+		right, left := s.popExpr(), s.popExpr()
+		if right != 0 {
+			s.pushExpr(left / right)
 		} else {
 			s.pushExpr(0)
 		}
 	case 19: // MOD
-		a, b := s.popExpr(), s.popExpr()
-		if b != 0 {
-			s.pushExpr(a % b)
+		right, left := s.popExpr(), s.popExpr()
+		if right != 0 {
+			s.pushExpr(left % right)
 		} else {
 			s.pushExpr(0)
 		}
 	case 20: // AND
-		a, b := s.popExpr(), s.popExpr()
-		s.pushExpr(a & b)
+		right, left := s.popExpr(), s.popExpr()
+		s.pushExpr(left & right)
 	case 21: // OR
-		a, b := s.popExpr(), s.popExpr()
-		s.pushExpr(a | b)
+		right, left := s.popExpr(), s.popExpr()
+		s.pushExpr(left | right)
 	case 22: // XOR
-		a, b := s.popExpr(), s.popExpr()
-		s.pushExpr(a ^ b)
+		right, left := s.popExpr(), s.popExpr()
+		s.pushExpr(left ^ right)
 	case 23: // NEG
 		s.pushExpr(-s.popExpr())
 	case 24: // NOT
 		a := s.popExpr()
-		_ = s.popExpr()
 		s.pushExpr(^a)
 	case 25: // LNOT
 		if s.popExpr() == 0 {
@@ -661,18 +758,18 @@ func (s *Session) execOne(f *scriptFrame, buf []byte) bool {
 		} else {
 			s.pushExpr(0)
 		}
-	case 26: // LT
-		a, b := s.popExpr(), s.popExpr()
-		s.pushExpr(boolInt(a < b))
-	case 27: // LE
-		a, b := s.popExpr(), s.popExpr()
-		s.pushExpr(boolInt(a <= b))
-	case 28: // GT
-		a, b := s.popExpr(), s.popExpr()
-		s.pushExpr(boolInt(a > b))
-	case 29: // GE
-		a, b := s.popExpr(), s.popExpr()
-		s.pushExpr(boolInt(a >= b))
+	case 26: // LT (left < right)
+		right, left := s.popExpr(), s.popExpr()
+		s.pushExpr(boolInt(left < right))
+	case 27: // LE (left <= right)
+		right, left := s.popExpr(), s.popExpr()
+		s.pushExpr(boolInt(left <= right))
+	case 28: // GT (left > right)
+		right, left := s.popExpr(), s.popExpr()
+		s.pushExpr(boolInt(left > right))
+	case 29: // GE (left >= right)
+		right, left := s.popExpr(), s.popExpr()
+		s.pushExpr(boolInt(left >= right))
 	case 30: // JNZ
 		target := int(readU32(buf, &f.PC))
 		if s.popExpr() != 0 {
@@ -705,8 +802,10 @@ func (s *Session) execOne(f *scriptFrame, buf []byte) bool {
 		}
 	case 38: // SET_GFLAG
 		s.globalFlags[int(readU32(buf, &f.PC))] = true
+		s.globalDirty = true
 	case 39: // CLR_GFLAG
 		delete(s.globalFlags, int(readU32(buf, &f.PC)))
+		s.globalDirty = true
 	case 40: // JMP_GFLAG
 		id := int(readU32(buf, &f.PC))
 		target := int(readU32(buf, &f.PC))
@@ -722,28 +821,38 @@ func (s *Session) execOne(f *scriptFrame, buf []byte) bool {
 	case 42: // BGM_PLAY
 		soff := readU32(buf, &f.PC)
 		s.playBGM(readASCIIStrAt(buf, soff))
-	case 43: // BGM_VOL
+	case 43: // BGM_VOL(slot, fixedVol 0..65536)
 		_ = readU32(buf, &f.PC)
-		_ = readU32(buf, &f.PC)
+		rawV := readU32(buf, &f.PC)
+		s.setBGMVolume(rawV)
 	case 44: // BGM_STOP
 		_ = readU32(buf, &f.PC)
 		s.stopBGM()
 	case 45: // BGM_STOPALL
 		// Called right after BGM_PLAY to stop previous slot; no-op since playBGM replaces active track
-	case 46, 47: // BGM_FADEIN / FADEOUT
+	case 46: // BGM_FADEOUT(slot, frames)
+		_ = readU32(buf, &f.PC)
+		_ = readU32(buf, &f.PC)
+		s.stopBGM()
+	case 47: // BGM_FADEIN(slot, frames)
 		_ = readU32(buf, &f.PC)
 		_ = readU32(buf, &f.PC)
 	case 48: // SE_PLAY_ID(ch, id)
 		ch := readU32(buf, &f.PC)
 		id := int(readU32(buf, &f.PC))
 		s.playSEByID(ch, id)
-	case 49: // SE_VOL
-		_ = readU32(buf, &f.PC)
-		_ = readU32(buf, &f.PC)
+	case 49: // SE_VOL(ch, fixedVol 0..65536)
+		ch := readU32(buf, &f.PC)
+		rawV := readU32(buf, &f.PC)
+		s.setSEVolume(ch, rawV)
 	case 50: // SE_STOP(ch)
 		ch := readU32(buf, &f.PC)
 		s.stopSE(ch)
-	case 51, 52: // SE_FADE
+	case 51: // SE_FADEOUT(ch, frames)
+		ch := readU32(buf, &f.PC)
+		_ = readU32(buf, &f.PC)
+		s.stopSE(ch)
+	case 52: // SE_FADEIN(ch, frames)
 		_ = readU32(buf, &f.PC)
 		_ = readU32(buf, &f.PC)
 	case 53: // CAM_MOVE
@@ -780,8 +889,10 @@ func (s *Session) execOne(f *scriptFrame, buf []byte) bool {
 		_ = readU32(buf, &f.PC)
 	case 79: // SET_CG_FLAG
 		s.cgFlags[int(readU32(buf, &f.PC))] = true
+		s.globalDirty = true
 	case 80: // CLR_CG_FLAG
 		delete(s.cgFlags, int(readU32(buf, &f.PC)))
+		s.globalDirty = true
 	case 81: // JMP_CG_FLAG
 		id := int(readU32(buf, &f.PC))
 		target := int(readU32(buf, &f.PC))
@@ -945,6 +1056,8 @@ func (s *Session) execOne(f *scriptFrame, buf []byte) bool {
 		soff := readU32(buf, &f.PC)
 		s.curSpeaker = ""
 		s.curText = cleanScriptText(readStrAt(buf, soff))
+		s.lastVoice = ""
+		s.lastVoiceRel = ""
 		s.msgVisible = true
 		s.hideMsgBox = false
 		s.dirty = true
@@ -953,6 +1066,8 @@ func (s *Session) execOne(f *scriptFrame, buf []byte) bool {
 		nOff := readU32(buf, &f.PC)
 		s.curText = cleanScriptText(readStrAt(buf, tOff))
 		s.curSpeaker = strings.TrimSpace(readStrAt(buf, nOff))
+		s.lastVoice = ""
+		s.lastVoiceRel = ""
 		s.msgVisible = true
 		s.hideMsgBox = false
 		s.dirty = true
@@ -973,6 +1088,7 @@ func (s *Session) execOne(f *scriptFrame, buf []byte) bool {
 		s.playVoicePath(readASCIIStrAt(buf, soff))
 	case 112: // VOICE_STOP_CH
 		_ = readU32(buf, &f.PC)
+		s.stopVoice()
 	case 113: // VOICE_PLAY_INDEX(idx)
 		idx := readU32(buf, &f.PC)
 		s.playVoiceIndex(idx)
@@ -1121,7 +1237,10 @@ func (s *Session) materializeAudio(arc *TacticsArchive, name string) string {
 	if err != nil || len(raw) == 0 {
 		return ""
 	}
-	dir := filepath.Join(s.cacheDir, "tactics_audio")
+	dir := s.cacheDir
+	if dir == "" {
+		dir = filepath.Join(s.dir, ".kizuna_cache", "audio")
+	}
 	_ = os.MkdirAll(dir, 0o755)
 	sum := md5.Sum([]byte(key))
 	ext := strings.ToLower(filepath.Ext(key))
@@ -1136,6 +1255,17 @@ func (s *Session) materializeAudio(arc *TacticsArchive, name string) string {
 	return outPath
 }
 
+func fixedVolToFloat(raw uint32) float64 {
+	v := float64(raw) / 65536.0
+	if v < 0 {
+		return 0
+	}
+	if v > 1 {
+		return 1
+	}
+	return v
+}
+
 func (s *Session) playBGM(name string) {
 	if name == "" {
 		return
@@ -1148,42 +1278,110 @@ func (s *Session) playBGM(name string) {
 		return
 	}
 	s.bgm = name
+	if s.bgmVol <= 0 || s.bgmVol > 1.0 {
+		s.bgmVol = 0.75
+	}
 	s.audioQueue = append(s.audioQueue, core.AudioEvent{
-		Kind:   0,
-		Path:   p,
-		Volume: 0.75,
-		Loop:   true,
+		Kind:    audioKindBGM,
+		Path:    p,
+		Volume:  s.effectiveBGMVol(s.bgmVol),
+		Loop:    true,
+		Channel: audioChBGM,
+		Group:   audioNoTarget,
+	})
+}
+
+func (s *Session) setBGMVolume(raw uint32) {
+	s.bgmVol = fixedVolToFloat(raw)
+	if s.bgm == "" {
+		return
+	}
+	s.audioQueue = append(s.audioQueue, core.AudioEvent{
+		Kind:    audioKindVolume,
+		Volume:  s.effectiveBGMVol(s.bgmVol),
+		Channel: audioChBGM,
+		Group:   audioNoTarget,
 	})
 }
 
 func (s *Session) stopBGM() {
 	s.bgm = ""
-	s.audioQueue = append(s.audioQueue, core.AudioEvent{Kind: 3})
+	s.audioQueue = append(s.audioQueue, core.AudioEvent{
+		Kind:    audioKindStopBGM,
+		Channel: audioChBGM,
+		Group:   audioNoTarget,
+	})
 }
 
 func (s *Session) playSEByID(ch uint32, id int) {
 	if id < 0 || id >= len(s.seTable) {
 		return
 	}
-	name := s.seTable[id]
+	s.playSEName(ch, s.seTable[id], -1, false, false)
+}
+
+func (s *Session) playSEName(ch uint32, name string, overrideVol float64, hasLoopOverride bool, loopOverride bool) {
+	if name == "" {
+		return
+	}
 	p := s.materializeAudio(s.resArc, name)
 	if p == "" {
 		return
 	}
+	baseVol := 0.85
+	if overrideVol >= 0 {
+		baseVol = overrideVol
+	} else if v, ok := s.seVols[ch]; ok {
+		baseVol = v
+	}
 	loop := strings.Contains(strings.ToLower(name), "_loop_")
+	if hasLoopOverride {
+		loop = loopOverride
+	}
+	if loop {
+		s.activeSE[ch] = savedSE{Name: name, Vol: baseVol, Loop: true}
+	} else {
+		delete(s.activeSE, ch)
+	}
 	s.audioQueue = append(s.audioQueue, core.AudioEvent{
-		Kind:    1,
+		Kind:    audioKindSE,
 		Path:    p,
-		Volume:  0.85,
+		Volume:  s.effectiveSEVol(baseVol),
 		Loop:    loop,
-		Channel: ch + 2,
+		Channel: audioChSEBase + ch,
+		Group:   audioNoTarget,
+	})
+}
+
+func (s *Session) setSEVolume(ch uint32, raw uint32) {
+	v := fixedVolToFloat(raw)
+	s.seVols[ch] = v
+	if se, ok := s.activeSE[ch]; ok {
+		se.Vol = v
+		s.activeSE[ch] = se
+	}
+	s.audioQueue = append(s.audioQueue, core.AudioEvent{
+		Kind:    audioKindVolume,
+		Volume:  s.effectiveSEVol(v),
+		Channel: audioChSEBase + ch,
+		Group:   audioNoTarget,
 	})
 }
 
 func (s *Session) stopSE(ch uint32) {
+	delete(s.activeSE, ch)
 	s.audioQueue = append(s.audioQueue, core.AudioEvent{
-		Kind:    4,
-		Channel: ch + 2,
+		Kind:    audioKindStopSE,
+		Channel: audioChSEBase + ch,
+		Group:   audioNoTarget,
+	})
+}
+
+func (s *Session) stopVoice() {
+	s.audioQueue = append(s.audioQueue, core.AudioEvent{
+		Kind:    audioKindStopVoice,
+		Channel: audioChVoice,
+		Group:   audioNoTarget,
 	})
 }
 
@@ -1208,18 +1406,62 @@ func (s *Session) playVoicePath(name string) {
 	if p == "" {
 		return
 	}
+	s.lastVoiceRel = name
 	s.lastVoice = p
 	s.audioQueue = append(s.audioQueue, core.AudioEvent{
-		Kind:    2,
+		Kind:    audioKindVoice,
 		Path:    p,
-		Volume:  1.0,
-		Channel: 1,
+		Volume:  s.effectiveVoiceVol(1.0),
+		Channel: audioChVoice,
+		Group:   audioNoTarget,
 	})
 }
 
 func (s *Session) stopAudioAll() {
 	s.bgm = ""
-	s.audioQueue = append(s.audioQueue, core.AudioEvent{Kind: 9})
+	for k := range s.activeSE {
+		delete(s.activeSE, k)
+	}
+	for k := range s.seVols {
+		delete(s.seVols, k)
+	}
+	s.audioQueue = append(s.audioQueue, core.AudioEvent{
+		Kind:    audioKindStopAll,
+		Channel: audioNoTarget,
+		Group:   audioNoTarget,
+	})
+}
+
+func (s *Session) emitHostRequest(req string) {
+	s.hostReq = req
+	s.hostReqSerial++
+}
+
+func (s *Session) recordDialogueWait(script string, pc int) {
+	if s.curText == "" && s.curSpeaker == "" {
+		s.messageUnread = false
+		return
+	}
+	key := fmt.Sprintf("%s:%d", strings.ToLower(script), pc)
+	s.messageUnread = !s.readSet[key]
+	if !s.readSet[key] {
+		s.readSet[key] = true
+		s.readDirty = true
+	}
+	entryText := s.curText
+	if s.curSpeaker != "" {
+		entryText = "【" + s.curSpeaker + "】" + s.curText
+	}
+	if n := len(s.backlog); n == 0 || s.backlog[n-1].ID != key || s.backlog[n-1].Text != entryText {
+		s.backlog = append(s.backlog, core.TextUnit{
+			ID:   key,
+			File: s.lastVoice,
+			Text: entryText,
+		})
+		if len(s.backlog) > maxBacklogEntries {
+			s.backlog = s.backlog[len(s.backlog)-maxBacklogEntries:]
+		}
+	}
 }
 
 // =========================================================================
@@ -1241,6 +1483,7 @@ func (s *Session) Advance() (core.Step, error) {
 	if s.step == core.StepAwaitChoice {
 		return s.step, nil
 	}
+	s.stopVoice()
 	s.step = core.StepContinue
 	return s.Run(4096)
 }
@@ -1260,19 +1503,21 @@ func (s *Session) Choose(index uint32) (core.Step, error) {
 
 func (s *Session) Pointer(op uint32, x int32, y int32) (core.Step, error) {
 	px, py := int(x), int(y)
-	// Hover tracking (op == 1)
-	if op == 1 {
+	// Hover / press tracking (op == ptrMove(0) or ptrPress(1))
+	if op == ptrMove || op == ptrPress {
+		s.hoverX, s.hoverY, s.hoverValid = px, py, true
 		s.updateHover(px, py)
 		return s.step, nil
 	}
-	// Right-click / cancel (op == 4)
-	if op == 4 {
+	// Right-click / cancel (op == ptrRightClick(4))
+	if op == ptrRightClick {
 		return s.handleCancel()
 	}
-	// Tap / left click (op == 2 or 3; KizunaEngine sends op == 3 on tap)
-	if op != 3 {
+	// Tap / left click (KizunaEngine sends op == ptrTap(3))
+	if op != ptrTap {
 		return s.step, nil
 	}
+	s.hoverX, s.hoverY, s.hoverValid = px, py, true
 
 	switch s.ui {
 	case uiTitle:
@@ -1307,9 +1552,7 @@ func (s *Session) handleCancel() (core.Step, error) {
 		s.ui = uiCGGrid
 		s.dirty = true
 	case uiCGGrid, uiReplay, uiMusic:
-		s.ui = uiTitle
-		s.step = core.StepAwaitTitle
-		s.dirty = true
+		s.enterTitle()
 	case uiSave, uiLoad:
 		if s.uiPrev != uiNone {
 			s.ui = s.uiPrev
@@ -1317,7 +1560,11 @@ func (s *Session) handleCancel() (core.Step, error) {
 			s.ui = uiNone
 		}
 		if s.ui == uiTitle {
-			s.step = core.StepAwaitTitle
+			if s.bgm == "" {
+				s.enterTitle()
+			} else {
+				s.step = core.StepAwaitTitle
+			}
 		}
 		s.dirty = true
 	case uiSystem:
@@ -1372,6 +1619,12 @@ func (s *Session) updateHover(px, py int) {
 			}
 		}
 		if s.hoverIdx != prev {
+			s.dirty = true
+		}
+	case uiSystem:
+		s.dirty = true
+	case uiNone:
+		if s.showMessageFrame && s.msgVisible && !s.hideMsgBox && px >= 748 && py >= 430 {
 			s.dirty = true
 		}
 	}
@@ -1443,28 +1696,43 @@ func (s *Session) handleGameplayClick(px, py int) (core.Step, error) {
 		}
 		return s.step, nil
 	}
-	// Right-side native icons on mes_chip q[4] (UIWindow.bin exact positions relative to y=406)
+	// Right-side 5 native icons on mes_chip q[4] (UIWindow.bin exact positions relative to y=406)
 	if s.showMessageFrame && s.msgVisible {
-		// Hide message box (top icon: x=763, y=441)
-		if (rect{x: 754, y: 436, w: 42, h: 26}).contains(px, py) {
+		// 1. Hide message box (id=0: x=763, y=441, 17x19)
+		if (rect{x: 754, y: 438, w: 42, h: 24}).contains(px, py) {
 			s.hideMsgBox = true
 			s.dirty = true
 			return s.step, nil
 		}
-		// Replay last voice (2nd icon: x=764, y=464)
-		if (rect{x: 754, y: 462, w: 42, h: 25}).contains(px, py) {
-			if s.lastVoice != "" {
+		// 2. Replay last voice (id=7: x=764, y=464, 28x25)
+		if (rect{x: 754, y: 462, w: 42, h: 26}).contains(px, py) {
+			if s.lastVoiceRel != "" {
+				s.playVoicePath(s.lastVoiceRel)
+			} else if s.lastVoice != "" {
 				s.audioQueue = append(s.audioQueue, core.AudioEvent{
-					Kind:    2,
+					Kind:    audioKindVoice,
 					Path:    s.lastVoice,
-					Volume:  1.0,
-					Channel: 1,
+					Volume:  s.effectiveVoiceVol(1.0),
+					Channel: audioChVoice,
+					Group:   audioNoTarget,
 				})
 			}
 			return s.step, nil
 		}
-		// Bottom icon (system menu: x=764, y=536)
-		if (rect{x: 754, y: 526, w: 42, h: 42}).contains(px, py) {
+		// 3. Auto Mode toggle (id=2: x=764, y=489, 28x24)
+		if (rect{x: 754, y: 488, w: 42, h: 24}).contains(px, py) {
+			s.emitHostRequest("auto")
+			s.dirty = true
+			return s.step, nil
+		}
+		// 4. Skip Mode toggle (id=1: x=764, y=513, 28x23)
+		if (rect{x: 754, y: 512, w: 42, h: 24}).contains(px, py) {
+			s.emitHostRequest("skip")
+			s.dirty = true
+			return s.step, nil
+		}
+		// 5. System Menu (id=3: x=764, y=536, 28x24)
+		if (rect{x: 754, y: 536, w: 42, h: 32}).contains(px, py) {
 			s.uiPrev = uiNone
 			s.ui = uiSystem
 			s.dirty = true
@@ -1516,42 +1784,6 @@ func (s *Session) handleSlotClick(px, py int) (core.Step, error) {
 	return s.step, nil
 }
 
-func (s *Session) handleSystemClick(px, py int) (core.Step, error) {
-	btns := []struct {
-		key string
-		r   rect
-	}{
-		{"save", rect{x: 260, y: 140, w: 280, h: 52}},
-		{"load", rect{x: 260, y: 208, w: 280, h: 52}},
-		{"title", rect{x: 260, y: 276, w: 280, h: 52}},
-		{"resume", rect{x: 260, y: 344, w: 280, h: 52}},
-	}
-	for _, b := range btns {
-		if !b.r.contains(px, py) {
-			continue
-		}
-		switch b.key {
-		case "save":
-			if !s.inReplay {
-				s.uiPrev = uiSystem
-				s.ui = uiSave
-				s.dirty = true
-			}
-		case "load":
-			s.uiPrev = uiSystem
-			s.ui = uiLoad
-			s.dirty = true
-		case "title":
-			s.enterTitle()
-		case "resume":
-			s.ui = uiNone
-			s.dirty = true
-		}
-		return s.step, nil
-	}
-	return s.step, nil
-}
-
 func (s *Session) handleCGGridClick(px, py int) (core.Step, error) {
 	const perPage = 20 // Native CGModeMenu.bin: 5 cols x 4 rows (4 pages = 74 groups)
 	maxPage := (len(s.cgGroups) + perPage - 1) / perPage
@@ -1574,9 +1806,7 @@ func (s *Session) handleCGGridClick(px, py int) (core.Step, error) {
 		return s.step, nil
 	}
 	if (rect{x: 308, y: 564, w: 164, h: 36}).contains(px, py) {
-		s.ui = uiTitle
-		s.step = core.StepAwaitTitle
-		s.dirty = true
+		s.enterTitle()
 		return s.step, nil
 	}
 	for i := 0; i < perPage; i++ {
@@ -1634,9 +1864,7 @@ func (s *Session) handleReplayClick(px, py int) (core.Step, error) {
 		return s.step, nil
 	}
 	if (rect{x: 308, y: 564, w: 164, h: 36}).contains(px, py) {
-		s.ui = uiTitle
-		s.step = core.StepAwaitTitle
-		s.dirty = true
+		s.enterTitle()
 		return s.step, nil
 	}
 	for i := 0; i < perPage; i++ {
@@ -1658,9 +1886,7 @@ func (s *Session) handleReplayClick(px, py int) (core.Step, error) {
 func (s *Session) handleMusicClick(px, py int) (core.Step, error) {
 	// Native MusicMenu.bin buttons: 戻る(318,576,143x24), 停止(54,468,107x70), 12 tracks(534,42+i*44,189x41)
 	if (rect{x: 310, y: 564, w: 160, h: 36}).contains(px, py) {
-		s.ui = uiTitle
-		s.step = core.StepAwaitTitle
-		s.dirty = true
+		s.enterTitle()
 		return s.step, nil
 	}
 	if (rect{x: 54, y: 468, w: 107, h: 70}).contains(px, py) {
@@ -1691,7 +1917,16 @@ func (s *Session) PressKey(code uint32) (core.Step, error) {
 	return s.step, nil
 }
 
-func (s *Session) Wheel(_ int32) (core.Step, error) {
+func (s *Session) Wheel(delta int32) (core.Step, error) {
+	if s.ui == uiNone {
+		if delta > 0 {
+			s.emitHostRequest("backlog")
+			return s.step, nil
+		}
+		if delta < 0 {
+			return s.Advance()
+		}
+	}
 	return s.step, nil
 }
 
@@ -1987,14 +2222,78 @@ func (s *Session) renderTitle() {
 	}
 }
 
+func blitScaledAlpha(dst *image.RGBA, src *image.RGBA, dx, dy, dw, dh int, alpha uint8) {
+	if src == nil || alpha == 0 || dw <= 0 || dh <= 0 {
+		return
+	}
+	sb := src.Bounds()
+	sw, sh := sb.Dx(), sb.Dy()
+	if sw <= 0 || sh <= 0 {
+		return
+	}
+	if dw == sw && dh == sh {
+		blitAlpha(dst, src, sb, dx, dy, alpha)
+		return
+	}
+	db := dst.Bounds()
+	y0 := maxInt(0, db.Min.Y-dy)
+	y1 := minInt(dh, db.Max.Y-dy)
+	x0 := maxInt(0, db.Min.X-dx)
+	x1 := minInt(dw, db.Max.X-dx)
+	for y := y0; y < y1; y++ {
+		sy := sb.Min.Y + y*sh/dh
+		ty := dy + y
+		for x := x0; x < x1; x++ {
+			sx := sb.Min.X + x*sw/dw
+			si := sy*src.Stride + sx*4
+			sa := (uint32(src.Pix[si+3]) * uint32(alpha)) / 255
+			if sa == 0 {
+				continue
+			}
+			di := ty*dst.Stride + (dx+x)*4
+			if sa == 255 {
+				dst.Pix[di+0] = src.Pix[si+0]
+				dst.Pix[di+1] = src.Pix[si+1]
+				dst.Pix[di+2] = src.Pix[si+2]
+				dst.Pix[di+3] = 255
+				continue
+			}
+			inv := 255 - sa
+			dst.Pix[di+0] = uint8((uint32(src.Pix[si+0])*sa + uint32(dst.Pix[di+0])*inv) / 255)
+			dst.Pix[di+1] = uint8((uint32(src.Pix[si+1])*sa + uint32(dst.Pix[di+1])*inv) / 255)
+			dst.Pix[di+2] = uint8((uint32(src.Pix[si+2])*sa + uint32(dst.Pix[di+2])*inv) / 255)
+			dst.Pix[di+3] = 255
+		}
+	}
+}
+
 func (s *Session) renderGameplay() {
-	// 1. Background / CG layer 0
+	// 1. Background / CG layer 0 (respects layer 0 X/Y pan and ScaleX/ScaleY zoom)
 	if s.layers[0].Image != "" {
 		if bg := s.loadImage(s.layers[0].Image); bg != nil {
 			b := bg.Bounds()
-			dx := (screenWidth - b.Dx()) / 2
-			dy := (screenHeight - b.Dy()) / 2
-			blitAlpha(s.frame, bg, b, dx, dy, 255)
+			sx := s.layers[0].ScaleX
+			sy := s.layers[0].ScaleY
+			if sx <= 0 {
+				sx = 1
+			}
+			if sy <= 0 {
+				sy = 1
+			}
+			dw := int(math.Round(float64(b.Dx()) * float64(sx)))
+			dh := int(math.Round(float64(b.Dy()) * float64(sy)))
+			cx := s.layers[0].X
+			cy := s.layers[0].Y
+			if cx == 0 && cy == 0 {
+				cx, cy = float32(screenWidth)/2, float32(screenHeight)/2
+			}
+			dx := int(math.Round(float64(cx) - float64(dw)/2.0))
+			dy := int(math.Round(float64(cy) - float64(dh)/2.0))
+			alpha := s.layers[0].A
+			if alpha == 0 {
+				alpha = 255
+			}
+			blitScaledAlpha(s.frame, bg, dx, dy, dw, dh, alpha)
 		}
 	}
 
@@ -2020,9 +2319,19 @@ func (s *Session) renderGameplay() {
 			continue
 		}
 		b := img.Bounds()
-		px := int(l.X - reg.PivotX)
-		py := int(l.Y - reg.PivotY)
-		blitAlpha(s.frame, img, b, px, py, l.A)
+		sx := l.ScaleX
+		sy := l.ScaleY
+		if sx <= 0 {
+			sx = 1
+		}
+		if sy <= 0 {
+			sy = 1
+		}
+		dw := int(math.Round(float64(b.Dx()) * float64(sx)))
+		dh := int(math.Round(float64(b.Dy()) * float64(sy)))
+		px := int(math.Round(float64(l.X) - float64(reg.PivotX)*float64(sx)))
+		py := int(math.Round(float64(l.Y) - float64(reg.PivotY)*float64(sy)))
+		blitScaledAlpha(s.frame, img, px, py, dw, dh, l.A)
 	}
 
 	// 3. Fullscreen fade overlays (layers 2, 12, 19)
@@ -2049,14 +2358,35 @@ func (s *Session) renderGameplay() {
 
 	// 5. Native message frame (BeginNovel.bin y=406, UIWindow.bin + mes_chip.mesh q[3] & q[4])
 	if s.showMessageFrame && s.msgVisible && !s.hideMsgBox && (s.curText != "" || s.curSpeaker != "") {
-		// Native translucent dark interior strictly inside the dialogue box border (x=40..752, y=445..573).
-		// Note: speaker plate (x=40..168, y=410..438) already has its native translucent dark fill baked into mes_chip.dds!
-		fillRectAlpha(s.frame, rect{40, 445, 712, 128}, color.RGBA{23, 16, 22, 178})
+		// Translucent dark interior strictly inside the dialogue box border, driven by userCfg.MsgOpacity (0..10).
+		boxAlpha := uint8(clampInt(s.userCfg.MsgOpacity*255/10, 0, 255))
+		fillRectAlpha(s.frame, rect{40, 445, 712, 128}, color.RGBA{23, 16, 22, boxAlpha})
 		if chip := s.loadImage("dds\\mes_chip.dds"); chip != nil {
 			// q[3]: 512x184 at (0, 406) -> left frame + ornate speaker nameplate
 			blitAlpha(s.frame, chip, image.Rect(0, 24, 512, 208), 0, 406, 255)
 			// q[4]: 288x184 at (512, 406) -> right frame + 5 native side icons
 			blitAlpha(s.frame, chip, image.Rect(0, 208, 288, 392), 512, 406, 255)
+
+			// Active / hover highlights for the 5 native UIWindow.bin right-side icons
+			if s.isHoveredRect(rect{754, 438, 42, 24}) {
+				blitAlpha(s.frame, chip, image.Rect(305, 208, 322, 227), 763, 441, 255) // × Hide hover
+			}
+			if s.isHoveredRect(rect{754, 462, 42, 26}) {
+				blitAlpha(s.frame, chip, image.Rect(367, 208, 395, 233), 764, 464, 255) // ♪ Voice hover
+			}
+			if s.autoMode {
+				blitAlpha(s.frame, chip, image.Rect(56, 0, 84, 24), 764, 489, 255) // ▶ Auto active
+			} else if s.isHoveredRect(rect{754, 488, 42, 24}) {
+				blitAlpha(s.frame, chip, image.Rect(28, 0, 56, 24), 764, 489, 255) // ▶ Auto hover
+			}
+			if s.skipMode {
+				blitAlpha(s.frame, chip, image.Rect(56, 392, 84, 415), 764, 513, 255) // ▶| Skip active
+			} else if s.isHoveredRect(rect{754, 512, 42, 24}) {
+				blitAlpha(s.frame, chip, image.Rect(28, 392, 56, 415), 764, 513, 255) // ▶| Skip hover
+			}
+			if s.isHoveredRect(rect{754, 536, 42, 32}) {
+				blitAlpha(s.frame, chip, image.Rect(451, 208, 479, 232), 764, 536, 255) // ■ System hover
+			}
 		}
 		if s.curSpeaker != "" {
 			// Center speaker cleanly inside the exact native speaker interior (x=40..168, y=410..438)
@@ -2155,18 +2485,6 @@ func (s *Session) renderSlots() {
 		blitAlpha(s.frame, chip, image.Rect(0, 48, 114, 72), 129, 576, 255)    // q[7] 次ページ
 		blitAlpha(s.frame, chip, image.Rect(0, 24, 144, 48), 317, 576, 255)    // q[4] 戻る
 	}
-}
-
-func (s *Session) renderSystem() {
-	if bg := s.loadImage("png\\sys_back.png"); bg != nil {
-		blitAlpha(s.frame, bg, bg.Bounds(), 0, 0, 255)
-	}
-	fillRectAlpha(s.frame, rect{210, 96, 380, 340}, color.RGBA{14, 14, 24, 210})
-	drawBorder(s.frame, rect{210, 96, 380, 340}, color.RGBA{150, 155, 180, 230})
-	s.drawPillButton(rect{260, 140, 280, 52}, "保存进度 (SAVE)")
-	s.drawPillButton(rect{260, 208, 280, 52}, "读取进度 (LOAD)")
-	s.drawPillButton(rect{260, 276, 280, 52}, "返回标题画面")
-	s.drawPillButton(rect{260, 344, 280, 52}, "继续游戏")
 }
 
 func (s *Session) renderCGGrid() {
@@ -2311,12 +2629,6 @@ func (s *Session) addCenteredText(text string, r rect, size int32, clr uint32, b
 	})
 }
 
-func (s *Session) drawPillButton(r rect, label string) {
-	fillRectAlpha(s.frame, r, color.RGBA{34, 32, 48, 225})
-	drawBorder(s.frame, r, color.RGBA{185, 180, 205, 240})
-	s.addCenteredText(label, r, 20, 0xFFFFFFFF, false)
-}
-
 func choiceRects(count int) []rect {
 	out := make([]rect, count)
 	totalH := count*58 - 10
@@ -2363,11 +2675,128 @@ func wrapText(text string, maxUnits int) []string {
 }
 
 // =========================================================================
-// Save / Load (persisted inside <gameDir>/savedata/)
+// Save / Load & Global / Read Persistence (<gameDir>/savedata/)
 // =========================================================================
+
+func (s *Session) readSetPath() string {
+	if s.dir == "" {
+		return ""
+	}
+	return filepath.Join(s.dir, "savedata", "tactics_read.json")
+}
+
+func (s *Session) loadReadSet() {
+	s.readSet = make(map[string]bool)
+	s.readDirty = false
+	p := s.readSetPath()
+	if p == "" {
+		return
+	}
+	raw, err := os.ReadFile(p)
+	if err != nil {
+		return
+	}
+	var keys []string
+	if json.Unmarshal(raw, &keys) == nil {
+		for _, k := range keys {
+			s.readSet[k] = true
+		}
+	}
+}
+
+func (s *Session) flushReadSet() {
+	if !s.readDirty {
+		return
+	}
+	p := s.readSetPath()
+	if p == "" {
+		return
+	}
+	if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+		return
+	}
+	keys := make([]string, 0, len(s.readSet))
+	for k := range s.readSet {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	if raw, err := json.Marshal(keys); err == nil {
+		_ = os.WriteFile(p, raw, 0o644)
+		s.readDirty = false
+	}
+}
+
+func (s *Session) globalStatePath() string {
+	if s.dir == "" {
+		return ""
+	}
+	return filepath.Join(s.dir, "savedata", "tactics_global.json")
+}
+
+func (s *Session) loadGlobalState() {
+	p := s.globalStatePath()
+	if p == "" {
+		return
+	}
+	raw, err := os.ReadFile(p)
+	if err != nil {
+		return
+	}
+	var gp globalPersist
+	if json.Unmarshal(raw, &gp) != nil {
+		return
+	}
+	if gp.GlobalFlags != nil {
+		s.globalFlags = gp.GlobalFlags
+	}
+	if gp.GlobalVars != nil {
+		s.globalVars = gp.GlobalVars
+	}
+	if gp.CGFlags != nil {
+		s.cgFlags = gp.CGFlags
+	}
+	s.globalDirty = false
+}
+
+func (s *Session) flushGlobalState() {
+	if !s.globalDirty {
+		return
+	}
+	p := s.globalStatePath()
+	if p == "" {
+		return
+	}
+	if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+		return
+	}
+	gp := globalPersist{
+		GlobalFlags: s.globalFlags,
+		GlobalVars:  s.globalVars,
+		CGFlags:     s.cgFlags,
+	}
+	if raw, err := json.MarshalIndent(gp, "", "  "); err == nil {
+		_ = os.WriteFile(p, raw, 0o644)
+		s.globalDirty = false
+	}
+}
 
 func (s *Session) savePath(slot uint32) string {
 	return filepath.Join(s.dir, "savedata", fmt.Sprintf("tactics_slot_%02d.json", slot))
+}
+
+func formatChapterTitle(frames []scriptFrame) string {
+	if len(frames) == 0 {
+		return ""
+	}
+	script := filepath.Base(strings.ReplaceAll(frames[len(frames)-1].Script, "\\", "/"))
+	stem := strings.TrimSuffix(script, filepath.Ext(script))
+	if strings.HasPrefix(stem, "Rec_") {
+		return "回想 " + strings.TrimPrefix(stem, "Rec_")
+	}
+	if stem != "" {
+		return "本篇 " + stem
+	}
+	return script
 }
 
 func (s *Session) Slots() []core.Slot {
@@ -2383,7 +2812,11 @@ func (s *Session) Slots() []core.Slot {
 			out[i].Exists = true
 			out[i].SavedAt = sd.SavedAt
 			out[i].Summary = sd.Summary
-			out[i].Title = sd.Summary
+			title := strings.TrimSpace(sd.Chapter)
+			if title == "" {
+				title = formatChapterTitle(sd.Frames)
+			}
+			out[i].Title = title
 		}
 	}
 	return out
@@ -2397,33 +2830,63 @@ func (s *Session) Save(slot uint32, title string) error {
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return err
 	}
-	summary := title
+	chapter := formatChapterTitle(s.frames)
+	// Ignore Flutter's generic default placeholder "存档" so real dialogue summary is preserved.
+	cleanTitle := strings.TrimSpace(title)
+	if cleanTitle == "存档" {
+		cleanTitle = ""
+	}
+	summary := cleanTitle
 	if summary == "" {
-		summary = s.curText
-		if summary == "" {
-			summary = s.frames[len(s.frames)-1].Script
+		if s.curSpeaker != "" && s.curText != "" {
+			summary = s.curSpeaker + "：" + s.curText
+		} else if s.curText != "" {
+			summary = s.curText
+		} else {
+			summary = chapter
 		}
 	}
+	activeSECopy := make(map[uint32]savedSE, len(s.activeSE))
+	for k, v := range s.activeSE {
+		activeSECopy[k] = v
+	}
+	framesCopy := make([]scriptFrame, len(s.frames))
+	for i, fr := range s.frames {
+		cp := scriptFrame{Script: fr.Script, PC: fr.PC}
+		if len(fr.CallSt) > 0 {
+			cp.CallSt = append([]int(nil), fr.CallSt...)
+		}
+		framesCopy[i] = cp
+	}
 	sd := saveData{
-		SavedAt:     time.Now().Format("01/02 15:04"),
-		Summary:     summary,
-		Frames:      s.frames,
-		LocalFlags:  s.localFlags,
-		LocalVars:   s.localVars,
-		Layers:      s.layers,
-		VoicePrefix: s.voicePrefix,
-		VoiceExt:    s.voiceExt,
-		Bgm:         s.bgm,
-		LastVoice:   s.lastVoice,
-		Speaker:     s.curSpeaker,
-		Text:        s.curText,
-		MsgVisible:  s.msgVisible,
-		Choices:     s.choices,
+		SavedAt:      time.Now().Format("01/02 15:04"),
+		Chapter:      chapter,
+		Summary:      summary,
+		Frames:       framesCopy,
+		LocalFlags:   s.localFlags,
+		LocalVars:    s.localVars,
+		GlobalFlags:  s.globalFlags,
+		GlobalVars:   s.globalVars,
+		CGFlags:      s.cgFlags,
+		Layers:       s.layers,
+		VoicePrefix:  s.voicePrefix,
+		VoiceExt:     s.voiceExt,
+		Bgm:          s.bgm,
+		BgmVol:       s.bgmVol,
+		LastVoice:    s.lastVoice,
+		LastVoiceRel: s.lastVoiceRel,
+		ActiveSE:     activeSECopy,
+		Speaker:      s.curSpeaker,
+		Text:         s.curText,
+		MsgVisible:   s.msgVisible,
+		Choices:      s.choices,
 	}
 	raw, err := json.MarshalIndent(sd, "", "  ")
 	if err != nil {
 		return err
 	}
+	s.flushReadSet()
+	s.flushGlobalState()
 	return os.WriteFile(s.savePath(slot), raw, 0o644)
 }
 
@@ -2450,18 +2913,55 @@ func (s *Session) Load(slot uint32) (core.Step, error) {
 	} else {
 		s.localVars = make(map[int]int32)
 	}
+	for k, v := range sd.GlobalFlags {
+		s.globalFlags[k] = v
+	}
+	for k, v := range sd.GlobalVars {
+		s.globalVars[k] = v
+	}
+	for k, v := range sd.CGFlags {
+		s.cgFlags[k] = v
+	}
 	s.layers = sd.Layers
 	s.voicePrefix = sd.VoicePrefix
 	s.voiceExt = sd.VoiceExt
 	s.lastVoice = sd.LastVoice
+	s.lastVoiceRel = sd.LastVoiceRel
 	s.curSpeaker = sd.Speaker
 	s.curText = sd.Text
 	s.msgVisible = sd.MsgVisible
 	s.hideMsgBox = false
 	s.choices = sd.Choices
 	s.stopAudioAll()
+	if sd.BgmVol > 0 && sd.BgmVol <= 1.0 {
+		s.bgmVol = sd.BgmVol
+	} else {
+		s.bgmVol = 0.75
+	}
 	if sd.Bgm != "" {
 		s.playBGM(sd.Bgm)
+	}
+	if len(sd.ActiveSE) > 0 {
+		chs := make([]uint32, 0, len(sd.ActiveSE))
+		for ch := range sd.ActiveSE {
+			chs = append(chs, ch)
+		}
+		sort.Slice(chs, func(i, j int) bool { return chs[i] < chs[j] })
+		for _, ch := range chs {
+			se := sd.ActiveSE[ch]
+			s.playSEName(ch, se.Name, se.Vol, true, se.Loop)
+		}
+	}
+	if sd.LastVoiceRel != "" {
+		s.playVoicePath(sd.LastVoiceRel)
+	} else if sd.LastVoice != "" && core.FileExists(sd.LastVoice) {
+		s.audioQueue = append(s.audioQueue, core.AudioEvent{
+			Kind:    audioKindVoice,
+			Path:    sd.LastVoice,
+			Volume:  s.effectiveVoiceVol(1.0),
+			Channel: audioChVoice,
+			Group:   audioNoTarget,
+		})
 	}
 	if len(s.choices) > 0 {
 		s.step = core.StepAwaitChoice
@@ -2563,19 +3063,37 @@ func (s *Session) State() core.State {
 		ReplayActive:         s.inReplay,
 		HostRequest:          s.hostReq,
 		HostRequestSerial:    s.hostReqSerial,
+		MessageUnread:        s.messageUnread,
+		CeaseSkip:            true,
+		SkipUnread:           s.userCfg.SkipAll,
+		AutoWait:             s.autoWaitValue(),
 	}
 }
 
 func (s *Session) CurrentStep() core.Step   { return s.step }
 func (s *Session) TextRuns() []core.TextRun { return s.textRuns }
 func (s *Session) SetOption(key uint32, value bool) {
-	if key == 0 {
+	switch key {
+	case optShowMessageFrame:
 		s.showMessageFrame = value
+		s.dirty = true
+	case optSkipOverlay:
+		s.skipMode = value
+		s.dirty = true
+	case optAutoMode:
+		s.autoMode = value
 		s.dirty = true
 	}
 }
-func (s *Session) TextList() []core.TextUnit { return nil }
-func (s *Session) LastError() string         { return s.lastErr }
+func (s *Session) TextList() []core.TextUnit {
+	if len(s.backlog) == 0 {
+		return nil
+	}
+	out := make([]core.TextUnit, len(s.backlog))
+	copy(out, s.backlog)
+	return out
+}
+func (s *Session) LastError() string { return s.lastErr }
 
 func (s *Session) CgGroups() []core.CgGroup {
 	out := make([]core.CgGroup, len(s.cgGroups))

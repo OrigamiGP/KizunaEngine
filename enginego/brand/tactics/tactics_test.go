@@ -2,6 +2,8 @@ package tactics
 
 import (
 	"encoding/binary"
+	"os"
+	"path/filepath"
 	"testing"
 	"unsafe"
 
@@ -67,5 +69,275 @@ func TestComposeWritesBGRAAndSkinTonePreserved(t *testing.T) {
 	}
 	if buf[0] != 0xF8 || buf[1] != 0xC8 || buf[2] != 0xA8 || buf[3] != 0xFF {
 		t.Fatalf("color channel corrupted: got %x %x %x %x", buf[0], buf[1], buf[2], buf[3])
+	}
+}
+
+func TestAudioProtocolConstantsAndStopSE(t *testing.T) {
+	s := New()
+	s.stopSE(3)
+	evs := s.Audio()
+	if len(evs) != 1 {
+		t.Fatalf("expected 1 audio event, got %d", len(evs))
+	}
+	if evs[0].Kind != audioKindStopSE {
+		t.Fatalf("stopSE emitted Kind=%d, want %d (stopSE)", evs[0].Kind, audioKindStopSE)
+	}
+	if evs[0].Channel != audioChSEBase+3 || evs[0].Group != audioNoTarget {
+		t.Fatalf("unexpected stopSE routing: ch=%d group=0x%x", evs[0].Channel, evs[0].Group)
+	}
+
+	// Advance must emit stopVoice so voices do not overlap across clicks
+	s.ui = uiNone
+	s.step = core.StepAwaitInput
+	s.frames = nil
+	_, _ = s.Advance()
+	evs = s.Audio()
+	if len(evs) == 0 || evs[0].Kind != audioKindStopVoice || evs[0].Channel != audioChVoice {
+		t.Fatalf("Advance did not emit stopVoice: %+v", evs)
+	}
+}
+
+func TestEnterTitleUsesBGM12AndStartDoesNotDoubleEmit(t *testing.T) {
+	tmp := t.TempDir()
+	oggDir := filepath.Join(tmp, "ogg")
+	if err := os.MkdirAll(oggDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for _, fn := range []string{"bgm_01.ogg", "bgm_12.ogg"} {
+		if err := os.WriteFile(filepath.Join(oggDir, fn), []byte("OggS"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	s := New()
+	s.dir = tmp
+	s.bgmNames = []string{"ogg\\bgm_01.ogg", "ogg\\bgm_12.ogg"}
+	s.enterTitle()
+	if s.bgm != "ogg\\bgm_12.ogg" {
+		t.Fatalf("title BGM = %q, want ogg\\bgm_12.ogg", s.bgm)
+	}
+	evs := s.Audio()
+	if len(evs) != 2 || evs[0].Kind != audioKindStopAll || evs[1].Kind != audioKindBGM {
+		t.Fatalf("unexpected enterTitle audio events: %+v", evs)
+	}
+	// Start(0) when already on title must not double-emit stopAll+BGM
+	_, _ = s.Start(0)
+	if extra := s.Audio(); len(extra) != 0 {
+		t.Fatalf("Start(0) emitted duplicate audio events: %+v", extra)
+	}
+}
+
+func TestVMStackOperandOrder(t *testing.T) {
+	writeWords := func(words ...uint32) []byte {
+		b := make([]byte, len(words)*4)
+		for i, w := range words {
+			binary.LittleEndian.PutUint32(b[i*4:], w)
+		}
+		return b
+	}
+	// PUSH 10, PUSH 3, SUB -> 10 - 3 = 7
+	s := New()
+	f := &scriptFrame{Script: "test.bin", PC: 0}
+	buf := writeWords(
+		13, 0, 10, // PUSH imm 10
+		13, 0, 3, // PUSH imm 3
+		16, // SUB -> 10 - 3 = 7
+	)
+	for f.PC < len(buf) {
+		s.execOne(f, buf)
+	}
+	if got := s.popExpr(); got != 7 {
+		t.Fatalf("10 - 3 = %d, want 7", got)
+	}
+
+	// PUSH 2, PUSH 5, LT -> 2 < 5 == 1
+	f.PC = 0
+	buf = writeWords(13, 0, 2, 13, 0, 5, 26)
+	for f.PC < len(buf) {
+		s.execOne(f, buf)
+	}
+	if got := s.popExpr(); got != 1 {
+		t.Fatalf("2 < 5 = %d, want 1", got)
+	}
+
+	// PUSH 2, PUSH 5, GT -> 2 > 5 == 0
+	f.PC = 0
+	buf = writeWords(13, 0, 2, 13, 0, 5, 28)
+	for f.PC < len(buf) {
+		s.execOne(f, buf)
+	}
+	if got := s.popExpr(); got != 0 {
+		t.Fatalf("2 > 5 = %d, want 0", got)
+	}
+}
+
+func TestSystemMenuSlidersTogglesAndReplayReturn(t *testing.T) {
+	tmp := t.TempDir()
+	s := New()
+	s.dir = tmp
+	s.ui = uiSystem
+	s.bgm = "ogg\\bgm_12.ogg"
+
+	// Click BGM slider at 5 segments (origin x=78, y=125 -> x=78+5*19-10 = 163)
+	_, _ = s.Pointer(ptrTap, 163, 125)
+	if s.userCfg.BGMLevel != 5 {
+		t.Fatalf("BGMLevel = %d, want 5", s.userCfg.BGMLevel)
+	}
+	evs := s.Audio()
+	if len(evs) != 1 || evs[0].Kind != audioKindVolume || evs[0].Channel != audioChBGM {
+		t.Fatalf("expected live BGM volume event, got %+v", evs)
+	}
+
+	// Toggle SkipAll -> true
+	_, _ = s.Pointer(ptrTap, 600, 245)
+	if !s.userCfg.SkipAll || !s.State().SkipUnread {
+		t.Fatalf("expected SkipAll=true and State.SkipUnread=true")
+	}
+
+	// Reload config into a fresh session to verify persistence
+	s2 := New()
+	s2.dir = tmp
+	s2.loadUserConfig()
+	if s2.userCfg.BGMLevel != 5 || !s2.userCfg.SkipAll {
+		t.Fatalf("persisted config mismatch: %+v", s2.userCfg)
+	}
+
+	// In replay mode, clicking bottom-left (8..243, 576) returns to uiReplay (RecSystemMenu.bin)
+	s.inReplay = true
+	s.ui = uiSystem
+	_, _ = s.Pointer(ptrTap, 100, 580)
+	if s.ui != uiReplay || s.inReplay {
+		t.Fatalf("expected return to uiReplay, got ui=%v inReplay=%v", s.ui, s.inReplay)
+	}
+}
+
+func TestUIWindowFiveRightSideIconsAndBacklog(t *testing.T) {
+	s := New()
+	s.ui = uiNone
+	s.msgVisible = true
+	s.showMessageFrame = true
+	s.curSpeaker = "巫女"
+	s.curText = "测试对白"
+	s.recordDialogueWait("a_001.bin", 120)
+
+	if !s.State().MessageUnread {
+		t.Fatal("first time viewing line should set MessageUnread=true")
+	}
+	s.recordDialogueWait("a_001.bin", 120)
+	if s.State().MessageUnread {
+		t.Fatal("second time viewing same line should set MessageUnread=false")
+	}
+	list := s.TextList()
+	if len(list) != 1 || list[0].Text != "【巫女】测试对白" {
+		t.Fatalf("unexpected backlog: %+v", list)
+	}
+
+	// Hover move (ptrMove=0) updates hover coordinates
+	_, _ = s.Pointer(ptrMove, 770, 500)
+	if !s.hoverValid || s.hoverX != 770 || s.hoverY != 500 {
+		t.Fatalf("ptrMove hover not tracked")
+	}
+
+	// Auto button (764, 489)
+	_, _ = s.Pointer(ptrTap, 772, 495)
+	if s.State().HostRequest != "auto" {
+		t.Fatalf("Auto icon HostRequest = %q, want auto", s.State().HostRequest)
+	}
+	// Skip button (764, 513)
+	_, _ = s.Pointer(ptrTap, 772, 520)
+	if s.State().HostRequest != "skip" {
+		t.Fatalf("Skip icon HostRequest = %q, want skip", s.State().HostRequest)
+	}
+	// Wheel up -> backlog
+	_, _ = s.Wheel(1)
+	if s.State().HostRequest != "backlog" {
+		t.Fatalf("Wheel(+1) HostRequest = %q, want backlog", s.State().HostRequest)
+	}
+	// Hide button (763, 441)
+	_, _ = s.Pointer(ptrTap, 770, 448)
+	if !s.hideMsgBox {
+		t.Fatal("Hide icon did not hide message box")
+	}
+	// Clicking while hidden restores message box
+	_, _ = s.Pointer(ptrTap, 400, 300)
+	if s.hideMsgBox {
+		t.Fatal("Tap while hidden did not restore message box")
+	}
+	// System menu button (764, 536)
+	_, _ = s.Pointer(ptrTap, 772, 545)
+	if s.ui != uiSystem {
+		t.Fatalf("System icon did not open uiSystem: ui=%v", s.ui)
+	}
+}
+
+func TestSaveLoadFullStateAndNoDuplicateTitleSummary(t *testing.T) {
+	tmp := t.TempDir()
+	oggDir := filepath.Join(tmp, "ogg")
+	if err := os.MkdirAll(oggDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for _, fn := range []string{"bgm_03.ogg", "se_loop_rain.ogg", "v001.ogg"} {
+		if err := os.WriteFile(filepath.Join(oggDir, fn), []byte("OggS"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	s := New()
+	s.dir = tmp
+	s.frames = []scriptFrame{{Script: "a_001.bin", PC: 512}}
+	s.curSpeaker = "咲夜"
+	s.curText = "雨声还在继续。"
+	s.msgVisible = true
+	s.globalFlags[7] = true
+	s.globalVars[3] = 42
+	s.cgFlags[11] = true
+	s.globalDirty = true
+	s.bgm = "ogg\\bgm_03.ogg"
+	s.bgmVol = 0.6
+	s.lastVoiceRel = "ogg\\v001.ogg"
+	s.activeSE[2] = savedSE{Name: "ogg\\se_loop_rain.ogg", Vol: 0.5, Loop: true}
+
+	// Pass Flutter's generic "存档" placeholder; must be ignored so real summary is saved
+	if err := s.Save(0, "存档"); err != nil {
+		t.Fatalf("Save failed: %v", err)
+	}
+	slots := s.Slots()
+	if !slots[0].Exists {
+		t.Fatal("slot 0 should exist")
+	}
+	if slots[0].Title != "本篇 a_001" {
+		t.Fatalf("slot Title = %q, want 本篇 a_001", slots[0].Title)
+	}
+	if slots[0].Summary != "咲夜：雨声还在继续。" {
+		t.Fatalf("slot Summary = %q, want 咲夜：雨声还在继续。", slots[0].Summary)
+	}
+	if slots[0].Title == slots[0].Summary {
+		t.Fatal("slot Title and Summary must not be identical duplicates")
+	}
+
+	// Load into a fresh session and verify BGM + ActiveSE + Voice + Globals restored
+	s2 := New()
+	s2.dir = tmp
+	if _, err := s2.Load(0); err != nil {
+		t.Fatalf("Load failed: %v", err)
+	}
+	if !s2.globalFlags[7] || s2.globalVars[3] != 42 || !s2.cgFlags[11] {
+		t.Fatalf("globals not restored: flags=%v vars=%v cg=%v", s2.globalFlags, s2.globalVars, s2.cgFlags)
+	}
+	evs := s2.Audio()
+	var sawBGM, sawSE, sawVoice bool
+	for _, ev := range evs {
+		switch ev.Kind {
+		case audioKindBGM:
+			sawBGM = true
+		case audioKindSE:
+			if ev.Channel == audioChSEBase+2 && ev.Loop {
+				sawSE = true
+			}
+		case audioKindVoice:
+			sawVoice = true
+		}
+	}
+	if !sawBGM || !sawSE || !sawVoice {
+		t.Fatalf("Load did not restore all audio streams: bgm=%v se=%v voice=%v evs=%+v", sawBGM, sawSE, sawVoice, evs)
 	}
 }

@@ -52,11 +52,22 @@ class TyranoActivity : Activity() {
         private const val BRIDGE_SCRIPT_PATH = "/__kizuna_bridge.js"
         private const val KIZUNA_FONT_PATH = "/__kizuna_font.ttf"
         private const val KIZUNA_FONT_ASSET = "flutter_assets/assets/fonts/KizunaVN.ttf"
-        private const val KIZUNA_FONT_STYLE = "<style>@font-face{font-family:'KizunaVN';src:url('/__kizuna_font.ttf') format('truetype');font-display:swap;}body,.tyrano_base,.message_inner,.message_outer,.chara_name_area,.glink_button,.button_menu,.menu_item,.log_body,.save_list_item_text{font-family:'KizunaVN',sans-serif !important;}</style>\n"
+        private const val KIZUNA_FONT_STYLE = "<style>@font-face{font-family:'KizunaVN';src:url('/__kizuna_font.ttf') format('truetype');font-display:swap;}body,.tyrano_base,.message_inner,.message_inner *,.message_outer,.chara_name_area,.chara_name_area *,.glink_button,.glink_button *,.button_menu,.menu_item,.menu_item *,.log_body,.log_body *,.save_list_item_text,.save_list_item_text *{font-family:'KizunaVN',sans-serif !important;}</style>\n"
         private val BRIDGE_JS = """
 (function() {
-  if (!window.KizunaStorage) return;
+  function applyFontOverride() {
+    try {
+      if (window.TYRANO && TYRANO.kag && TYRANO.kag.config) {
+        TYRANO.kag.config.userFace = "KizunaVN";
+      }
+      if (window.tyrano && tyrano.plugin && tyrano.plugin.kag && tyrano.plugin.kag.config) {
+        tyrano.plugin.kag.config.userFace = "KizunaVN";
+      }
+    } catch (_) {}
+  }
   function patchStorage() {
+    applyFontOverride();
+    if (!window.KizunaStorage) return;
     var jq = window.jQuery;
     if (!jq) return;
     jq.setStorageFile = function(key, val) {
@@ -99,9 +110,19 @@ class TyranoActivity : Activity() {
       try { window.KizunaStorage.remove(String(key)); } catch (_) {}
       try { localStorage.removeItem(key); } catch (_) {}
     };
+    jq.setStorageCompress = function(key, val) {
+      jq.setStorageFile(key, val);
+    };
+    jq.getStorageCompress = function(key) {
+      return jq.getStorageFile(key);
+    };
+    jq.removeStorageCompress = function(key) {
+      jq.removeStorageFile(key);
+    };
   }
   patchStorage();
   document.addEventListener("DOMContentLoaded", patchStorage);
+  window.addEventListener("load", patchStorage);
 })();
 """.trimIndent()
     }
@@ -169,6 +190,10 @@ class TyranoActivity : Activity() {
                 }
             }
             webChromeClient = object : WebChromeClient() {
+                override fun onCloseWindow(window: WebView?) {
+                    finish()
+                }
+
                 override fun onJsAlert(view: WebView?, url: String?, message: String?, result: JsResult?): Boolean {
                     AlertDialog.Builder(this@TyranoActivity)
                         .setMessage(message ?: "")
