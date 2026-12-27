@@ -248,6 +248,54 @@ func TestSaveLockDeleteAndQuickSave(t *testing.T) {
 	}
 }
 
+func TestTitleSubmenusExposedAndSelectable(t *testing.T) {
+	s := New()
+	s.hasExFlow = true
+	s.hasExFlow2 = true
+	s.enterTitle()
+
+	hasKey := func(menu []core.TitleMenuItem, k string) bool {
+		for _, m := range menu {
+			if m.Key == k && m.Enabled {
+				return true
+			}
+		}
+		return false
+	}
+
+	// Tap 鑑賞モード -> must expose cg, replay, music in TitleMenu()
+	_, _ = s.SelectTitleItem("gallery")
+	menu := s.TitleMenu()
+	for _, k := range []string{"cg", "replay", "music"} {
+		if !hasKey(menu, k) {
+			t.Fatalf("expected gallery submenu key %q in TitleMenu()", k)
+		}
+	}
+	// Tap CG鑑賞 -> must enter uiCGGrid and release TitleMenu()
+	st, _ := s.SelectTitleItem("cg")
+	if s.ui != uiCGGrid || st != core.StepAwaitInput || len(s.TitleMenu()) != 0 {
+		t.Fatalf("expected uiCGGrid / StepAwaitInput / empty TitleMenu, got ui=%v st=%v menu=%d", s.ui, st, len(s.TitleMenu()))
+	}
+
+	// Return to title, tap はじめる -> must expose all 6 Start submenu items
+	s.enterTitle()
+	_, _ = s.SelectTitleItem("start")
+	menu = s.TitleMenu()
+	for _, k := range []string{"sub_prologue", "sub_main", "sub_route", "sub_momoka", "sub_kanamori", "sub_epilogue"} {
+		if !hasKey(menu, k) {
+			t.Fatalf("expected start submenu key %q in TitleMenu()", k)
+		}
+	}
+	// Tap ルート選択 -> must expose route_a..route_d
+	_, _ = s.SelectTitleItem("sub_route")
+	menu = s.TitleMenu()
+	for _, k := range []string{"route_a", "route_b", "route_c", "route_d"} {
+		if !hasKey(menu, k) {
+			t.Fatalf("expected route submenu key %q in TitleMenu()", k)
+		}
+	}
+}
+
 func TestParseAdvScript2Minimal(t *testing.T) {
 	var b bytes.Buffer
 	b.WriteString(advScriptMagic)

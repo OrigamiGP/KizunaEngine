@@ -2874,7 +2874,19 @@ func (s *Session) TitleMenu() []core.TitleMenuItem {
 	if s.ui != uiTitle {
 		return nil
 	}
-	items := []struct {
+	var out []core.TitleMenuItem
+	add := func(key, label string, r rect) {
+		out = append(out, core.TitleMenuItem{
+			Key:     key,
+			Label:   label,
+			X:       int32(r.x),
+			Y:       int32(r.y),
+			Width:   uint32(r.w),
+			Height:  uint32(r.h),
+			Enabled: true,
+		})
+	}
+	mainItems := []struct {
 		idx   int
 		key   string
 		label string
@@ -2886,28 +2898,82 @@ func (s *Session) TitleMenu() []core.TitleMenuItem {
 		{4, "settings", "環境設定"},
 		{6, "exit", "ゲーム終了"},
 	}
-	out := make([]core.TitleMenuItem, len(items))
-	for i, it := range items {
-		r := titleMainRect(it.idx)
-		out[i] = core.TitleMenuItem{
-			Key:     it.key,
-			Label:   it.label,
-			X:       int32(r.x),
-			Y:       int32(r.y),
-			Width:   uint32(r.w),
-			Height:  uint32(r.h),
-			Enabled: true,
+	for _, it := range mainItems {
+		add(it.key, it.label, titleMainRect(it.idx))
+	}
+	// Expose active Start submenu & Route sub-submenu to Flutter TitleLayer
+	if s.titleSub == 1 {
+		add("sub_prologue", "プロローグから", titleStartSubRect(0))
+		add("sub_main", "本編から", titleStartSubRect(1))
+		add("sub_route", "ルート選択", titleStartSubRect(2))
+		add("sub_momoka", "桃華視点", titleStartSubRect(3))
+		if s.hasExFlow {
+			add("sub_kanamori", "金森視点", titleStartSubRect(4))
 		}
+		if s.hasExFlow2 {
+			add("sub_epilogue", "高宮夫妻のその後", titleStartSubRect(5))
+		}
+		if s.titleRouteSub {
+			add("route_a", "ルートA", titleRouteSubRect(0))
+			add("route_b", "ルートB", titleRouteSubRect(1))
+			add("route_c", "ルートC", titleRouteSubRect(2))
+			add("route_d", "ルートD", titleRouteSubRect(3))
+		}
+	}
+	// Expose active Gallery submenu to Flutter TitleLayer
+	if s.titleSub == 2 {
+		add("cg", "CG鑑賞", titleGallerySubRect(0))
+		add("replay", "シーン鑑賞", titleGallerySubRect(1))
+		add("music", "音楽鑑賞", titleGallerySubRect(2))
 	}
 	return out
 }
 
 func (s *Session) SelectTitleItem(key string) (core.Step, error) {
+	s.playClickSE()
 	switch key {
 	case "start":
-		s.titleSub = 1
+		if s.titleSub == 1 {
+			s.titleSub = 0
+		} else {
+			s.titleSub = 1
+		}
 		s.titleRouteSub = false
 		s.dirty = true
+	case "sub_prologue":
+		s.startFlow(s.cfg.FirstFlow, false)
+		return s.Run(4096)
+	case "sub_main":
+		s.startFlow(s.cfg.MainFlow, false)
+		return s.Run(4096)
+	case "sub_route":
+		s.titleRouteSub = !s.titleRouteSub
+		s.dirty = true
+	case "sub_momoka":
+		s.startFlow(s.cfg.SubFlow, false)
+		return s.Run(4096)
+	case "sub_kanamori":
+		if s.hasExFlow {
+			s.startFlow(s.cfg.ExFlow, false)
+			return s.Run(4096)
+		}
+	case "sub_epilogue":
+		if s.hasExFlow2 {
+			s.startFlow(s.cfg.ExFlow2, false)
+			return s.Run(4096)
+		}
+	case "route_a":
+		s.startFlowAt(s.cfg.MainFlow, routeEntryNodes[0], false)
+		return s.Run(4096)
+	case "route_b":
+		s.startFlowAt(s.cfg.MainFlow, routeEntryNodes[1], false)
+		return s.Run(4096)
+	case "route_c":
+		s.startFlowAt(s.cfg.MainFlow, routeEntryNodes[2], false)
+		return s.Run(4096)
+	case "route_d":
+		s.startFlowAt(s.cfg.MainFlow, routeEntryNodes[3], false)
+		return s.Run(4096)
 	case "load":
 		s.uiPrev = uiTitle
 		s.ui = uiLoad
@@ -2923,7 +2989,12 @@ func (s *Session) SelectTitleItem(key string) (core.Step, error) {
 		s.step = core.StepAwaitInput
 		s.dirty = true
 	case "gallery":
-		s.titleSub = 2
+		if s.titleSub == 2 {
+			s.titleSub = 0
+		} else {
+			s.titleSub = 2
+		}
+		s.titleRouteSub = false
 		s.dirty = true
 	case "cg":
 		s.uiPrev = uiTitle
