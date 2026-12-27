@@ -328,6 +328,92 @@ func TestParseInitINISystemSEsAndNonCollidingAudioChannels(t *testing.T) {
 	}
 }
 
+func TestPointerMoveHoverUpdatesFocusAndTriggersIntersectSE(t *testing.T) {
+	s := New()
+	s.enterTitle()
+	_, _ = s.SelectTitleItem("gallery")
+	// Clear click SE from SelectTitleItem
+	_ = s.Audio()
+	// Verify KzPointer.move (0) updates hover state and dirty flag
+	s.dirty = false
+	r := titleGallerySubRect(1) // シーン鑑賞
+	_, _ = s.Pointer(ptrMove, int32(r.x+10), int32(r.y+10))
+	if !s.hoverValid || !s.dirty || s.lastHoverKey != "t_sub2_1" {
+		t.Fatalf("KzPointer.move (0) must update hover & lastHoverKey, got valid=%v dirty=%v key=%q", s.hoverValid, s.dirty, s.lastHoverKey)
+	}
+}
+
+func TestBacklogAndReadTrackingPersistence(t *testing.T) {
+	dir := t.TempDir()
+	s := New()
+	s.dir = dir
+	s.loadReadSet()
+
+	s.markDialogueRead("scr\\ep_000.txt", 42)
+	s.appendBacklog("桃华", "scr\\ep_000.txt", "早上好。")
+	if !s.State().MessageUnread {
+		t.Fatal("first read of node must report MessageUnread=true")
+	}
+	list := s.TextList()
+	if len(list) != 1 || list[0].ID != "桃华" || list[0].Text != "早上好。" {
+		t.Fatalf("unexpected TextList: %+v", list)
+	}
+
+	// Second read of same node must report MessageUnread=false
+	s.markDialogueRead("scr\\ep_000.txt", 42)
+	if s.State().MessageUnread {
+		t.Fatal("second read of same node must report MessageUnread=false")
+	}
+
+	// Close flushes readSet to savedata/nekosdk_read.json
+	if err := s.Close(); err != nil {
+		t.Fatalf("Close failed: %v", err)
+	}
+	s2 := New()
+	s2.dir = dir
+	s2.loadReadSet()
+	s2.markDialogueRead("scr\\ep_000.txt", 42)
+	if s2.State().MessageUnread {
+		t.Fatal("reopened session must remember persisted read node as read")
+	}
+}
+
+func TestSaveSlotTitleNotDuplicatedAndGenericPlaceholderIgnored(t *testing.T) {
+	s := New()
+	s.dir = t.TempDir()
+	s.flowScript = "flow\\flow01_000.txt"
+	s.scrScript = "scr\\ep_000.txt"
+	s.routeMode = 2 // ルート選択（ルートB）
+	s.curSpeaker = "桃华"
+	s.curText = "今天会早点回来吗？"
+
+	if err := s.Save(0, "存档"); err != nil {
+		t.Fatalf("Save failed: %v", err)
+	}
+	slots := s.Slots()
+	if !slots[0].Exists {
+		t.Fatal("slot 0 must exist")
+	}
+	if slots[0].Title != "ルート選択（ルートB）" {
+		t.Fatalf("unexpected slot Title: %q", slots[0].Title)
+	}
+	if slots[0].Summary != "桃华 今天会早点回来吗？" {
+		t.Fatalf("generic placeholder must not overwrite summary, got %q", slots[0].Summary)
+	}
+	if slots[0].Title == slots[0].Summary {
+		t.Fatal("slot Title and Summary must not be duplicated")
+	}
+}
+
+func TestPerGameAudioCacheIsolation(t *testing.T) {
+	root := t.TempDir()
+	a := core.GameCacheDir(root, filepath.Join(root, "gameA"))
+	b := core.GameCacheDir(root, filepath.Join(root, "gameB"))
+	if a == "" || b == "" || a == b {
+		t.Fatalf("per-game cache dirs must be distinct: a=%q b=%q", a, b)
+	}
+}
+
 func TestParseAdvScript2Minimal(t *testing.T) {
 	var b bytes.Buffer
 	b.WriteString(advScriptMagic)

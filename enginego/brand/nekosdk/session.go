@@ -68,6 +68,7 @@ type spriteObj struct {
 type saveData struct {
 	SavedAt    string            `json:"saved_at"`
 	Progress   string            `json:"progress,omitempty"`
+	RouteMode  int               `json:"route_mode,omitempty"` // 0=通常進行, 1..4=ルートA..D, -1=non-main
 	Summary    string            `json:"summary"`
 	Locked     bool              `json:"locked,omitempty"`
 	FlowScript string            `json:"flow_script"`
@@ -144,14 +145,21 @@ type Session struct {
 	dirty      bool
 	textRuns   []core.TextRun
 
-	// Dialogue & choice state
+	// Dialogue, backlog, read-tracking & choice state
 	curSpeaker       string
 	curText          string
 	msgVisible       bool
 	hideMsgBox       bool
 	showMessageFrame bool
+	skipMode         bool
+	autoMode         bool
 	choices          []string
 	choiceImg        string
+	routeMode        int // 0=通常進行, 1..4=ルートA..D, -1=non-main flow
+	backlog          []core.TextUnit
+	readSet          map[string]bool
+	readDirty        bool
+	messageUnread    bool
 
 	// Audio state (non-colliding KizunaEngine channel map; 0xFFFFFFFF = noTarget)
 	bgm              string
@@ -192,13 +200,34 @@ type Session struct {
 	lastErr         string
 }
 
+// Protocol constants aligned verbatim with app/lib/core/bridge/protocol_consts.dart.
 const (
+	audioKindBGM       = uint32(0)
+	audioKindSE        = uint32(1)
+	audioKindVoice     = uint32(2)
+	audioKindStopBGM   = uint32(3)
+	audioKindStopVoice = uint32(4)
+	audioKindStopSE    = uint32(5)
+	audioKindStopAll   = uint32(9)
+
+	ptrMove       = uint32(0)
+	ptrPress      = uint32(1)
+	ptrRelease    = uint32(2)
+	ptrTap        = uint32(3)
+	ptrRightClick = uint32(4)
+
+	optShowMessageFrame = uint32(0)
+	optSkipOverlay      = uint32(1)
+	optAutoMode         = uint32(2)
+
 	audioNoTarget       = uint32(0xFFFFFFFF)
 	audioChBGM          = uint32(1)
 	audioChVoice        = uint32(2)
 	audioChBGVoiceBase  = uint32(100)
 	audioChScriptSEBase = uint32(200)
 	audioChUISERingBase = uint32(500)
+
+	maxBacklogEntries = 500
 )
 
 func New() *Session {
@@ -216,6 +245,7 @@ func New() *Session {
 		audioMatPath:     make(map[string]string),
 		activeSEChs:      make(map[uint32]bool),
 		activeBGVoiceChs: make(map[uint32]bool),
+		readSet:          make(map[string]bool),
 		frame:            image.NewRGBA(image.Rect(0, 0, defaultWidth, defaultHeight)),
 		dirty:            true,
 		showMessageFrame: true,
@@ -235,10 +265,12 @@ func (s *Session) Open(dir string) (core.Info, error) {
 
 func (s *Session) OpenExtras(dir string, _ []string, cacheDir string) (core.Info, error) {
 	s.dir = dir
-	if cacheDir == "" {
-		cacheDir = filepath.Join(dir, ".kizuna_cache")
+	if cacheDir != "" {
+		s.cacheDir = filepath.Join(core.GameCacheDir(cacheDir, dir), "audio")
+	} else {
+		s.cacheDir = filepath.Join(dir, ".kizuna_cache", "audio")
 	}
-	s.cacheDir = cacheDir
+	s.loadReadSet()
 
 	st, err := OpenAssetStore(dir)
 	if err != nil {
@@ -300,6 +332,7 @@ func (s *Session) OpenExtras(dir string, _ []string, cacheDir string) (core.Info
 }
 
 func (s *Session) Close() error {
+	s.flushReadSet()
 	if s.store != nil {
 		_ = s.store.Close()
 		s.store = nil
@@ -404,9 +437,12 @@ func (s *Session) startFlowAt(flowPath string, startNode int32, replay bool) {
 	s.curText = ""
 	s.msgVisible = false
 	s.hideMsgBox = false
+	s.messageUnread = false
+	s.backlog = s.backlog[:0]
 	s.scrScript = ""
 	s.scrNodeID = 0
 	s.flowScript = flowPath
+	s.routeMode = inferRouteMode(flowPath, startNode)
 	s.stopAudioAll()
 
 	if sc, err := s.loadScript(flowPath); err == nil {
@@ -690,6 +726,8 @@ func (s *Session) stepScr() bool {
 		s.curText = cleanDialogue(decodeText(n.Strs[1]))
 		s.msgVisible = true
 		s.hideMsgBox = false
+		s.markDialogueRead(s.scrScript, n.ID)
+		s.appendBacklog(s.curSpeaker, s.scrScript, s.curText)
 		if len(n.Strs[2]) > 0 {
 			v := strings.TrimSpace(decodeSJISBytes(n.Strs[2]))
 			if v != "" {
@@ -798,17 +836,17 @@ func (s *Session) stepScr() bool {
 			s.playSE(p, vol, loop, ch)
 		}
 		s.scrNodeID = n.Ints[36]
-	case 36: // SE stop single channel (KzAudioKind.stopSe == 5)
+	case 36: // SE stop single channel
 		ch := audioChScriptSEBase + uint32(maxInt(0, int(n.Ints[4])))
 		delete(s.activeSEChs, ch)
-		s.audioQueue = append(s.audioQueue, core.AudioEvent{Kind: 5, Channel: ch, Group: audioNoTarget})
+		s.audioQueue = append(s.audioQueue, core.AudioEvent{Kind: audioKindStopSE, Channel: ch, Group: audioNoTarget})
 		s.scrNodeID = n.Ints[36]
-	case 37: // SE stop all channels (KzAudioKind.stopSe == 5)
+	case 37: // SE stop all channels
 		for ch := range s.activeSEChs {
-			s.audioQueue = append(s.audioQueue, core.AudioEvent{Kind: 5, Channel: ch, Group: audioNoTarget})
+			s.audioQueue = append(s.audioQueue, core.AudioEvent{Kind: audioKindStopSE, Channel: ch, Group: audioNoTarget})
 		}
 		s.activeSEChs = make(map[uint32]bool)
-		s.audioQueue = append(s.audioQueue, core.AudioEvent{Kind: 5, Channel: audioNoTarget, Group: audioNoTarget})
+		s.audioQueue = append(s.audioQueue, core.AudioEvent{Kind: audioKindStopSE, Channel: audioNoTarget, Group: audioNoTarget})
 		s.scrNodeID = n.Ints[36]
 	case 40:
 		s.stopAudioAll()
@@ -826,15 +864,15 @@ func (s *Session) stepScr() bool {
 			s.playBGVoice(p, vol, loop, ch)
 		}
 		s.scrNodeID = n.Ints[36]
-	case 42: // Voice stop single channel (KzAudioKind.stopVoice == 4)
+	case 42: // Voice stop single channel
 		ch := audioChBGVoiceBase + uint32(maxInt(0, int(n.Ints[4])))
 		delete(s.activeBGVoiceChs, ch)
-		s.audioQueue = append(s.audioQueue, core.AudioEvent{Kind: 4, Channel: ch, Group: audioNoTarget})
+		s.audioQueue = append(s.audioQueue, core.AudioEvent{Kind: audioKindStopVoice, Channel: ch, Group: audioNoTarget})
 		s.scrNodeID = n.Ints[36]
-	case 43: // Voice stop all (KzAudioKind.stopVoice == 4)
-		s.audioQueue = append(s.audioQueue, core.AudioEvent{Kind: 4, Channel: audioChVoice, Group: audioNoTarget})
+	case 43: // Voice stop all
+		s.audioQueue = append(s.audioQueue, core.AudioEvent{Kind: audioKindStopVoice, Channel: audioChVoice, Group: audioNoTarget})
 		for ch := range s.activeBGVoiceChs {
-			s.audioQueue = append(s.audioQueue, core.AudioEvent{Kind: 4, Channel: ch, Group: audioNoTarget})
+			s.audioQueue = append(s.audioQueue, core.AudioEvent{Kind: audioKindStopVoice, Channel: ch, Group: audioNoTarget})
 		}
 		s.activeBGVoiceChs = make(map[uint32]bool)
 		s.scrNodeID = n.Ints[36]
@@ -911,7 +949,7 @@ func (s *Session) playBGM(rel string, vol float64, loop bool) {
 	s.bgm = p
 	s.bgmRel = rel
 	s.audioQueue = append(s.audioQueue, core.AudioEvent{
-		Kind:    0,
+		Kind:    audioKindBGM,
 		Path:    p,
 		Volume:  vol,
 		Loop:    loop,
@@ -923,7 +961,7 @@ func (s *Session) playBGM(rel string, vol float64, loop bool) {
 func (s *Session) stopBGM() {
 	s.bgm = ""
 	s.bgmRel = ""
-	s.audioQueue = append(s.audioQueue, core.AudioEvent{Kind: 3, Channel: audioChBGM, Group: audioNoTarget})
+	s.audioQueue = append(s.audioQueue, core.AudioEvent{Kind: audioKindStopBGM, Channel: audioChBGM, Group: audioNoTarget})
 }
 
 func (s *Session) playSE(rel string, vol float64, loop bool, ch uint32) {
@@ -932,7 +970,7 @@ func (s *Session) playSE(rel string, vol float64, loop bool, ch uint32) {
 		return
 	}
 	s.audioQueue = append(s.audioQueue, core.AudioEvent{
-		Kind:    1,
+		Kind:    audioKindSE,
 		Path:    p,
 		Volume:  vol,
 		Loop:    loop,
@@ -948,7 +986,7 @@ func (s *Session) playVoice(rel string, vol float64) {
 	}
 	s.lastVoice = p
 	s.audioQueue = append(s.audioQueue, core.AudioEvent{
-		Kind:    2,
+		Kind:    audioKindVoice,
 		Path:    p,
 		Volume:  vol,
 		Channel: audioChVoice,
@@ -962,7 +1000,7 @@ func (s *Session) playBGVoice(rel string, vol float64, loop bool, ch uint32) {
 		return
 	}
 	s.audioQueue = append(s.audioQueue, core.AudioEvent{
-		Kind:    2,
+		Kind:    audioKindVoice,
 		Path:    p,
 		Volume:  vol,
 		Loop:    loop,
@@ -976,7 +1014,7 @@ func (s *Session) stopAudioAll() {
 	s.bgmRel = ""
 	s.activeSEChs = make(map[uint32]bool)
 	s.activeBGVoiceChs = make(map[uint32]bool)
-	s.audioQueue = append(s.audioQueue, core.AudioEvent{Kind: 9, Channel: audioNoTarget, Group: audioNoTarget})
+	s.audioQueue = append(s.audioQueue, core.AudioEvent{Kind: audioKindStopAll, Channel: audioNoTarget, Group: audioNoTarget})
 }
 
 // =========================================================================
@@ -2446,8 +2484,16 @@ func (s *Session) renderSlots() {
 	}
 
 	e7 := s.loadImage("obj/e007_000.bmp")
+	e8No := s.loadImage("obj/e008_000.bmp")
+	e8Num := s.loadImage("obj/e008_001.bmp")
+	e9Num := s.loadImage("obj/e009_000.bmp")
+	e9Slash := s.loadImage("obj/e009_002.bmp")
+	e9Colon := s.loadImage("obj/e009_003.bmp")
+	e10 := s.loadImage("obj/e010_000.bmp")
 	e12 := s.loadImage("obj/e012_000.bmp")
 	e13 := s.loadImage("obj/e013_000.bmp")
+	e14New := s.loadImage("obj/e014_000.bmp")
+	latestSlot := s.findLatestSlot()
 
 	for i := 0; i < slotsPerPage; i++ {
 		idx := s.slotPage*slotsPerPage + i
@@ -2457,6 +2503,16 @@ func (s *Session) renderSlots() {
 			row = 1
 		}
 		s.blitCell(e7, 1, 5, 0, row, r.x, r.y)
+
+		// Native slot number badge (e008_000 "No." + e008_001 digits)
+		dispNum := idx + 1
+		if s.slotPage == quickSlotPageIdx {
+			dispNum = i + 1
+		}
+		if e8No != nil {
+			blitAlpha(s.frame, e8No, e8No.Bounds(), r.x+444, r.y+15, 255)
+		}
+		s.drawDigits(e8Num, fmt.Sprintf("%02d", dispNum), r.x+476, r.y+12, nil)
 
 		var sd saveData
 		b, err := os.ReadFile(s.savePath(uint32(idx)))
@@ -2476,30 +2532,44 @@ func (s *Session) renderSlots() {
 				blitAlpha(s.frame, th, th.Bounds(), r.x+14, r.y+21, 255)
 			}
 		}
-		prog := sd.Progress
-		if prog == "" {
-			prog = "本篇剧情"
+		if idx == latestSlot && e14New != nil {
+			blitAlpha(s.frame, e14New, e14New.Bounds(), r.x+10, r.y+12, 255)
 		}
-		s.textRuns = append(s.textRuns, core.TextRun{
-			Text:    prog,
-			X:       int32(r.x + 276),
-			Y:       int32(r.y + 52),
-			Size:    18,
-			Color:   0xFFFFE8A8,
-			Outline: 0xEE100E18,
-			Shadow:  1,
-			Width:   180,
-		})
-		s.textRuns = append(s.textRuns, core.TextRun{
-			Text:    sd.SavedAt,
-			X:       int32(r.x + 258),
-			Y:       int32(r.y + 76),
-			Size:    18,
-			Color:   0xFFF8F8FC,
-			Outline: 0xEE100E18,
-			Shadow:  1,
-			Width:   195,
-		})
+		// Native 進行状況 sprite (e010_000: row 0=通常進行, 1..4=ルートA..D) for main flow, or label for non-main flows
+		isMainFlow := sd.FlowScript == "" || strings.Contains(normalizeNekoPath(sd.FlowScript), "flow01_")
+		if e10 != nil && isMainFlow && sd.RouteMode >= 0 && sd.RouteMode <= 4 {
+			s.blitCell(e10, 1, 5, 0, sd.RouteMode, r.x+276, r.y+34)
+		} else {
+			prog := sd.Progress
+			if prog == "" {
+				prog = "通常進行"
+			}
+			s.textRuns = append(s.textRuns, core.TextRun{
+				Text:    prog,
+				X:       int32(r.x + 276),
+				Y:       int32(r.y + 52),
+				Size:    18,
+				Color:   0xFFFFE8A8,
+				Outline: 0xEE100E18,
+				Shadow:  1,
+				Width:   165,
+			})
+		}
+		// Native timestamp digits (e009_000/002/003) with TextRun fallback
+		if e9Num != nil {
+			s.drawTimestampDigits(e9Num, e9Slash, e9Colon, sd.SavedAt, r.x+258, r.y+62)
+		} else {
+			s.textRuns = append(s.textRuns, core.TextRun{
+				Text:    sd.SavedAt,
+				X:       int32(r.x + 258),
+				Y:       int32(r.y + 76),
+				Size:    18,
+				Color:   0xFFF8F8FC,
+				Outline: 0xEE100E18,
+				Shadow:  1,
+				Width:   185,
+			})
+		}
 		sum := sd.Summary
 		if len([]rune(sum)) > 17 {
 			sum = string([]rune(sum)[:17]) + "…"
@@ -2767,7 +2837,7 @@ func (s *Session) handleGameplayClick(px, py int) (core.Step, error) {
 			case 1: // Voice repeat
 				if s.lastVoice != "" {
 					s.audioQueue = append(s.audioQueue, core.AudioEvent{
-						Kind:    2,
+						Kind:    audioKindVoice,
 						Path:    s.lastVoice,
 						Volume:  1.0,
 						Channel: audioChVoice,
@@ -3028,7 +3098,8 @@ func (s *Session) hitHoverKey(px, py int) string {
 
 func (s *Session) Pointer(op uint32, x int32, y int32) (core.Step, error) {
 	px, py := int(x), int(y)
-	if op == 1 {
+	// Handle both KzPointer.move (0) and KzPointer.press (1) for hover/focus highlights & intersect SE.
+	if op == ptrMove || op == ptrPress {
 		if !s.hoverValid || s.hoverX != px || s.hoverY != py {
 			s.hoverX, s.hoverY, s.hoverValid = px, py, true
 			hk := s.hitHoverKey(px, py)
@@ -3040,10 +3111,10 @@ func (s *Session) Pointer(op uint32, x int32, y int32) (core.Step, error) {
 		}
 		return s.step, nil
 	}
-	if op == 4 {
+	if op == ptrRightClick {
 		return s.handleCancel()
 	}
-	if op != 3 {
+	if op != ptrTap {
 		return s.step, nil
 	}
 	s.hoverX, s.hoverY, s.hoverValid = px, py, true
@@ -3308,11 +3379,148 @@ func (s *Session) SelectTitleItem(key string) (core.Step, error) {
 // Save / Load / QuickSave / Lock / Delete (persisted under <gameDir>/savedata/)
 // =========================================================================
 
+func (s *Session) drawTimestampDigits(digitsImg, slashImg, colonImg *image.RGBA, text string, x, y int) {
+	if digitsImg == nil {
+		return
+	}
+	dw := digitsImg.Bounds().Dx() / 10
+	dh := digitsImg.Bounds().Dy()
+	cx := x
+	for i := 0; i < len(text); i++ {
+		ch := text[i]
+		switch {
+		case ch >= '0' && ch <= '9':
+			d := int(ch - '0')
+			blitAlpha(s.frame, digitsImg, image.Rect(d*dw, 0, (d+1)*dw, dh), cx, y, 255)
+			cx += dw
+		case ch == '/' && slashImg != nil:
+			blitAlpha(s.frame, slashImg, slashImg.Bounds(), cx, y, 255)
+			cx += slashImg.Bounds().Dx()
+		case ch == ':' && colonImg != nil:
+			blitAlpha(s.frame, colonImg, colonImg.Bounds(), cx, y, 255)
+			cx += colonImg.Bounds().Dx()
+		default:
+			cx += dw / 2
+		}
+	}
+}
+
+func (s *Session) readSetPath() string {
+	if s.dir == "" {
+		return ""
+	}
+	return filepath.Join(s.dir, "savedata", "nekosdk_read.json")
+}
+
+func (s *Session) loadReadSet() {
+	p := s.readSetPath()
+	if p == "" {
+		return
+	}
+	raw, err := os.ReadFile(p)
+	if err != nil {
+		return
+	}
+	var keys []string
+	if json.Unmarshal(raw, &keys) == nil {
+		for _, k := range keys {
+			s.readSet[k] = true
+		}
+	}
+}
+
+func (s *Session) flushReadSet() {
+	if !s.readDirty {
+		return
+	}
+	p := s.readSetPath()
+	if p == "" {
+		return
+	}
+	if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+		return
+	}
+	keys := make([]string, 0, len(s.readSet))
+	for k := range s.readSet {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	if raw, err := json.Marshal(keys); err == nil {
+		if os.WriteFile(p, raw, 0o644) == nil {
+			s.readDirty = false
+		}
+	}
+}
+
+func (s *Session) markDialogueRead(scr string, nodeID int32) {
+	key := fmt.Sprintf("%s:%d", normalizeNekoPath(scr), nodeID)
+	if s.readSet[key] {
+		s.messageUnread = false
+		return
+	}
+	s.messageUnread = true
+	s.readSet[key] = true
+	s.readDirty = true
+}
+
+func (s *Session) appendBacklog(speaker, scr, text string) {
+	if text == "" && speaker == "" {
+		return
+	}
+	s.backlog = append(s.backlog, core.TextUnit{
+		ID:   speaker,
+		File: normalizeNekoPath(scr),
+		Text: text,
+	})
+	if len(s.backlog) > maxBacklogEntries {
+		s.backlog = s.backlog[len(s.backlog)-maxBacklogEntries:]
+	}
+}
+
+func inferRouteMode(flowPath string, startNode int32) int {
+	fl := normalizeNekoPath(flowPath)
+	if strings.Contains(fl, "flow01_") {
+		for i, nid := range routeEntryNodes {
+			if startNode == nid {
+				return i + 1 // 1..4 = ルートA..D
+			}
+		}
+		return 0 // 通常進行
+	}
+	return -1
+}
+
+func (s *Session) findLatestSlot() int {
+	bestSlot := -1
+	var bestMod time.Time
+	for i := 0; i < slotCount; i++ {
+		if fi, err := os.Stat(s.savePath(uint32(i))); err == nil {
+			if bestSlot < 0 || fi.ModTime().After(bestMod) {
+				bestSlot = i
+				bestMod = fi.ModTime()
+			}
+		}
+	}
+	return bestSlot
+}
+
 func (s *Session) savePath(slot uint32) string {
 	return filepath.Join(s.dir, "savedata", fmt.Sprintf("nekosdk_slot_%02d.json", slot))
 }
 
 func (s *Session) currentProgressLabel() string {
+	switch s.routeMode {
+	case 0:
+		return "通常進行"
+	case 1:
+		return "ルート選択（ルートA）"
+	case 2:
+		return "ルート選択（ルートB）"
+	case 3:
+		return "ルート選択（ルートC）"
+	case 4:
+		return "ルート選択（ルートD）"
+	}
 	fl := normalizeNekoPath(s.flowScript)
 	switch {
 	case strings.Contains(fl, "flow00_"):
@@ -3324,7 +3532,16 @@ func (s *Session) currentProgressLabel() string {
 	case strings.Contains(fl, "flow_ex_"):
 		return "金森视角"
 	default:
-		return "本篇剧情"
+		return "通常進行"
+	}
+}
+
+func isGenericSavePlaceholder(title string) bool {
+	switch strings.TrimSpace(title) {
+	case "", "存档", "存檔", "Save", "SAVE", "セーブ":
+		return true
+	default:
+		return false
 	}
 }
 
@@ -3401,10 +3618,14 @@ func (s *Session) Slots() []core.Slot {
 		}
 		var sd saveData
 		if json.Unmarshal(b, &sd) == nil {
+			prog := sd.Progress
+			if prog == "" {
+				prog = "通常進行"
+			}
 			out[i].Exists = true
 			out[i].SavedAt = sd.SavedAt
+			out[i].Title = prog
 			out[i].Summary = sd.Summary
-			out[i].Title = sd.Summary
 		}
 	}
 	return out
@@ -3418,20 +3639,25 @@ func (s *Session) Save(slot uint32, title string) error {
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return err
 	}
-	summary := title
+	s.flushReadSet()
+	summary := ""
+	if !isGenericSavePlaceholder(title) {
+		summary = strings.TrimSpace(title)
+	}
 	if summary == "" {
 		if s.curSpeaker != "" {
-			summary = s.curSpeaker + s.curText
+			summary = s.curSpeaker + " " + s.curText
 		} else {
 			summary = s.curText
 		}
-		if summary == "" {
+		if strings.TrimSpace(summary) == "" {
 			summary = filepath.Base(s.scrScript)
 		}
 	}
 	sd := saveData{
 		SavedAt:    time.Now().Format("2006/01/02 15:04"),
 		Progress:   s.currentProgressLabel(),
+		RouteMode:  s.routeMode,
 		Summary:    summary,
 		FlowScript: s.flowScript,
 		FlowNodeID: s.flowNodeID,
@@ -3472,6 +3698,11 @@ func (s *Session) Load(slot uint32) (core.Step, error) {
 	s.flowNodeID = sd.FlowNodeID
 	s.scrScript = sd.ScrScript
 	s.scrNodeID = sd.ScrNodeID
+	if !strings.Contains(normalizeNekoPath(sd.FlowScript), "flow01_") {
+		s.routeMode = -1
+	} else {
+		s.routeMode = sd.RouteMode
+	}
 	s.lastChoice = sd.LastChoice
 	if sd.LocalVars != nil {
 		s.localVars = sd.LocalVars
@@ -3489,6 +3720,10 @@ func (s *Session) Load(slot uint32) (core.Step, error) {
 	s.curText = sd.Text
 	s.msgVisible = sd.MsgVisible
 	s.hideMsgBox = false
+	s.backlog = s.backlog[:0]
+	if s.curText != "" || s.curSpeaker != "" {
+		s.appendBacklog(s.curSpeaker, s.scrScript, s.curText)
+	}
 	s.choices = sd.Choices
 	s.choiceImg = sd.ChoiceImg
 	s.lastVoice = sd.LastVoice
@@ -3593,19 +3828,35 @@ func (s *Session) State() core.State {
 		ReplayActive:         s.inReplay,
 		HostRequest:          s.hostReq,
 		HostRequestSerial:    s.hostReqSerial,
+		MessageUnread:        s.messageUnread,
+		CeaseSkip:            true,
+		SkipUnread:           false,
+		AutoWait:             50,
 	}
 }
 
 func (s *Session) CurrentStep() core.Step   { return s.step }
 func (s *Session) TextRuns() []core.TextRun { return s.textRuns }
 func (s *Session) SetOption(key uint32, value bool) {
-	if key == 0 {
+	switch key {
+	case optShowMessageFrame:
 		s.showMessageFrame = value
 		s.dirty = true
+	case optSkipOverlay:
+		s.skipMode = value
+	case optAutoMode:
+		s.autoMode = value
 	}
 }
-func (s *Session) TextList() []core.TextUnit { return nil }
-func (s *Session) LastError() string         { return s.lastErr }
+func (s *Session) TextList() []core.TextUnit {
+	if len(s.backlog) == 0 {
+		return nil
+	}
+	out := make([]core.TextUnit, len(s.backlog))
+	copy(out, s.backlog)
+	return out
+}
+func (s *Session) LastError() string { return s.lastErr }
 
 func (s *Session) CgGroups() []core.CgGroup {
 	out := make([]core.CgGroup, len(s.cgGroups))
