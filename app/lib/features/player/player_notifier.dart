@@ -359,26 +359,28 @@ class PlayerNotifier extends Notifier<PlayerState> {
   /// dirty=false 时引擎一个字节都不写，用到的仍是它自己上一次写进去的内容。
   /// 尺寸变化（480x280 启动窗口 -> 1920x1080 正片）会重建整个池。
   Uint8List _nextPixelBuffer(int need) {
-    if (_pixelPool.length != 3 || _pixelPool.first.length != need) {
+    if (_pixelPool.length != 4 || _pixelPool.first.length != need) {
       _pixelPool
         ..clear()
         ..addAll(<Uint8List>[
           Uint8List(need),
           Uint8List(need),
           Uint8List(need),
+          Uint8List(need),
         ]);
       _pixelPoolCursor = 0;
     }
-    // 最多三次一定能找到一块不是"刚发布出去"的缓冲（池里有三块）。
-    for (var attempt = 0; attempt < 3; attempt++) {
+    final busyDecode = frameBus.decodingBuffer;
+    // 4 缓冲池同时避开“刚发布给 UI”与“仍在 decodeRgbaImage 异步读取”的两块缓冲，
+    // 从根源杜绝 60fps 流水线覆写正在拷贝的缓冲导致 CG 局部绘制/撕裂。
+    for (var attempt = 0; attempt < _pixelPool.length; attempt++) {
       final buffer = _pixelPool[_pixelPoolCursor];
       _pixelPoolCursor = (_pixelPoolCursor + 1) % _pixelPool.length;
-      if (!identical(buffer, _publishedPixels)) {
+      if (!identical(buffer, _publishedPixels) &&
+          !identical(buffer, busyDecode)) {
         return buffer;
       }
     }
-    // 走到这里说明调用方连续两次要缓冲而中间没有发布过（例如刚 open 完）；
-    // 此时上一块"已发布"的其实就是当前写入目标，交回它是安全的。
     final buffer = _pixelPool[_pixelPoolCursor];
     _pixelPoolCursor = (_pixelPoolCursor + 1) % _pixelPool.length;
     return buffer;

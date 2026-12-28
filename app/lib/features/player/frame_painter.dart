@@ -540,11 +540,14 @@ class _FrameSourceViewState extends State<FrameSourceView> {
         final decodedBitmap = _pendingBitmap;
         final decodedRuns = _pendingRuns;
         final ui.Image img;
+        _bus?.setDecodingBuffer(bytes);
         try {
           img = await decodeRgbaImage(bytes, width, height);
         } catch (_) {
           _pending = null;
           return;
+        } finally {
+          _bus?.setDecodingBuffer(null);
         }
         if (!mounted) {
           img.dispose();

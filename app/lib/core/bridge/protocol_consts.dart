@@ -51,6 +51,10 @@ class KzOp {
   static const int promptDialog = 43;
   // 引擎自绘 prompt 输入框的文字同步（透明 IME 层用）。
   static const int promptText = 44;
+  // GPU 图层合成管线（Phase 1 协议冻结）：查询能力 / 生成 KZDL 显示列表 / 零拷贝读纹理像素。
+  static const int gpuCaps = 45;
+  static const int gpuCompose = 46;
+  static const int gpuReadTexture = 47;
 }
 
 class KzStatus {
@@ -251,4 +255,14 @@ class KzField {
   // f118：这条播放事件要以暂停状态起步。KAG 的 SoundBuffer 先设 paused 再 play()，
   // 先播再暂停会让解码器发出可听见的起手音。
   static const int audioPaused = 118;
+  // f119..f127：GPU Display List 协议字段（与 enginego/capi/gpu.go 一一对应）。
+  static const int gpuProtocolVersion = 119;
+  static const int gpuEpoch = 120;
+  static const int gpuFallbackCpu = 121;
+  static const int gpuDisplayList = 122;
+  static const int gpuUploads = 123;
+  static const int gpuTexId = 124;
+  static const int gpuTexGen = 125;
+  static const int gpuTexFormat = 126;
+  static const int gpuEvictions = 127;
 }

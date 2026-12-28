@@ -90,6 +90,15 @@ class FrameBus {
   int _bitmap = 0;
   bool _decoding = false;
   int _decodeSince = 0;
+  Uint8List? _decodingBuffer;
+
+  /// 当前正在被 UI 异步执行 decodeRgbaImage/ImmutableBuffer 拷贝的像素缓冲；
+  /// 合成侧轮转缓冲池必须同时跳过它与最近发布缓冲，彻底杜绝半帧覆写撕裂。
+  Uint8List? get decodingBuffer => _decodingBuffer;
+
+  void setDecodingBuffer(Uint8List? buffer) {
+    _decodingBuffer = buffer;
+  }
 
   /// 发布一帧。[bytes] 从此只读，由调用方保证不再写。
   ///

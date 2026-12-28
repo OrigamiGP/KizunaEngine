@@ -60,6 +60,13 @@ const (
 	OpPromptDialog uint16 = 43
 	// OpPromptText 把 IME 当前编辑文字交给引擎渲染输入框（宿主 0 帧重绘走 OpCompose）。
 	OpPromptText uint16 = 44
+	// OpGpuCaps 查询当前打开的引擎是否支持 GPU Display List 硬件合成及协议版本。
+	OpGpuCaps uint16 = 45
+	// OpGpuCompose 生成当前帧的 KZDL 二进制显示列表及纹理上传/淘汰增量；
+	// 不支持 GPU 的旧引擎或 gpuEpoch==0 时返回 fallbackCpu=true 无感回退 CPU 路径。
+	OpGpuCompose uint16 = 46
+	// OpGpuReadTexture 按纹理 ID 把解码后的 RGBA8/R8 像素零额外拷贝写入宿主提供的 C 缓冲。
+	OpGpuReadTexture uint16 = 47
 )
 
 const (

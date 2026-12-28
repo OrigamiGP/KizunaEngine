@@ -148,6 +148,12 @@ func invokeHandleBytes(h unsafe.Pointer, buf []byte) []byte {
 	if op == wire.OpCompose {
 		return dispatchCompose(entry, seq, r)
 	}
+	if op == wire.OpGpuCompose {
+		return dispatchComposeGPU(entry, seq, r)
+	}
+	if op == wire.OpGpuReadTexture {
+		return dispatchReadGPUTexture(entry, seq, r)
+	}
 	entry.mu.Lock()
 	defer entry.mu.Unlock()
 	return dispatch(entry, op, seq, r)
@@ -204,6 +210,8 @@ func dispatch(h *handle, op uint16, seq uint32, r *wire.Reader) []byte {
 			return wire.BuildResponse(wire.StatusOK, seq, w.Bytes())
 		}
 		switch op {
+		case wire.OpGpuCaps:
+			return opGpuCaps(nil, seq)
 		case wire.OpSubmitName,
 			wire.OpSubmitYesNo,
 			wire.OpAudioDone,
@@ -696,6 +704,8 @@ func dispatch(h *handle, op uint16, seq uint32, r *wire.Reader) []byte {
 		w := wire.NewWriter()
 		w.Bool(1, true)
 		return wire.BuildResponse(wire.StatusOK, seq, w.Bytes())
+	case wire.OpGpuCaps:
+		return opGpuCaps(e, seq)
 	case wire.OpMovieDone:
 		// 宿主播完影片后回调。清状态与"接下来往哪走"都由引擎一次做完
 		// （FinishMovie 内部幂等地清掉影片状态），宿主不需要知道有两种结局。
