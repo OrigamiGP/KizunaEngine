@@ -264,6 +264,8 @@ type Session struct {
 	hoverValid      bool
 	lastHoverKey    string
 	dragActive      bool
+	dragUI          uiMode
+	dragLastAt      time.Time
 	dragLastX       int
 	dragLastY       int
 	hostReq         string
@@ -4429,7 +4431,11 @@ func (s *Session) hitHoverKey(px, py int) string {
 func (s *Session) Pointer(op uint32, x int32, y int32) (core.Step, error) {
 	px, py := int(x), int(y)
 	// Handle mobile touch drag (KzPointer.drag = 6): config sliders, CG BGM bar, zoomed CG pan.
+	// Note: Flutter onPanEnd does not send a release event, so we detect a new drag gesture
+	// whenever UI mode changed, >250ms elapsed since the last drag sample, or dragActive was cleared.
 	if op == ptrDrag {
+		now := time.Now()
+		continuing := s.dragActive && s.dragUI == s.ui && now.Sub(s.dragLastAt) <= 250*time.Millisecond
 		s.hoverX, s.hoverY, s.hoverValid = px, py, true
 		switch s.ui {
 		case uiConfig:
@@ -4443,13 +4449,19 @@ func (s *Session) Pointer(op uint32, x int32, y int32) (core.Step, error) {
 					s.applyLiveBGMVolume()
 					s.dirty = true
 				}
-			} else if s.cgZoom > 0 && s.dragActive {
-				s.cgPanX += px - s.dragLastX
-				s.cgPanY += py - s.dragLastY
-				s.dirty = true
+			} else if s.cgZoom > 0 && continuing {
+				dx := px - s.dragLastX
+				dy := py - s.dragLastY
+				if dx > -360 && dx < 360 && dy > -260 && dy < 260 {
+					s.cgPanX += dx
+					s.cgPanY += dy
+					s.dirty = true
+				}
 			}
 		}
 		s.dragActive = true
+		s.dragUI = s.ui
+		s.dragLastAt = now
 		s.dragLastX, s.dragLastY = px, py
 		return s.step, nil
 	}
