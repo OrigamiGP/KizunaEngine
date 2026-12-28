@@ -1433,6 +1433,9 @@ func (s *Session) stopAudioAll() {
 }
 
 func (s *Session) emitHostRequest(req string) {
+	if req == "exit" {
+		s.stopAudioAll()
+	}
 	s.hostReq = req
 	s.hostReqSerial++
 }
@@ -1673,8 +1676,7 @@ func (s *Session) handleTitleClick(px, py int) (core.Step, error) {
 			s.dirty = true
 			return s.step, nil
 		case 5: // 終了
-			s.hostReq = "exit"
-			s.hostReqSerial++
+			s.emitHostRequest("exit")
 			return s.step, nil
 		}
 	}
@@ -1988,8 +1990,7 @@ func (s *Session) SelectTitleItem(key string) (core.Step, error) {
 		s.step = core.StepAwaitInput
 		s.dirty = true
 	case "quit":
-		s.hostReq = "exit"
-		s.hostReqSerial++
+		s.emitHostRequest("exit")
 	}
 	return s.step, nil
 }

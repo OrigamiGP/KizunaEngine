@@ -10,6 +10,7 @@ import android.os.Build
 import android.os.Bundle
 import android.os.SystemClock
 import android.view.View
+import android.view.ViewGroup
 import android.view.WindowInsets
 import android.view.WindowInsetsController
 import android.view.WindowManager
@@ -23,6 +24,8 @@ import android.webkit.WebView
 import android.webkit.WebViewClient
 import android.widget.EditText
 import android.widget.Toast
+import android.window.OnBackInvokedCallback
+import android.window.OnBackInvokedDispatcher
 import java.io.BufferedInputStream
 import java.io.BufferedReader
 import java.io.File
@@ -125,11 +128,83 @@ class TyranoActivity : Activity() {
   window.addEventListener("load", patchStorage);
 })();
 """.trimIndent()
+
+        private val PAUSE_AUDIO_JS = """
+(function() {
+  try {
+    if (window.Howler) {
+      if (typeof Howler.mute === "function") Howler.mute(true);
+      if (Howler.ctx && Howler.ctx.state === "running" && typeof Howler.ctx.suspend === "function") {
+        Howler.ctx.suspend();
+      }
+    }
+    var media = document.querySelectorAll("audio, video");
+    for (var i = 0; i < media.length; i++) {
+      try {
+        if (!media[i].paused) {
+          media[i].dataset.__kzWasPlaying = "1";
+          media[i].pause();
+        }
+        media[i].muted = true;
+      } catch (_) {}
+    }
+  } catch (_) {}
+})();
+""".trimIndent()
+
+        private val RESUME_AUDIO_JS = """
+(function() {
+  try {
+    if (window.Howler) {
+      if (typeof Howler.mute === "function") Howler.mute(false);
+      if (Howler.ctx && Howler.ctx.state === "suspended" && typeof Howler.ctx.resume === "function") {
+        Howler.ctx.resume();
+      }
+    }
+    var media = document.querySelectorAll("audio, video");
+    for (var i = 0; i < media.length; i++) {
+      try {
+        media[i].muted = false;
+        if (media[i].dataset.__kzWasPlaying === "1") {
+          delete media[i].dataset.__kzWasPlaying;
+          media[i].play();
+        }
+      } catch (_) {}
+    }
+  } catch (_) {}
+})();
+""".trimIndent()
+
+        private val STOP_ALL_AUDIO_JS = """
+(function() {
+  try {
+    if (window.Howler) {
+      if (typeof Howler.mute === "function") Howler.mute(true);
+      if (typeof Howler.stop === "function") Howler.stop();
+      if (typeof Howler.unload === "function") Howler.unload();
+      if (Howler.ctx && typeof Howler.ctx.close === "function") {
+        Howler.ctx.close();
+      }
+    }
+    var media = document.querySelectorAll("audio, video");
+    for (var i = 0; i < media.length; i++) {
+      try {
+        media[i].muted = true;
+        media[i].pause();
+        media[i].removeAttribute("src");
+        media[i].load();
+      } catch (_) {}
+    }
+  } catch (_) {}
+})();
+""".trimIndent()
     }
 
     private var webView: WebView? = null
     private var server: LocalGameHttpServer? = null
     private var lastBackPressMs: Long = 0L
+    private var tornDown: Boolean = false
+    private var backCallback: Any? = null
 
     @SuppressLint("SetJavaScriptEnabled")
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -239,6 +314,14 @@ class TyranoActivity : Activity() {
         webView = wv
         setContentView(wv)
         enterImmersiveMode()
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            val cb = OnBackInvokedCallback { handleBackPress() }
+            backCallback = cb
+            onBackInvokedDispatcher.registerOnBackInvokedCallback(
+                OnBackInvokedDispatcher.PRIORITY_DEFAULT,
+                cb,
+            )
+        }
         wv.loadUrl("http://127.0.0.1:${http.port}/index.html")
     }
 
@@ -272,17 +355,46 @@ class TyranoActivity : Activity() {
 
     override fun onPause() {
         super.onPause()
-        webView?.onPause()
+        if (isFinishing) {
+            teardownWebView()
+            return
+        }
+        webView?.let { wv ->
+            try {
+                wv.evaluateJavascript(PAUSE_AUDIO_JS, null)
+            } catch (_: Throwable) {
+            }
+            wv.onPause()
+        }
     }
 
     override fun onResume() {
         super.onResume()
-        webView?.onResume()
+        if (!tornDown) {
+            webView?.let { wv ->
+                wv.onResume()
+                try {
+                    wv.evaluateJavascript(RESUME_AUDIO_JS, null)
+                } catch (_: Throwable) {
+                }
+            }
+        }
         enterImmersiveMode()
     }
 
-    @Deprecated("Back press handling for Activity")
-    override fun onBackPressed() {
+    override fun onStop() {
+        if (isFinishing) {
+            teardownWebView()
+        }
+        super.onStop()
+    }
+
+    override fun finish() {
+        teardownWebView()
+        super.finish()
+    }
+
+    private fun handleBackPress() {
         val now = SystemClock.uptimeMillis()
         if (now - lastBackPressMs < 2000L) {
             finish()
@@ -292,15 +404,46 @@ class TyranoActivity : Activity() {
         Toast.makeText(this, "再按一次返回退出游戏", Toast.LENGTH_SHORT).show()
     }
 
-    override fun onDestroy() {
-        webView?.let { wv ->
-            wv.stopLoading()
-            wv.loadUrl("about:blank")
-            wv.destroy()
-        }
+    @Deprecated("Back press handling for Activity")
+    override fun onBackPressed() {
+        handleBackPress()
+    }
+
+    private fun teardownWebView() {
+        if (tornDown) return
+        tornDown = true
+        val wv = webView
         webView = null
+        if (wv != null) {
+            try {
+                wv.evaluateJavascript(STOP_ALL_AUDIO_JS, null)
+            } catch (_: Throwable) {
+            }
+            try {
+                wv.onPause()
+                wv.stopLoading()
+                wv.loadUrl("about:blank")
+                (wv.parent as? ViewGroup)?.removeView(wv)
+                wv.removeAllViews()
+                wv.destroy()
+            } catch (_: Throwable) {
+            }
+        }
         server?.stop()
         server = null
+    }
+
+    override fun onDestroy() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            (backCallback as? OnBackInvokedCallback)?.let { cb ->
+                try {
+                    onBackInvokedDispatcher.unregisterOnBackInvokedCallback(cb)
+                } catch (_: Throwable) {
+                }
+            }
+            backCallback = null
+        }
+        teardownWebView()
         super.onDestroy()
     }
 

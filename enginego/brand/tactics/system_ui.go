@@ -357,8 +357,7 @@ func (s *Session) handleSystemClick(px, py int) (core.Step, error) {
 		return s.step, nil
 	}
 	if expandBottomHit(sysExitRect).contains(px, py) {
-		s.hostReq = "exit"
-		s.hostReqSerial++
+		s.emitHostRequest("exit")
 		return s.step, nil
 	}
 	return s.step, nil

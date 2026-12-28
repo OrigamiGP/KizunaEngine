@@ -415,6 +415,9 @@ func (s *Session) Info() core.Info {
 }
 
 func (s *Session) emitHostRequest(req string) {
+	if req == "exit" {
+		s.stopAudioAll()
+	}
 	s.hostReq = req
 	s.hostReqSerial++
 }

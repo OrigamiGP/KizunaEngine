@@ -203,6 +203,12 @@ class PlayerSessionNotifier extends Notifier<EngineBridge?> {
   void set(EngineBridge? bridge) {
     state = bridge;
   }
+
+  void clearIf(EngineBridge? bridge) {
+    if (identical(state, bridge)) {
+      state = null;
+    }
+  }
 }
 
 final playerSessionProvider =
@@ -284,25 +290,44 @@ class PlayerNotifier extends Notifier<PlayerState> {
   // 按钮/点击仍会调 _resolve→_sync，不加节流每次点击都会多打一次 lastError。
   int _faultFetchAt = 0;
 
+  PlayerSessionNotifier? _sessionNotifier;
+
   @override
   PlayerState build() {
+    // Capture provider notifier while mounted: Riverpod 3 throws
+    // UnmountedRefException if ref.read(...) is called inside ref.onDispose,
+    // which previously skipped both _audio.dispose() and bridge.dispose().
+    final sessionNotifier = ref.read(playerSessionProvider.notifier);
+    _sessionNotifier = sessionNotifier;
     ref.onDispose(() {
       _dead = true;
       _ticker?.cancel();
       _ticker = null;
       // FrameView 监听的是这个 ValueNotifier，provider 销毁时必须一起释放，
       // 否则每开一次播放页就漏一个（连同它上面挂着的监听者）。
-      frameBus.dispose();
+      try {
+        frameBus.dispose();
+      } catch (_) {}
       // 排版缓存持有 TextPainter（原生段落对象）：播放页退出时一并释放，
       // 避免每进出一部作品都多留一份已排版的日文段落。
-      clearTextLayoutCache();
+      try {
+        clearTextLayoutCache();
+      } catch (_) {}
       final bridge = _bridge;
       _bridge = null;
-      ref.read(playerSessionProvider.notifier).set(null);
-      _audio.dispose();
+      try {
+        unawaited(_audio.dispose());
+      } catch (_) {}
       if (bridge != null) {
-        bridge.dispose();
+        try {
+          unawaited(bridge.dispose());
+        } catch (_) {}
       }
+      Future<void>.microtask(() {
+        try {
+          sessionNotifier.clearIf(bridge);
+        } catch (_) {}
+      });
     });
     return const PlayerState();
   }
@@ -455,7 +480,7 @@ class PlayerNotifier extends Notifier<PlayerState> {
           return;
         }
         _bridge = bridge;
-        ref.read(playerSessionProvider.notifier).set(bridge);
+        _sessionNotifier?.set(bridge);
         final opened = await bridge.open(
             dir: dir,
             brandId: brandId,

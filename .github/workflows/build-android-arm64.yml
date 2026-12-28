@@ -146,6 +146,76 @@ jobs:
           }"""
           p.write_text(src[:m.start()] + new_zcmp + src[m.end():], encoding="utf-8")
           print("Patched ZCmp in compositor.cpp for multi-segment numeric layer sorting")
+
+          # Patch OpenSL audio pause to run synchronously on Android onPause/onStop
+          # so audio silences immediately even if EngineThreadMain is blocked.
+          ap = pathlib.Path("/tmp/artemis-compat/src/audio/audio.cpp")
+          asrc = ap.read_text(encoding="utf-8")
+          old_paused = "    bool paused = false;\n"
+          assert old_paused in asrc, "paused field not found in audio.cpp"
+          ap.write_text(asrc.replace(old_paused, "    std::atomic<bool> paused{false};\n", 1), encoding="utf-8")
+
+          np = pathlib.Path("/tmp/artemis-compat/src/jni/native_activity.cpp")
+          nsrc = np.read_text(encoding="utf-8")
+          replacements = [
+              (
+                  "std::atomic<bool> g_activity_paused{true};\n",
+                  "std::atomic<bool> g_activity_paused{true};\n"
+                  "std::mutex g_pause_ctx_mutex;\n"
+                  "artc::EngineContext *g_pause_ctx = nullptr;\n"
+                  "void PauseAudioImmediate() {\n"
+                  "    std::lock_guard<std::mutex> lk(g_pause_ctx_mutex);\n"
+                  "    if (g_pause_ctx && g_pause_ctx->Started()) {\n"
+                  "        g_pause_ctx->lua().PauseAudio();\n"
+                  "    }\n"
+                  "}\n",
+              ),
+              (
+                  "    artc::EngineContext::SetCurrent(ctx.get());\n",
+                  "    artc::EngineContext::SetCurrent(ctx.get());\n"
+                  "    {\n"
+                  "        std::lock_guard<std::mutex> lk(g_pause_ctx_mutex);\n"
+                  "        g_pause_ctx = ctx.get();\n"
+                  "    }\n",
+              ),
+              (
+                  "            ctx->ResetSession();\n",
+                  "            {\n"
+                  "                std::lock_guard<std::mutex> lk(g_pause_ctx_mutex);\n"
+                  "                ctx->ResetSession();\n"
+                  "            }\n",
+              ),
+              (
+                  "    // exit: release GL state and window refs\n    ctx->Shutdown();\n",
+                  "    // exit: release GL state and window refs\n"
+                  "    {\n"
+                  "        std::lock_guard<std::mutex> lk(g_pause_ctx_mutex);\n"
+                  "        g_pause_ctx = nullptr;\n"
+                  "    }\n"
+                  "    ctx->Shutdown();\n",
+              ),
+              (
+                  "    activity->callbacks->onPause = [](ANativeActivity *) {\n"
+                  "        g_activity_paused.store(true, std::memory_order_release);\n"
+                  "    };\n"
+                  "    activity->callbacks->onStop = [](ANativeActivity *) {\n"
+                  "        g_activity_paused.store(true, std::memory_order_release);\n"
+                  "    };\n",
+                  "    activity->callbacks->onPause = [](ANativeActivity *) {\n"
+                  "        g_activity_paused.store(true, std::memory_order_release);\n"
+                  "        PauseAudioImmediate();\n"
+                  "    };\n"
+                  "    activity->callbacks->onStop = [](ANativeActivity *) {\n"
+                  "        g_activity_paused.store(true, std::memory_order_release);\n"
+                  "        PauseAudioImmediate();\n"
+                  "    };\n",
+              ),
+          ]
+          for old_s, new_s in replacements:
+              assert old_s in nsrc, f"Anchor not found in native_activity.cpp: {old_s!r}"
+              nsrc = nsrc.replace(old_s, new_s, 1)
+          np.write_text(nsrc, encoding="utf-8")
+          print("Patched native_activity.cpp and audio.cpp for immediate onPause/onStop audio silence")
           PYEOF
           FFMPEG_LIBS="/tmp/ffmpeg-android-arm64/lib/libavformat.a;/tmp/ffmpeg-android-arm64/lib/libavcodec.a;/tmp/ffmpeg-android-arm64/lib/libswresample.a;/tmp/ffmpeg-android-arm64/lib/libswscale.a;/tmp/ffmpeg-android-arm64/lib/libavutil.a;z;m"
           cmake -S /tmp/artemis-compat -B /tmp/artemis-build \

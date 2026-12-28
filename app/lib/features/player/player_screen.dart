@@ -29,7 +29,8 @@ class PlayerScreen extends ConsumerStatefulWidget {
   ConsumerState<PlayerScreen> createState() => _PlayerScreenState();
 }
 
-class _PlayerScreenState extends ConsumerState<PlayerScreen> {
+class _PlayerScreenState extends ConsumerState<PlayerScreen>
+    with WidgetsBindingObserver {
   static const Duration _hideDelay = Duration(seconds: 4);
 
   /// 播放页默认横屏（需求：进游戏就是全屏横屏画面）。
@@ -50,10 +51,12 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen> {
   Timer? _landscapeWait;
   Orientation? _orientation;
   Timer? _hideTimer;
+  audio_core.GameAudio? _audio;
 
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
     // 姿态请求放在首帧前：整个播放页从出现起就是横屏沉浸式。
     if (isMobilePlatform) {
       unawaited(enterPlayerLandscape());
@@ -74,8 +77,15 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen> {
       _awaitingLandscape = false;
     }
     WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) {
+        return;
+      }
       final audio = ref.read(globalAudioProvider);
+      _audio = audio;
       audio.onCompleted = (file, voice, channel) {
+        if (!mounted) {
+          return;
+        }
         ref.read(playerSessionProvider)?.audioDone(
               file: file,
               voice: voice,
@@ -88,6 +98,31 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen> {
         _start();
       }
     });
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    final audio = _audio;
+    if (audio == null) {
+      return;
+    }
+    switch (state) {
+      case AppLifecycleState.resumed:
+        unawaited(audio.setAppPaused(false));
+      case AppLifecycleState.inactive:
+      case AppLifecycleState.hidden:
+      case AppLifecycleState.paused:
+      case AppLifecycleState.detached:
+        unawaited(audio.setAppPaused(true));
+    }
+  }
+
+  void _stopAudioForExit() {
+    final audio = _audio;
+    if (audio != null) {
+      audio.onCompleted = null;
+      unawaited(audio.stopAll());
+    }
   }
 
   @override
@@ -113,10 +148,12 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen> {
 
   @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
     _hideTimer?.cancel();
     _hideTimer = null;
     _landscapeWait?.cancel();
     _landscapeWait = null;
+    _stopAudioForExit();
     unawaited(leavePlayer());
     unawaited(restoreSystemUi());
     super.dispose();
@@ -200,6 +237,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen> {
   void _exit() {
     _hideTimer?.cancel();
     _hideTimer = null;
+    _stopAudioForExit();
     unawaited(leavePlayer());
     unawaited(restoreSystemUi());
     context.pop();
@@ -586,11 +624,19 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen> {
               )
             : _Loading(l10n: l10n);
     final controls = _buildControls(notifier);
-    return Scaffold(
-      backgroundColor: const Color(0xFF000000),
-      body: _landscape
-          ? _landscapeBody(stage, controls)
-          : _portraitBody(stage, controls),
+    return PopScope(
+      canPop: true,
+      onPopInvokedWithResult: (bool didPop, Object? result) {
+        if (didPop) {
+          _stopAudioForExit();
+        }
+      },
+      child: Scaffold(
+        backgroundColor: const Color(0xFF000000),
+        body: _landscape
+            ? _landscapeBody(stage, controls)
+            : _portraitBody(stage, controls),
+      ),
     );
   }
 }

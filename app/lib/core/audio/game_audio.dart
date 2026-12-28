@@ -159,6 +159,8 @@ class GameAudio {
   bool _polling = false;
   bool _initialized = false;
   bool _closed = false;
+  bool _appPaused = false;
+  int _epoch = 0;
   Future<void>? _initFuture;
 
   /// Multiplicative music attenuation reported by the Go engine's brands
@@ -226,9 +228,42 @@ class GameAudio {
   /// page (SoLoud init and decode caches are expensive), but the previous game's
   /// BGM must not keep ringing over the library screen.
   Future<void> stopAll() {
+    _epoch++;
+    _appPaused = false;
     final next = _tail.then((_) async {
       if (!_closed) {
         await _stopAll();
+      }
+    });
+    _tail = next.catchError((_) {});
+    return next;
+  }
+
+  /// Pauses or resumes every active voice when the host app moves between
+  /// foreground and background without disturbing script-initiated pause state.
+  Future<void> setAppPaused(bool paused) {
+    final epoch = _epoch;
+    final next = _tail.then((_) async {
+      if (_closed || epoch != _epoch) {
+        return;
+      }
+      if (_appPaused == paused) {
+        return;
+      }
+      _appPaused = paused;
+      for (final voice in _allVoices()) {
+        final playback = voice.playback;
+        final backend = voice.backend;
+        if (playback == null || backend == null) {
+          continue;
+        }
+        if (voice.paused) {
+          continue;
+        }
+        backend.setPaused(playback, paused);
+        if (!paused) {
+          _applyGain(voice);
+        }
       }
     });
     _tail = next.catchError((_) {});
@@ -241,8 +276,9 @@ class GameAudio {
   /// opening events (e.g. Title BGM emitted immediately on engine open) are
   /// never silently dropped while SoLoud/FVP are still spinning up.
   Future<void> dispatchEvent(AudioEvent event) {
+    final epoch = _epoch;
     final next = _tail.then((_) async {
-      if (_closed) {
+      if (_closed || epoch != _epoch) {
         return;
       }
       if (_initFuture != null) {
@@ -250,25 +286,25 @@ class GameAudio {
       } else if (!_initialized) {
         await init();
       }
-      if (!_closed) {
-        await _apply(event);
+      if (!_closed && epoch == _epoch) {
+        await _apply(event, epoch);
       }
     });
     _tail = next.catchError((_) {});
     return next;
   }
 
-  Future<void> _apply(AudioEvent event) async {
+  Future<void> _apply(AudioEvent event, int epoch) async {
     switch (event.kind) {
       case KzAudioKind.bgm:
-        await _start(event, slot: _Slot.bgm);
+        await _start(event, slot: _Slot.bgm, epoch: epoch);
       case KzAudioKind.se:
-        await _start(event, slot: _Slot.effect);
+        await _start(event, slot: _Slot.effect, epoch: epoch);
       case KzAudioKind.voice:
         _clearSequence();
-        await _start(event, slot: _Slot.voice);
+        await _start(event, slot: _Slot.voice, epoch: epoch);
       case KzAudioKind.voiceSequence:
-        await _startSequence(event);
+        await _startSequence(event, epoch: epoch);
       case KzAudioKind.stopBgm:
         await _stopSlot(_keyOf(event), _Slot.bgm);
       case KzAudioKind.stopSe:
@@ -285,11 +321,15 @@ class GameAudio {
       case KzAudioKind.resume:
         _setPaused(event, false);
       case KzAudioKind.fadeOut:
-        _fadeOut(event);
+        _fadeOut(event, epoch);
     }
   }
 
-  Future<void> _start(AudioEvent event, {required _Slot slot}) async {
+  Future<void> _start(
+    AudioEvent event, {
+    required _Slot slot,
+    required int epoch,
+  }) async {
     if (event.path.isEmpty) {
       return;
     }
@@ -310,6 +350,9 @@ class GameAudio {
     if (key != null || slot != _Slot.effect) {
       await _stopSlot(key, slot);
     }
+    if (_closed || epoch != _epoch) {
+      return;
+    }
     final eventVolume = _clamp(event.volume);
     final started = await _open(
       _Desired(
@@ -322,7 +365,7 @@ class GameAudio {
       ),
       paused: event.paused,
     );
-    if (_closed) {
+    if (_closed || epoch != _epoch) {
       await _release(started);
       return;
     }
@@ -336,13 +379,16 @@ class GameAudio {
     _attach(key, started, slot: slot);
   }
 
-  Future<void> _startSequence(AudioEvent event) async {
+  Future<void> _startSequence(AudioEvent event, {required int epoch}) async {
     final names = event.names.where((name) => name.isNotEmpty).toList();
     if (names.isEmpty) {
       return;
     }
     final key = _keyOf(event);
     await _stopSlot(key, _Slot.voice);
+    if (_closed || epoch != _epoch) {
+      return;
+    }
     _sequence = names;
     _sequenceLoop = event.loop;
     _sequenceGain = _clamp(event.volume);
@@ -359,7 +405,7 @@ class GameAudio {
       ),
       paused: false,
     );
-    if (_closed) {
+    if (_closed || epoch != _epoch) {
       await _release(started);
       return;
     }
@@ -435,9 +481,9 @@ class GameAudio {
     final playback = voice.playback;
     final backend = voice.backend;
     if (playback != null && backend != null) {
-      backend.setPaused(playback, paused);
+      backend.setPaused(playback, paused || _appPaused);
     }
-    if (!paused) {
+    if (!paused && !_appPaused) {
       // Releasing a pause must restore the gain that was computed while paused:
       // KAG keeps changing volumes during a pause, and a paused-start event also
       // carried a gain the sample never applied.
@@ -453,7 +499,7 @@ class GameAudio {
   /// the text the player is waiting to read. The fade runs on its own future and
   /// only touches the one voice it was started for; replacing that voice
   /// invalidates the loop through [voice.playback].
-  void _fadeOut(AudioEvent event) {
+  void _fadeOut(AudioEvent event, int epoch) {
     final key = _keyOf(event);
     final voice = _lookup(key, _Slot.bgm);
     if (voice == null) {
@@ -483,7 +529,7 @@ class GameAudio {
       for (var i = 1; i <= steps; i++) {
         // The voice was replaced or torn down (a new BGM started, the page was
         // left): stop stepping, the new owner owns the gain now.
-        if (_closed || !identical(voice.playback, playback)) {
+        if (_closed || epoch != _epoch || !identical(voice.playback, playback)) {
           return;
         }
         final value = from * (1 - i / steps);
@@ -491,7 +537,7 @@ class GameAudio {
         backend.setVolume(playback, value);
         await Future<void>.delayed(Duration(milliseconds: stepMs));
       }
-      if (_closed || !identical(voice.playback, playback)) {
+      if (_closed || epoch != _epoch || !identical(voice.playback, playback)) {
         return;
       }
       voice.gain = 0;
@@ -521,7 +567,7 @@ class GameAudio {
         volume: desired.gain,
         loop: desired.loop,
         stream: desired.stream,
-        paused: paused,
+        paused: paused || _appPaused,
       );
       if (_closed) {
         if (playback != null) {
@@ -633,13 +679,14 @@ class GameAudio {
   }
 
   Future<void> _pollVoice(int? key, _Voice voice) async {
+    final epoch = _epoch;
     final playback = voice.playback;
     final backend = voice.backend;
     if (playback == null || backend == null) {
       return;
     }
     final done = await backend.finished(playback);
-    if (_closed || !done) {
+    if (_closed || epoch != _epoch || !done) {
       return;
     }
     if (key != null) {
@@ -660,13 +707,13 @@ class GameAudio {
     _emitCompleted(voice);
     // A finished line advances the sequence it belongs to; KAG's chant/lip-sync
     // lists rely on each element playing exactly once, in order.
-    if (voice.voice && _sequenceIndex >= 0) {
-      await _advanceSequence();
+    if (voice.voice && _sequenceIndex >= 0 && epoch == _epoch) {
+      await _advanceSequence(epoch);
     }
   }
 
-  Future<void> _advanceSequence() async {
-    if (_sequence.isEmpty) {
+  Future<void> _advanceSequence(int epoch) async {
+    if (_sequence.isEmpty || epoch != _epoch) {
       return;
     }
     // Bound the walk to one pass over the list: with `loop` on and every element
@@ -674,6 +721,9 @@ class GameAudio {
     // a start means the whole sequence is broken, so it is dropped.
     var attempted = 0;
     while (attempted <= _sequence.length) {
+      if (_closed || epoch != _epoch) {
+        return;
+      }
       _sequenceIndex++;
       if (_sequenceIndex >= _sequence.length) {
         if (!_sequenceLoop) {
@@ -698,7 +748,7 @@ class GameAudio {
         ),
         paused: false,
       );
-      if (_closed) {
+      if (_closed || epoch != _epoch) {
         await _release(started);
         return;
       }

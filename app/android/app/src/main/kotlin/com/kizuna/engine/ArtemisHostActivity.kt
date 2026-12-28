@@ -78,6 +78,15 @@ class ArtemisHostActivity : NativeActivity() {
         }
     }
 
+    override fun onStop() {
+        super.onStop()
+        // 退出返回游戏库时，Android 12–16 会延迟数秒才回调 onDestroy()；
+        // 独立进程 :artemis 在 isFinishing 时于 onStop() 立即回收，杜绝音频与状态残留。
+        if (isFinishing) {
+            Process.killProcess(Process.myPid())
+        }
+    }
+
     override fun onDestroy() {
         super.onDestroy()
         // 独立进程 :artemis 退出时彻底回收，避免二次启动残留 GL / Lua 全局状态。
