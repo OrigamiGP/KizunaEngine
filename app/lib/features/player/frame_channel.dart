@@ -1,5 +1,3 @@
-import 'dart:typed_data';
-
 import 'package:flutter/foundation.dart';
 
 /// 引擎交给宿主绘制的一段文字（frame 通道内的不可变 DTO）。
