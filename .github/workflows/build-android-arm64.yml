@@ -397,11 +397,16 @@ jobs:
           echo "Building release APK with versionCode=$BUILD_NUM"
           flutter pub get
           flutter analyze \
+            lib/core/bridge/gpu_native.dart \
             lib/features/library/viewmodel/library_notifier.dart \
             lib/features/library/view/library_screen.dart \
             lib/features/player/player_screen.dart \
             lib/features/player/message_box.dart \
-            lib/features/player/frame_painter.dart
+            lib/features/player/frame_channel.dart \
+            lib/features/player/frame_painter.dart \
+            lib/features/player/gpu_smoke_screen.dart \
+            lib/features/settings/view/game/game_settings_screen.dart \
+            lib/router/router.dart
           flutter build apk --release --target-platform android-arm64 --no-shrink --build-number="$BUILD_NUM"
           ls -lh build/app/outputs/flutter-apk/app-release.apk
           "$ANDROID_HOME/build-tools/36.0.0/apksigner" verify --print-certs build/app/outputs/flutter-apk/app-release.apk

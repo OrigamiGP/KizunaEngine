@@ -30,6 +30,7 @@ class MainActivity : FlutterActivity() {
     // “所有文件访问权”在 Android 11+ 只能跳系统设置授予；这里保存等待回包的
     // MethodChannel.Result，用户从设置页返回后再按实际状态回给 Dart。
     private var pendingStorageResult: MethodChannel.Result? = null
+    private var gpuSurfaceBridge: GpuSurfaceBridge? = null
 
     override fun configureFlutterEngine(engine: FlutterEngine) {
         // 注意：不要用 System.loadLibrary 预热 libenginec。它的 JNI_OnLoad 是
@@ -37,6 +38,10 @@ class MainActivity : FlutterActivity() {
         // 异常），VM 视为加载失败，启动即崩。JavaVM 预热改由崩溃报告定位后
         // 在原生侧解决。
         super.configureFlutterEngine(engine)
+        gpuSurfaceBridge?.disposeAll()
+        gpuSurfaceBridge = GpuSurfaceBridge(engine.renderer).also {
+            it.register(engine.dartExecutor.binaryMessenger)
+        }
         MethodChannel(engine.dartExecutor.binaryMessenger, "kizuna/installer").setMethodCallHandler { call, result ->
             when (call.method) {
                 "installApk" -> {
@@ -109,6 +114,12 @@ class MainActivity : FlutterActivity() {
                 else -> result.notImplemented()
             }
         }
+    }
+
+    override fun cleanUpFlutterEngine(flutterEngine: FlutterEngine) {
+        gpuSurfaceBridge?.disposeAll()
+        gpuSurfaceBridge = null
+        super.cleanUpFlutterEngine(flutterEngine)
     }
 
     /**

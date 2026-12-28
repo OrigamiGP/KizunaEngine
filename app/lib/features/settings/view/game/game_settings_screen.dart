@@ -1,6 +1,7 @@
 import 'package:card_settings_ui/card_settings_ui.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:go_router/go_router.dart';
 import 'package:kizuna_engine/core/settings/settings_snapshot.dart';
 import 'package:kizuna_engine/l10n/app_localizations.dart';
 
@@ -47,6 +48,12 @@ class GameSettingsScreen extends ConsumerWidget {
                       value ?? !settings.highRefreshRate,
                     );
               },
+            ),
+            SettingsTile.navigation(
+              leading: const Icon(Icons.memory_outlined),
+              title: const Text('GPU 硬件合成诊断 (GLES 3.0)'),
+              description: const Text('Phase 3 独立管线冒烟测试（色彩/方向/60fps/生命周期）'),
+              onPressed: (context) => context.push('/gpu-smoke'),
             ),
           ],
         ),

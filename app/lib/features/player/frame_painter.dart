@@ -114,39 +114,57 @@ void clearTextLayoutCache() => _textLayoutCache.dispose();
 class FramePainter extends CustomPainter {
   final ui.Image? image;
 
-  /// 与 [image] 配套的文字覆盖层（引擎坐标系）。
+  /// 与 [image] 或底层 GPU 表面配套的文字覆盖层（引擎坐标系）。
   final List<TextRun> runs;
 
-  const FramePainter(this.image, {this.runs = const <TextRun>[]});
+  /// GPU 透明文字模式下的逻辑画布尺寸（image 为 null 时用于 BoxFit.contain 映射）。
+  final int canvasWidth;
+  final int canvasHeight;
+
+  /// 为 true 时不填充黑底，供叠加在底层 GPU Texture(textureId) 之上使用。
+  final bool transparentBackground;
+
+  const FramePainter(
+    this.image, {
+    this.runs = const <TextRun>[],
+    this.canvasWidth = 0,
+    this.canvasHeight = 0,
+    this.transparentBackground = false,
+  });
 
   @override
   void paint(Canvas canvas, Size size) {
-    canvas.drawRect(
-        Offset.zero & size, Paint()..color = const Color(0xFF000000));
+    if (!transparentBackground) {
+      canvas.drawRect(
+          Offset.zero & size, Paint()..color = const Color(0xFF000000));
+    }
     final img = image;
-    if (img == null) {
+    var logicalWidth = canvasWidth;
+    var logicalHeight = canvasHeight;
+    if (img != null) {
+      paintImage(
+        canvas: canvas,
+        rect: Offset.zero & size,
+        image: img,
+        fit: BoxFit.contain,
+        filterQuality: FilterQuality.medium,
+      );
+      logicalWidth = img.width;
+      logicalHeight = img.height;
+    }
+    if (runs.isEmpty || logicalWidth <= 0 || logicalHeight <= 0) {
       return;
     }
-    paintImage(
-      canvas: canvas,
-      rect: Offset.zero & size,
-      image: img,
-      fit: BoxFit.contain,
-      filterQuality: FilterQuality.medium,
-    );
-    if (runs.isEmpty || img.width <= 0 || img.height <= 0) {
-      return;
-    }
-    // 文字坐标是引擎坐标系（与位图同尺寸），必须按 paintImage 同一套 contain
+    // 文字坐标是引擎坐标系（与位图/GPU 画布同尺寸），必须按 paintImage 同一套 contain
     // 计算落到屏幕上的矩形，否则留边或裁切时会和画面错位。
     final fitted = applyBoxFit(
       BoxFit.contain,
-      Size(img.width.toDouble(), img.height.toDouble()),
+      Size(logicalWidth.toDouble(), logicalHeight.toDouble()),
       size,
     );
     final rect =
         Alignment.center.inscribe(fitted.destination, Offset.zero & size);
-    final scale = rect.width / img.width;
+    final scale = rect.width / logicalWidth;
     if (scale <= 0) {
       return;
     }
@@ -240,7 +258,11 @@ class FramePainter extends CustomPainter {
 
   @override
   bool shouldRepaint(FramePainter oldDelegate) =>
-      oldDelegate.image != image || !listEquals(oldDelegate.runs, runs);
+      oldDelegate.image != image ||
+      oldDelegate.canvasWidth != canvasWidth ||
+      oldDelegate.canvasHeight != canvasHeight ||
+      oldDelegate.transparentBackground != transparentBackground ||
+      !listEquals(oldDelegate.runs, runs);
 }
 
 class FrameView extends StatefulWidget {
@@ -573,8 +595,43 @@ class _FrameSourceViewState extends State<FrameSourceView> {
 
   @override
   Widget build(BuildContext context) {
-    return RepaintBoundary(
-      child: CustomPaint(painter: FramePainter(_image, runs: _imageRuns)),
+    return ValueListenableBuilder<GpuSurfaceBinding?>(
+      valueListenable: widget.bus.gpuSurface,
+      builder: (context, gpu, _) {
+        if (gpu != null) {
+          return Stack(
+            fit: StackFit.expand,
+            children: <Widget>[
+              Texture(
+                textureId: gpu.textureId,
+                filterQuality: FilterQuality.medium,
+              ),
+              ValueListenableBuilder<List<TextRun>>(
+                valueListenable: widget.bus.gpuRuns,
+                builder: (context, runs, _) {
+                  if (runs.isEmpty) {
+                    return const SizedBox.shrink();
+                  }
+                  return RepaintBoundary(
+                    child: CustomPaint(
+                      painter: FramePainter(
+                        null,
+                        runs: runs,
+                        canvasWidth: gpu.canvasWidth,
+                        canvasHeight: gpu.canvasHeight,
+                        transparentBackground: true,
+                      ),
+                    ),
+                  );
+                },
+              ),
+            ],
+          );
+        }
+        return RepaintBoundary(
+          child: CustomPaint(painter: FramePainter(_image, runs: _imageRuns)),
+        );
+      },
     );
   }
 }

@@ -73,6 +73,29 @@ class FrameData {
   });
 }
 
+/// GPU 硬件表面绑定信息（Android TextureRegistry.SurfaceProducer）。
+class GpuSurfaceBinding {
+  final int textureId;
+  final int canvasWidth;
+  final int canvasHeight;
+
+  const GpuSurfaceBinding({
+    required this.textureId,
+    required this.canvasWidth,
+    required this.canvasHeight,
+  });
+
+  @override
+  bool operator ==(Object other) =>
+      other is GpuSurfaceBinding &&
+      other.textureId == textureId &&
+      other.canvasWidth == canvasWidth &&
+      other.canvasHeight == canvasHeight;
+
+  @override
+  int get hashCode => Object.hash(textureId, canvasWidth, canvasHeight);
+}
+
 /// 合成 isolate → UI 的帧通道（播放页专用）。
 ///
 /// 帧位图以前挂在 Riverpod 的 PlayerState 上，每合成一帧就整份 state 换一次，
@@ -82,6 +105,36 @@ class FrameData {
 class FrameBus {
   /// 最新一帧；null 表示还没合成过。
   final ValueNotifier<FrameData?> frame = ValueNotifier<FrameData?>(null);
+
+  /// 硬件 GPU 渲染表面；非 null 时 FrameSourceView 底层切换为 Texture(textureId)，
+  /// 顶层仅绘制透明 FramePainter(TextRun[])。null 时走既有 CPU 路径。
+  final ValueNotifier<GpuSurfaceBinding?> gpuSurface =
+      ValueNotifier<GpuSurfaceBinding?>(null);
+
+  /// 与 GPU 表面配套的顶层文字覆盖层（仅在文字变化时触发轻量重绘）。
+  final ValueNotifier<List<TextRun>> gpuRuns =
+      ValueNotifier<List<TextRun>>(const <TextRun>[]);
+
+  void attachGpuSurface({
+    required int textureId,
+    required int canvasWidth,
+    required int canvasHeight,
+  }) {
+    gpuSurface.value = GpuSurfaceBinding(
+      textureId: textureId,
+      canvasWidth: canvasWidth,
+      canvasHeight: canvasHeight,
+    );
+  }
+
+  void publishGpuRuns(List<TextRun> runs) {
+    gpuRuns.value = runs;
+  }
+
+  void detachGpuSurface() {
+    gpuSurface.value = null;
+    gpuRuns.value = const <TextRun>[];
+  }
 
   // UI 解码超过这个时长还没结束就当作卡住：不再拦合成，画面优先。
   static const int _decodeStuckMs = 300;
@@ -162,5 +215,7 @@ class FrameBus {
 
   void dispose() {
     frame.dispose();
+    gpuSurface.dispose();
+    gpuRuns.dispose();
   }
 }

@@ -5,6 +5,7 @@ import 'package:go_router/go_router.dart';
 import '../core/bridge/engine_bridge.dart';
 import '../features/about/view/about_screen.dart';
 import '../features/library/view/library_screen.dart';
+import '../features/player/gpu_smoke_screen.dart';
 import '../features/player/player_screen.dart';
 import '../features/settings/view/appearance/appearance_screen.dart';
 import '../features/settings/view/game/game_settings_screen.dart';
@@ -31,8 +32,11 @@ import '../features/translation/view/presets_page.dart';
 /// 其余页面一律 MaterialPage，保持"设置/关于/播放"作为压栈页面的返回语义；
 /// 播放页挂在 root Navigator 上，进入后整个屏幕都是游戏画面，不会出现外壳。
 final routerProvider = Provider<GoRouter>((ref) {
+  final defaultRoute =
+      WidgetsBinding.instance.platformDispatcher.defaultRouteName;
+  final initial = defaultRoute == '/gpu-smoke' ? '/gpu-smoke' : '/';
   return GoRouter(
-    initialLocation: '/',
+    initialLocation: initial,
     routes: <RouteBase>[
       StatefulShellRoute(
         builder: (context, state, navigationShell) =>
@@ -131,6 +135,13 @@ final routerProvider = Provider<GoRouter>((ref) {
         pageBuilder: (context, state) => MaterialPage<void>(
           key: state.pageKey,
           child: const AboutScreen(),
+        ),
+      ),
+      GoRoute(
+        path: '/gpu-smoke',
+        pageBuilder: (context, state) => MaterialPage<void>(
+          key: state.pageKey,
+          child: const GpuSmokeScreen(),
         ),
       ),
       GoRoute(
