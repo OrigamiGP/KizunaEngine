@@ -1079,7 +1079,7 @@ func TestConfigCameraWorkEffectOnAndMobileDrag(t *testing.T) {
 	// Mobile drag in Config Tab 2 scrubs Master Volume slider smoothly
 	s.ui = uiConfig
 	s.configTab = 2
-	_, _ = s.Pointer(ptrDrag, 305, cfgVolBarYs[0]+5) // (305-155)/300 = 50%
+	_, _ = s.Pointer(ptrDrag, 305, int32(cfgVolBarYs[0]+5)) // (305-155)/300 = 50%
 	if s.userCfg.Volumes[0] != 50 {
 		t.Fatalf("ptrDrag on config volume slider expected 50, got %d", s.userCfg.Volumes[0])
 	}
