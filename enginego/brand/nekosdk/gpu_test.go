@@ -39,10 +39,6 @@ func TestNekoGpuZoom3WithoutPendingDirtyAndBlurPass(t *testing.T) {
 	nodeZoom3.Ints[4] = 53
 	nodeZoom3.Ints[5] = 1000
 	nodeZoom3.Ints[36] = 11
-	s.scrScript = "test.txt"
-	s.scriptCache["test.txt"] = &AdvScript{
-		Nodes: map[int32]*AdvNode{10: nodeZoom3},
-	}
 	s.scrNodeID = 10
 	if !s.execScrNode(nodeZoom3) {
 		t.Fatalf("op=9 type=53 must yield StepWait even when !pendingDirty")
