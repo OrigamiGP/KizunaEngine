@@ -35,13 +35,23 @@ func TestNekoGpuZoom3WithoutPendingDirtyAndBlurPass(t *testing.T) {
 	}
 
 	// 2. Trigger op=9 type=53 (CTrans3DZoom3) with pendingDirty==false (matches Replay #1 [449]/[458]/[460]).
-	nodeZoom3 := &AdvNode{ID: 10, Op: 9}
-	nodeZoom3.Ints[4] = 53
-	nodeZoom3.Ints[5] = 1000
-	nodeZoom3.Ints[36] = 11
+	var ints [53]int32
+	ints[0] = 10
+	ints[3] = 9
+	ints[4] = 53
+	ints[5] = 1000
+	ints[36] = 11
+	nodeZoom3 := AdvNode{ID: 10, Op: 9, Ints: ints}
+	s.scriptCache["scr/zoom3.txt"] = &AdvScript{
+		StartID: 10,
+		ByID:    map[int32]int{10: 0},
+		Nodes:   []AdvNode{nodeZoom3},
+	}
+	s.scrScript = "scr/zoom3.txt"
 	s.scrNodeID = 10
-	if !s.execScrNode(nodeZoom3) {
-		t.Fatalf("op=9 type=53 must yield StepWait even when !pendingDirty")
+	st, err := s.Run(8)
+	if err != nil || st != core.StepWait {
+		t.Fatalf("op=9 type=53 must yield StepWait even when !pendingDirty: st=%v err=%v", st, err)
 	}
 	if !s.transition.active || s.transition.kind != 53 {
 		t.Fatalf("Zoom3 transition must be active: %+v", s.transition)
