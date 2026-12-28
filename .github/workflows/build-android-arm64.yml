@@ -32,6 +32,88 @@ jobs:
           (cd enginego && go test ./...)
           (cd kernel && go test ./...)
 
+      - name: L1 Verify GLSL ES 3.00 shaders (glslangValidator)
+        run: |
+          set -e
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq glslang-tools
+          for sh in native/kizunagpu/shaders/*.vert native/kizunagpu/shaders/*.frag; do
+            echo "Validating $sh ..."
+            glslangValidator "$sh"
+          done
+
+      - name: L2 Build & run host C++17 kizunagpu unit tests (ASan + UBSan)
+        run: |
+          set -e
+          cmake -S native/kizunagpu -B /tmp/kizunagpu-host-test \
+            -DKIZUNAGPU_BUILD_TESTS=ON \
+            -DKIZUNAGPU_ENABLE_SANITIZERS=ON \
+            -DCMAKE_BUILD_TYPE=Debug
+          cmake --build /tmp/kizunagpu-host-test -j"$(nproc)"
+          ctest --test-dir /tmp/kizunagpu-host-test --output-on-failure
+
+      - name: L3 Build Android ARM64 libkizunagpu.so (NDK 27) & verify 16KB ELF + symbols
+        run: |
+          set -e
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null || true
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "ndk;27.3.13750724"
+          NDK="$ANDROID_HOME/ndk/27.3.13750724"
+          cmake -S native/kizunagpu -B /tmp/kizunagpu-android-arm64 \
+            -DCMAKE_TOOLCHAIN_FILE="$NDK/build/cmake/android.toolchain.cmake" \
+            -DANDROID_ABI=arm64-v8a \
+            -DANDROID_PLATFORM=android-23 \
+            -DANDROID_STL=c++_static \
+            -DCMAKE_BUILD_TYPE=Release
+          cmake --build /tmp/kizunagpu-android-arm64 -j"$(nproc)"
+          SO="/tmp/kizunagpu-android-arm64/libkizunagpu.so"
+          ls -lh "$SO"
+          READELF="$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-readelf"
+          NM="$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-nm"
+          echo "=== NEEDED libraries ==="
+          "$READELF" -d "$SO" | grep NEEDED
+          if "$READELF" -d "$SO" | grep -q "libc++_shared.so"; then
+            echo "ERROR: libkizunagpu.so must link c++_static, not libc++_shared.so" >&2
+            exit 1
+          fi
+          echo "=== ELF Program Headers (16KB LOAD alignment check) ==="
+          "$READELF" -l "$SO" | grep -E "Type|LOAD"
+          python3 - "$READELF" "$SO" <<'PYEOF'
+          import subprocess, sys
+          out = subprocess.check_output([sys.argv[1], "-l", sys.argv[2]], text=True)
+          loads = [line for line in out.splitlines() if line.strip().startswith("LOAD")]
+          assert loads, "No LOAD segments found"
+          for line in loads:
+              align = line.split()[-1]
+              assert int(align, 16) >= 0x4000, f"LOAD alignment < 16KB: {line}"
+          print(f"Verified {len(loads)} LOAD segments all >= 16KB (0x4000)")
+          PYEOF
+          echo "=== Exported C ABI & JNI symbols ==="
+          SYMS="$("$NM" -D --defined-only "$SO")"
+          echo "$SYMS"
+          for sym in \
+            kz_gpu_create \
+            kz_gpu_destroy \
+            kz_gpu_get_epoch \
+            kz_gpu_is_ready \
+            kz_gpu_resize \
+            kz_gpu_attach_native_window \
+            kz_gpu_detach_native_window \
+            kz_gpu_alloc_upload \
+            kz_gpu_free_upload \
+            kz_gpu_commit_upload \
+            kz_gpu_evict_textures \
+            kz_gpu_submit_frame \
+            kz_gpu_get_stats \
+            Java_com_kizuna_engine_GpuSurfaceBridge_nativeCreate \
+            Java_com_kizuna_engine_GpuSurfaceBridge_nativeDestroy \
+            Java_com_kizuna_engine_GpuSurfaceBridge_nativeAttachSurface \
+            Java_com_kizuna_engine_GpuSurfaceBridge_nativeDetachSurface \
+            Java_com_kizuna_engine_GpuSurfaceBridge_nativeResizeSurface \
+            Java_com_kizuna_engine_GpuSurfaceBridge_nativeGetEpoch; do
+            echo "$SYMS" | grep -qw "$sym" || { echo "MISSING SYMBOL: $sym" >&2; exit 1; }
+          done
+          echo "All 19 C ABI + JNI symbols verified!"
+
   build-android-arm64:
     needs: go-and-native-tests
     if: github.event_name == 'workflow_dispatch' || !contains(github.event.head_commit.message, '[tests-only]')
@@ -261,9 +343,17 @@ jobs:
 
       - name: Build Go native libraries (android-arm64)
         run: |
+          cmake -S native/kizunagpu -B /tmp/kizunagpu-apk-arm64 \
+            -DCMAKE_TOOLCHAIN_FILE="$ANDROID_NDK_ROOT/build/cmake/android.toolchain.cmake" \
+            -DANDROID_ABI=arm64-v8a \
+            -DANDROID_PLATFORM=android-23 \
+            -DANDROID_STL=c++_static \
+            -DCMAKE_BUILD_TYPE=Release
+          cmake --build /tmp/kizunagpu-apk-arm64 -j"$(nproc)"
           make -C enginego android-arm64
           make -C kernel android-arm64
           mkdir -p app/android/app/src/main/jniLibs/arm64-v8a
+          cp /tmp/kizunagpu-apk-arm64/libkizunagpu.so app/android/app/src/main/jniLibs/arm64-v8a/libkizunagpu.so
           cp enginego/libenginego-android-arm64.so app/android/app/src/main/jniLibs/arm64-v8a/libenginego.so
           cp kernel/libkernel-android-arm64.so app/android/app/src/main/jniLibs/arm64-v8a/libkernel.so
           ls -lh app/android/app/src/main/jniLibs/arm64-v8a/
