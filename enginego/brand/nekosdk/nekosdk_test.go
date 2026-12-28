@@ -1136,4 +1136,38 @@ func TestConfigCameraWorkEffectOnAndMobileDrag(t *testing.T) {
 	if s.motionBlur {
 		t.Fatalf("op=75 fadeout should finish after 60 frames")
 	}
+
+	// Verify op=19 bounce and op=25 zoom run concurrently without canceling each other!
+	mkNode := func(id, op int32, ints map[int]int32, s0 string) AdvNode {
+		var arr [53]int32
+		arr[0] = id
+		arr[3] = op
+		for k, v := range ints {
+			arr[k] = v
+		}
+		var strs [32][]byte
+		if s0 != "" {
+			strs[0] = []byte(s0)
+		}
+		return AdvNode{ID: id, Op: op, Ints: arr, Strs: strs}
+	}
+	sc2 := &AdvScript{
+		StartID: 1,
+		ByID:    map[int32]int{1: 0, 2: 1, 3: 2, 4: 3},
+		Nodes: []AdvNode{
+			mkNode(1, 15, map[int]int32{7: 102, 36: 2}, "cg/test.bmp"),
+			mkNode(2, 19, map[int]int32{4: 102, 5: 1, 36: 3}, "relative_pos_x,10,0,15,linear\nrelative_pos_x,-10,15,15,linear"),
+			mkNode(3, 25, map[int]int32{7: 102, 8: 2000, 9: 2000, 12: 1, 13: 1, 21: 1, 29: 30, 32: 1, 36: 4}, ""),
+			mkNode(4, 5, map[int]int32{36: 0}, ""),
+		},
+	}
+	s2 := New()
+	s2.ui = uiNone
+	s2.scriptCache["scr/concurrent.txt"] = sc2
+	s2.scrScript = "scr/concurrent.txt"
+	s2.scrNodeID = 1
+	_, _ = s2.Run(32)
+	if s2.spriteAnims[102] == nil || len(s2.spriteTweens[102]) == 0 {
+		t.Fatalf("op=19 bounce and op=25 zoom must stay active simultaneously! anim=%v tweens=%d", s2.spriteAnims[102] != nil, len(s2.spriteTweens[102]))
+	}
 }

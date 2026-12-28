@@ -184,6 +184,7 @@ type Session struct {
 	shakeLockedSlots map[int]bool
 	flash                 screenFlash
 	transition            screenTransition
+	transPrevSprites      map[int]spriteObj
 	waitMs                uint32
 	waitRemainingMs       float64
 	motionBlur            bool
@@ -908,9 +909,14 @@ func (s *Session) stepScr() bool {
 		if ms > 4000 {
 			ms = 4000
 		}
-		if s.userCfg.EffectOn && !s.skipMode && kind != 0 && ms >= 50 && (len(s.activeSprites) > 0 || len(s.pendingSprites) > 0) {
+		if s.userCfg.EffectOn && !s.skipMode && kind != 0 && ms >= 50 && s.pendingDirty && (len(s.activeSprites) > 0 || len(s.pendingSprites) > 0) {
 			s.ensureStageBuffers()
-			s.renderStageTo(s.transPrev)
+			// Snapshot active sprite descriptors (not frozen pixels) so live op=19 bounce,
+			// op=25 camera zoom, and shake keep moving smoothly in lockstep during op=9 crossfades!
+			s.transPrevSprites = make(map[int]spriteObj, len(s.activeSprites))
+			for k, v := range s.activeSprites {
+				s.transPrevSprites[k] = v
+			}
 			s.commitPendingSprites()
 			s.transition.start(kind, ms, maskPath)
 			s.waitMs = uint32(ms)
@@ -921,6 +927,7 @@ func (s *Session) stepScr() bool {
 			return true
 		}
 		s.transition = screenTransition{}
+		s.transPrevSprites = nil
 		s.commitPendingSprites()
 		s.scrNodeID = n.Ints[36]
 	case 15:
@@ -956,9 +963,8 @@ func (s *Session) stepScr() bool {
 	case 18: // [画像情報変更] (rinjin.exe 0x4e41fc)
 		slot := int(n.Ints[7])
 		if _, ok := s.pendingSprites[slot]; ok {
-			// Per rinjin.exe 0x4ef3a5/0x4ef53e, SetPos/SetScale stops active sprite anime first.
+			// Bake active op=25 tween on this slot, but preserve independent op=19 spriteAnim bounce.
 			s.bakeSlotLiveState(slot)
-			delete(s.spriteAnims, slot)
 			sp := s.pendingSprites[slot]
 			allowCam := s.userCfg.CameraWork || !isCGSpritePath(sp.Path)
 			if n.Ints[20] != 0 && allowCam {
@@ -999,11 +1005,10 @@ func (s *Session) stepScr() bool {
 	case 25: // [画像情報変更EX] (rinjin.exe 0x46732f / 0x4f0682 / 0x4f0975 / 0x4f0d48)
 		slot := int(n.Ints[7])
 		if _, ok := s.pendingSprites[slot]; ok {
-			// Per rinjin.exe 0x4673de: if Ints[31]!=0 OR slot is currently animating (IsRunning),
-			// discard the previous animation (baking current live state) instead of appending behind it!
-			if n.Ints[31] != 0 || s.isSlotAnimating(slot) {
+			// Replace running op=25 tween (baking its live state) so later zoom-outs are never
+			// shadowed by long 3600f zoom-ins, while preserving independent op=19 bounce anime!
+			if n.Ints[31] != 0 || len(s.spriteTweens[slot]) > 0 {
 				s.bakeSlotLiveState(slot)
-				delete(s.spriteAnims, slot)
 			}
 			sp := s.pendingSprites[slot]
 			prev := sp
@@ -1121,7 +1126,7 @@ func (s *Session) stepScr() bool {
 		slot := int(n.Ints[4])
 		loop := n.Ints[5] != 0
 		raw := decodeSJISBytes(n.Strs[0])
-		s.bakeSlotLiveState(slot)
+		// Keep running op=25 camera zoom/pan alive; op=19 bounce runs concurrently on top.
 		if s.userCfg.EffectOn {
 			if anim := parseSpriteAnimScript(raw, loop); anim != nil {
 				s.spriteAnims[slot] = anim
@@ -1358,6 +1363,7 @@ func (s *Session) stepScr() bool {
 	case 74: // [モーションブラー開始] (rinjin.exe 0x4e5766 -> 0x50059c)
 		if s.userCfg.EffectOn {
 			p := float64(clampInt(int(n.Ints[4]), 1, 320))
+			wasActive := s.motionBlur && s.motionBlurValid
 			s.motionBlur = true
 			s.motionBlurParam = p
 			s.motionBlurFading = false
@@ -1365,7 +1371,9 @@ func (s *Session) stepScr() bool {
 			s.motionBlurFadeDur = 0
 			s.motionBlurFadeElapsed = 0
 			s.motionBlurDecayFrames = 36
-			s.motionBlurValid = false
+			if !wasActive {
+				s.motionBlurValid = false
+			}
 		}
 		s.scrNodeID = n.Ints[36]
 	case 75: // [モーションブラー終了] (rinjin.exe 0x4e5794 -> 0x5005e8)
@@ -3755,8 +3763,12 @@ func msgBottomBtnRect(i int) rect {
 }
 
 func (s *Session) renderStageTo(dst *image.RGBA) {
-	slots := make([]int, 0, len(s.activeSprites))
-	for k := range s.activeSprites {
+	s.renderSpriteMapTo(dst, s.activeSprites)
+}
+
+func (s *Session) renderSpriteMapTo(dst *image.RGBA, sprites map[int]spriteObj) {
+	slots := make([]int, 0, len(sprites))
+	for k := range sprites {
 		slots = append(slots, k)
 	}
 	sort.Ints(slots)
@@ -3782,7 +3794,7 @@ func (s *Session) renderStageTo(dst *image.RGBA) {
 	}
 
 	for _, slot := range slots {
-		sp := s.activeSprites[slot]
+		sp := sprites[slot]
 		if segs := s.spriteTweens[slot]; len(segs) > 0 {
 			sp = applySpriteTweens(sp, segs)
 		}
@@ -3913,9 +3925,10 @@ func (s *Session) renderStageTo(dst *image.RGBA) {
 }
 
 func (s *Session) renderGameplay() {
-	if s.transition.active && s.transPrev != nil && s.userCfg.EffectOn {
+	if s.transition.active && s.transPrevSprites != nil && s.userCfg.EffectOn {
 		s.ensureStageBuffers()
-		s.renderStageTo(s.stageBuf)
+		s.renderSpriteMapTo(s.transPrev, s.transPrevSprites)
+		s.renderSpriteMapTo(s.stageBuf, s.activeSprites)
 		u := s.transition.progress()
 		if s.transition.kind == 2 && s.transition.maskPath != "" {
 			mask := s.loadImage(s.transition.maskPath)
@@ -4332,10 +4345,10 @@ func (s *Session) Advance() (core.Step, error) {
 		return s.step, nil
 	}
 	if s.step == core.StepWait {
-		if s.waitRemainingMs > 0 {
-			s.advanceEffectsBy(time.Duration(s.waitRemainingMs * float64(time.Millisecond)))
-		}
+		// Finish the waited transition/timer cleanly without fast-forwarding unrelated
+		// live bounce (op=19), zoom (op=25), shake, or motion blur effects.
 		s.transition = screenTransition{}
+		s.transPrevSprites = nil
 		s.waitMs = 0
 		s.waitRemainingMs = 0
 		s.step = core.StepContinue

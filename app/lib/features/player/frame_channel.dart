@@ -148,7 +148,7 @@ class FrameBus {
       return false;
     }
     final elapsed = DateTime.now().millisecondsSinceEpoch - _decodeSince;
-    return elapsed >= 24 && elapsed < _decodeStuckMs;
+    return elapsed >= 20 && elapsed < _decodeStuckMs;
   }
 
   void dispose() {

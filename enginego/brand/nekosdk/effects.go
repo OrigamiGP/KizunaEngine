@@ -875,6 +875,7 @@ func (s *Session) clearAllEffects() {
 	s.shakeLockedSlots = make(map[int]bool)
 	s.flash = screenFlash{}
 	s.transition = screenTransition{}
+	s.transPrevSprites = nil
 	s.waitMs = 0
 	s.waitRemainingMs = 0
 	s.motionBlur = false
@@ -898,6 +899,7 @@ func (s *Session) stopEffectsForConfigOff() {
 	s.shake = screenShake{}
 	s.flash = screenFlash{}
 	s.transition = screenTransition{}
+	s.transPrevSprites = nil
 	s.motionBlur = false
 	s.motionBlurParam = 0
 	s.motionBlurFading = false
@@ -972,6 +974,9 @@ func (s *Session) advanceEffectsBy(dt time.Duration) {
 	if s.transition.active {
 		stageMoved = true
 		s.transition.advance(dtMs)
+		if !s.transition.active {
+			s.transPrevSprites = nil
+		}
 	}
 	if s.motionBlur {
 		if stageMoved {

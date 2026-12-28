@@ -384,20 +384,18 @@ class _FrameViewState extends State<FrameView> {
           img.dispose();
           return;
         }
-        // 解码期间又来了更新的帧：丢弃旧图，继续解码最新帧，避免排队。
-        if (_pendingBitmap != decodedBitmap) {
-          img.dispose();
-          continue;
-        }
-        // 接受这张图，但不在这里清 _pending：解码期间可能又来了"只换文字"的发布
-        // （逐字显示时位图不变），那一批 runs 必须跟着同一张位图上屏。
-        // 回到循环顶部按 bitmap 号判断：位图没变就只更新文字，变了就再解一张。
+        // 始终先展示这张已经解码完成的 ui.Image，严禁丢弃已完工帧导致 60fps 流水线饥饿掉帧；
+        // 若解码期间有更新的帧到达，while 循环下一轮会立刻继续解最新帧。
         final old = _image;
         _image = img;
         _imageRuns = _pendingRuns;
         _decodedBitmap = decodedBitmap;
         old?.dispose();
         setState(() {});
+        if (_pendingBitmap == decodedBitmap && identical(_pendingRuns, _imageRuns)) {
+          _pending = null;
+          return;
+        }
       }
     } finally {
       _decoding = false;
@@ -430,15 +428,25 @@ class FrameSourceView extends StatefulWidget {
 }
 
 class _FrameSourceViewState extends State<FrameSourceView> {
-  FrameData? _frame;
-  int _generation = 0;
+  ui.Image? _image;
+  int? _decodedBitmap;
+  Uint8List? _pending;
+  int _pendingWidth = 0;
+  int _pendingHeight = 0;
+  int _pendingBitmap = 0;
+  int _lastGeneration = 0;
+  List<TextRun> _pendingRuns = const <TextRun>[];
+  List<TextRun> _imageRuns = const <TextRun>[];
+  bool _decoding = false;
+  bool _reported = false;
+  FrameBus? _bus;
 
   @override
   void initState() {
     super.initState();
-    _frame = widget.bus.frame.value;
-    _generation = _frame?.generation ?? 0;
+    _bus = widget.bus;
     widget.bus.frame.addListener(_onFrame);
+    _onFrame();
   }
 
   @override
@@ -448,45 +456,122 @@ class _FrameSourceViewState extends State<FrameSourceView> {
       return;
     }
     oldWidget.bus.frame.removeListener(_onFrame);
-    _frame = widget.bus.frame.value;
-    _generation = _frame?.generation ?? 0;
+    _report(false);
+    _bus = widget.bus;
+    _lastGeneration = 0;
     widget.bus.frame.addListener(_onFrame);
+    _onFrame();
   }
 
   @override
   void dispose() {
-    // 监听挂在 bus 上（不是本 widget 上），必须显式摘掉，否则 bus 会一直持有
-    // 已销毁 State 的回调。
     widget.bus.frame.removeListener(_onFrame);
+    _report(false);
+    _bus = null;
+    _image?.dispose();
+    _image = null;
     super.dispose();
   }
 
+  void _report(bool value) {
+    if (value == _reported) {
+      return;
+    }
+    _reported = value;
+    _bus?.setDecoding(value);
+  }
+
+  // 直接在 FrameBus.publish 回调内立刻启动解码，省去先 setState 等下一拍 VSync 再
+  // 经 FrameView.didUpdateWidget 启动解码的整拍延迟；只在 ui.Image 就绪时 setState 一次。
   void _onFrame() {
     final next = widget.bus.frame.value;
-    if (identical(next, _frame) ||
-        (next != null && next.generation == _generation)) {
+    if (next == null) {
+      _pending = null;
       return;
     }
-    _generation = next?.generation ?? 0;
-    if (!mounted) {
-      _frame = next;
+    if (next.generation == _lastGeneration) {
       return;
     }
-    setState(() {
-      _frame = next;
-    });
+    _lastGeneration = next.generation;
+    _pending = next.bytes;
+    _pendingWidth = next.width;
+    _pendingHeight = next.height;
+    _pendingBitmap = next.bitmap;
+    _pendingRuns = next.runs;
+    if (_decoding) {
+      return;
+    }
+    unawaited(_decodeLoop());
+  }
+
+  Future<void> _decodeLoop() async {
+    _decoding = true;
+    _report(true);
+    try {
+      while (mounted) {
+        final bytes = _pending;
+        if (bytes == null) {
+          return;
+        }
+        if (_pendingBitmap == _decodedBitmap && _image != null) {
+          if (!identical(_pendingRuns, _imageRuns)) {
+            _imageRuns = _pendingRuns;
+            if (mounted) {
+              setState(() {});
+            }
+          }
+          _pending = null;
+          return;
+        }
+        final width = _pendingWidth;
+        final height = _pendingHeight;
+        if (width <= 0 || height <= 0) {
+          _decodedBitmap = _pendingBitmap;
+          _pending = null;
+          _imageRuns = _pendingRuns;
+          final old = _image;
+          _image = null;
+          old?.dispose();
+          if (mounted) {
+            setState(() {});
+          }
+          return;
+        }
+        final decodedBitmap = _pendingBitmap;
+        final decodedRuns = _pendingRuns;
+        final ui.Image img;
+        try {
+          img = await decodeRgbaImage(bytes, width, height);
+        } catch (_) {
+          _pending = null;
+          return;
+        }
+        if (!mounted) {
+          img.dispose();
+          return;
+        }
+        // 总是立即上屏刚解码完成的帧，不丢弃已完成工作，杜绝 60fps 流水线饥饿掉帧。
+        final old = _image;
+        _image = img;
+        _imageRuns = (_pendingBitmap == decodedBitmap) ? _pendingRuns : decodedRuns;
+        _decodedBitmap = decodedBitmap;
+        old?.dispose();
+        setState(() {});
+        if (_pendingBitmap == decodedBitmap && identical(_pendingRuns, _imageRuns)) {
+          _pending = null;
+          return;
+        }
+      }
+    } finally {
+      _decoding = false;
+      _report(false);
+    }
   }
 
   @override
   Widget build(BuildContext context) {
-    final frame = _frame;
-    return FrameView(
-      bytes: frame?.bytes,
-      width: frame?.width ?? 0,
-      height: frame?.height ?? 0,
-      bitmap: frame?.bitmap ?? 0,
-      runs: frame?.runs ?? const <TextRun>[],
-      onDecoding: widget.bus.setDecoding,
+    return RepaintBoundary(
+      child: CustomPaint(painter: FramePainter(_image, runs: _imageRuns)),
     );
   }
 }
