@@ -159,6 +159,15 @@ type Session struct {
 	activeSprites  map[int]spriteObj
 	pendingDirty   bool
 
+	// Real-time visual effects & animations (op=19/20, op=25/26, op=50, op=53/54/55/115/140/141)
+	spriteAnims      map[int]*spriteAnim
+	spriteTweens     map[int][]*spriteTweenSeg
+	shake            screenShake
+	shakeLockedSlots map[int]bool
+	flash            screenFlash
+	lastEffectAt     time.Time
+	effectRand       *rand.Rand
+
 	// Rendering caches
 	imgCache   map[string]*image.RGBA
 	thumbCache map[string]*image.RGBA
@@ -275,6 +284,10 @@ func New() *Session {
 		globalVars:         make(map[string]int32),
 		pendingSprites:     make(map[int]spriteObj),
 		activeSprites:      make(map[int]spriteObj),
+		spriteAnims:        make(map[int]*spriteAnim),
+		spriteTweens:       make(map[int][]*spriteTweenSeg),
+		shakeLockedSlots:   make(map[int]bool),
+		effectRand:         rand.New(rand.NewSource(time.Now().UnixNano())),
 		imgCache:           make(map[string]*image.RGBA),
 		thumbCache:         make(map[string]*image.RGBA),
 		audioMatPath:       make(map[string]string),
@@ -477,6 +490,7 @@ func (s *Session) enterTitle() {
 	s.msgVisible = false
 	s.hideMsgBox = false
 	s.musicPlayingIdx = -1
+	s.clearAllEffects()
 	s.step = core.StepAwaitTitle
 	s.stopAudioAll()
 	if s.cfg.TitleBGM != "" {
@@ -493,6 +507,7 @@ func (s *Session) startFlowAt(flowPath string, startNode int32, replay bool) {
 	s.pendingSprites = make(map[int]spriteObj)
 	s.activeSprites = make(map[int]spriteObj)
 	s.pendingDirty = false
+	s.clearAllEffects()
 	s.choices = nil
 	s.choiceImg = ""
 	s.curSpeaker = ""
@@ -779,8 +794,19 @@ func (s *Session) stepScr() bool {
 	}
 	switch n.Op {
 	case 0, 1, 2:
-		if n.Op == 2 && s.pendingDirty {
-			s.commitPendingSprites()
+		if n.Op == 2 {
+			if s.pendingDirty {
+				s.commitPendingSprites()
+			}
+			// Preserve small phase-offset waits (e.g. 25ms) between multi-layer op=19 starts.
+			if n.Ints[4] > 0 && n.Ints[4] <= 200 && len(s.spriteAnims) > 0 {
+				dtFrames := float64(n.Ints[4]) * effectFPS / 1000.0
+				for _, a := range s.spriteAnims {
+					if a != nil && !a.done {
+						a.advance(dtFrames)
+					}
+				}
+			}
 		}
 		s.scrNodeID = n.Ints[36]
 	case 4:
@@ -831,16 +857,28 @@ func (s *Session) stepScr() bool {
 				Alpha:   256,
 				Visible: true,
 			}
+			delete(s.spriteAnims, slot)
+			delete(s.spriteTweens, slot)
 			s.pendingDirty = true
 		}
 		s.scrNodeID = n.Ints[36]
 	case 17:
-		delete(s.pendingSprites, int(n.Ints[4]))
+		slot := int(n.Ints[4])
+		delete(s.pendingSprites, slot)
+		delete(s.spriteAnims, slot)
+		delete(s.spriteTweens, slot)
 		s.pendingDirty = true
 		s.scrNodeID = n.Ints[36]
 	case 18, 25:
 		slot := int(n.Ints[7])
 		if sp, ok := s.pendingSprites[slot]; ok {
+			prev := sp
+			if n.Op == 25 && n.Ints[31] != 0 {
+				if segs := s.spriteTweens[slot]; len(segs) > 0 {
+					prev = applySpriteTweens(sp, segs)
+				}
+				delete(s.spriteTweens, slot)
+			}
 			if n.Ints[20] != 0 {
 				// ints[4]==1 means relative offset (delta), ints[4]==0 means absolute position.
 				if n.Ints[4] == 1 {
@@ -871,10 +909,70 @@ func (s *Session) stepScr() bool {
 			}
 			s.pendingSprites[slot] = sp
 			s.pendingDirty = true
+
+			if n.Op == 25 && n.Ints[29] != 0 && !s.skipMode {
+				dur := int(n.Ints[29])
+				easeOut := false
+				if dur < 0 {
+					dur = -dur
+					easeOut = true
+				}
+				startF := float64(maxInt(0, int(n.Ints[28])))
+				seg := &spriteTweenSeg{
+					startFrame: startF,
+					durFrames:  float64(dur),
+					easingMode: int(n.Ints[30]),
+					easeOut:    easeOut,
+				}
+				hasAny := false
+				if n.Ints[20] != 0 {
+					seg.hasPos = true
+					seg.fromX, seg.fromY = float64(prev.X), float64(prev.Y)
+					seg.toX, seg.toY = float64(sp.X), float64(sp.Y)
+					hasAny = true
+				}
+				if n.Ints[21] != 0 {
+					seg.hasScale = true
+					seg.fromSX, seg.fromSY = float64(prev.ScaleX), float64(prev.ScaleY)
+					seg.toSX, seg.toSY = float64(sp.ScaleX), float64(sp.ScaleY)
+					hasAny = true
+				}
+				if n.Ints[23] != 0 {
+					seg.hasAlpha = true
+					seg.fromA, seg.toA = float64(prev.Alpha), float64(sp.Alpha)
+					hasAny = true
+				}
+				if hasAny {
+					s.spriteTweens[slot] = append(s.spriteTweens[slot], seg)
+					s.dirty = true
+				}
+			} else {
+				delete(s.spriteTweens, slot)
+			}
 		}
+		s.scrNodeID = n.Ints[36]
+	case 19: // [画像情報変更アニメ開始]
+		slot := int(n.Ints[4])
+		loop := n.Ints[5] != 0
+		raw := decodeSJISBytes(n.Strs[0])
+		if anim := parseSpriteAnimScript(raw, loop); anim != nil {
+			s.spriteAnims[slot] = anim
+			s.dirty = true
+		}
+		s.scrNodeID = n.Ints[36]
+	case 20: // [画像情報変更アニメ終了]
+		slot := int(n.Ints[4])
+		if slot == 0 {
+			s.spriteAnims = make(map[int]*spriteAnim)
+		} else {
+			delete(s.spriteAnims, slot)
+		}
+		s.dirty = true
 		s.scrNodeID = n.Ints[36]
 	case 22:
 		s.pendingSprites = make(map[int]spriteObj)
+		s.spriteAnims = make(map[int]*spriteAnim)
+		s.spriteTweens = make(map[int][]*spriteTweenSeg)
 		s.pendingDirty = true
 		s.scrNodeID = n.Ints[36]
 	case 23:
@@ -890,6 +988,10 @@ func (s *Session) stepScr() bool {
 			s.pendingSprites[slot] = sp
 			s.pendingDirty = true
 		}
+		s.scrNodeID = n.Ints[36]
+	case 26: // [画像情報変更EX中断]
+		s.interruptSpriteTween(int(n.Ints[4]))
+		s.dirty = true
 		s.scrNodeID = n.Ints[36]
 	case 30:
 		p := strings.TrimSpace(decodeSJISBytes(n.Strs[0]))
@@ -1034,6 +1136,38 @@ func (s *Session) stepScr() bool {
 			Group:   audioNoTarget,
 		})
 		s.scrNodeID = n.Ints[36]
+	case 50: // [フラッシュ]
+		if !s.skipMode {
+			s.flash.start(int(n.Ints[5]), int(n.Ints[6]), int(n.Ints[7]), int(n.Ints[9]), int(n.Ints[4]), int(n.Ints[11]))
+			s.dirty = true
+		}
+		s.scrNodeID = n.Ints[36]
+	case 53: // [画面揺らし]
+		kind := int(n.Ints[4])
+		if !(s.skipMode && (kind == 4 || kind == 5 || kind == 8)) {
+			if s.effectRand == nil {
+				s.effectRand = rand.New(rand.NewSource(time.Now().UnixNano()))
+			}
+			s.shake.startStandard(kind, float64(n.Ints[5]), s.effectRand)
+			s.dirty = true
+		}
+		s.scrNodeID = n.Ints[36]
+	case 54: // [画面揺らし停止]
+		s.shake.stop(int(n.Ints[4]))
+		s.dirty = true
+		s.scrNodeID = n.Ints[36]
+	case 55: // [画面揺らし_手ブレ]
+		if s.effectRand == nil {
+			s.effectRand = rand.New(rand.NewSource(time.Now().UnixNano()))
+		}
+		s.shake.startHandheld(
+			float64(n.Ints[5]), float64(n.Ints[6]),
+			float64(n.Ints[7]), float64(n.Ints[8]),
+			n.Ints[9] != 0, n.Ints[10] != 0,
+			s.effectRand,
+		)
+		s.dirty = true
+		s.scrNodeID = n.Ints[36]
 	case 60:
 		// Verified across all 33 op 60 [回想再生か？] nodes in scr.pak:
 		// ints[36] = Normal play (!inReplay), ints[37] = Replay mode (inReplay).
@@ -1042,6 +1176,30 @@ func (s *Session) stepScr() bool {
 		} else {
 			s.scrNodeID = n.Ints[37]
 		}
+	case 115: // [画面揺らしEX] (rinjin.exe 0x4e92c5..0x4e932e)
+		s.shake.startEx(
+			float64(n.Ints[11]), float64(n.Ints[5]), float64(n.Ints[6]), float64(n.Ints[7]),
+			float64(n.Ints[12]), float64(n.Ints[8]), float64(n.Ints[9]), float64(n.Ints[10]),
+		)
+		s.dirty = true
+		s.scrNodeID = n.Ints[36]
+	case 140: // [画面揺らしロック]
+		for _, sl := range parseSlotList(decodeSJISBytes(n.Strs[0])) {
+			s.shakeLockedSlots[sl] = true
+		}
+		s.dirty = true
+		s.scrNodeID = n.Ints[36]
+	case 141: // [画面揺らしロック解除]
+		slots := parseSlotList(decodeSJISBytes(n.Strs[0]))
+		if len(slots) == 0 {
+			s.shakeLockedSlots = make(map[int]bool)
+		} else {
+			for _, sl := range slots {
+				delete(s.shakeLockedSlots, sl)
+			}
+		}
+		s.dirty = true
+		s.scrNodeID = n.Ints[36]
 	default:
 		s.scrNodeID = n.Ints[36]
 	}
@@ -1520,6 +1678,12 @@ func (s *Session) Compose(dst unsafe.Pointer, n int) (bool, error) {
 	need := s.width * s.height * 4
 	if n < need {
 		return false, errors.New("nekosdk: compose buffer too small")
+	}
+	if s.ui == uiNone && s.hasActiveEffects() {
+		s.advanceEffects(time.Now())
+		s.dirty = true
+	} else {
+		s.lastEffectAt = time.Time{}
 	}
 	if !s.dirty {
 		return false, nil
@@ -2963,8 +3127,12 @@ func (s *Session) renderGameplay() {
 	}
 	sort.Ints(slots)
 
+	shakeX, shakeY := s.shake.offset()
 	for _, slot := range slots {
 		sp := s.activeSprites[slot]
+		if segs := s.spriteTweens[slot]; len(segs) > 0 {
+			sp = applySpriteTweens(sp, segs)
+		}
 		if !sp.Visible || sp.Alpha <= 0 || sp.Path == "" {
 			continue
 		}
@@ -2994,13 +3162,25 @@ func (s *Session) renderGameplay() {
 				cx = s.width * 72 / 100
 			}
 		}
-		dx := cx + sp.X - dw/2
-		dy := cy + sp.Y - dh/2
+		animDX, animDY := 0, 0
+		if anim := s.spriteAnims[slot]; anim != nil {
+			animDX, animDY = anim.offset()
+		}
+		shDX, shDY := 0, 0
+		if !s.shakeLockedSlots[slot] {
+			shDX, shDY = shakeX, shakeY
+		}
+		dx := cx + sp.X + animDX + shDX - dw/2
+		dy := cy + sp.Y + animDY + shDY - dh/2
 		a := sp.Alpha
 		if a > 255 {
 			a = 255
 		}
 		blitScaledAlpha(s.frame, img, dx, dy, dw, dh, uint8(a))
+	}
+
+	if fa := s.flash.alpha(); fa > 0 {
+		fillRectAlpha(s.frame, rect{0, 0, s.width, s.height}, color.RGBA{s.flash.r, s.flash.g, s.flash.b, fa})
 	}
 
 	// 1:1 native message window matching cfg/init.ini + cfg/msg_button.ini + cfg/msg_button_playview.ini
@@ -3314,6 +3494,7 @@ func (s *Session) exitReplay() {
 	s.curText = ""
 	s.msgVisible = false
 	s.hideMsgBox = false
+	s.clearAllEffects()
 	s.stopAudioAll()
 	if s.returnToCG {
 		s.returnToCG = false
@@ -4265,6 +4446,7 @@ func (s *Session) Load(slot uint32) (core.Step, error) {
 	}
 	s.activeSprites = make(map[int]spriteObj, len(sd.Sprites))
 	s.pendingSprites = make(map[int]spriteObj, len(sd.Sprites))
+	s.clearAllEffects()
 	for k, v := range sd.Sprites {
 		s.activeSprites[k] = v
 		s.pendingSprites[k] = v
@@ -4407,6 +4589,7 @@ func (s *Session) State() core.State {
 	return core.State{
 		Bgm:                  s.bgm,
 		PC:                   uint32(s.scrNodeID),
+		Animating:            s.ui == uiNone && s.hasActiveEffects(),
 		MessageWindowVisible: s.ui == uiNone && s.msgVisible && !s.hideMsgBox,
 		EngineMessageWindow:  engineWin,
 		ReplayActive:         s.inReplay,

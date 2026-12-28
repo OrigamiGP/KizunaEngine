@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 	"unsafe"
 
 	"kizuna/enginego/core"
@@ -700,5 +701,187 @@ func TestNativeMessageBoxAndDLC2BlindSwap(t *testing.T) {
 	s.SetOption(optAutoMode, true)
 	if !s.dirty || !s.autoMode {
 		t.Fatal("SetOption(optAutoMode) must mark frame dirty for active button highlight")
+	}
+}
+
+func TestOp19SpriteAnimParsingLoopPhaseLagAndOp23Preserve(t *testing.T) {
+	animScript := "relative_pos_x,-20,0,15,linear\r\n" +
+		"relative_pos_y,-6,0,15,linear\r\n" +
+		"relative_pos_x,20,15,15,liner\r\n" +
+		"relative_pos_y,6,15,15,linear\r\n" +
+		"relative_pos_y,,30,0,linear\r\n"
+	a := parseSpriteAnimScript(animScript, true)
+	if a == nil || a.cycleFrames != 30 {
+		t.Fatalf("unexpected parsed anim: %+v", a)
+	}
+	if dx, dy := a.offset(); dx != 0 || dy != 0 {
+		t.Fatalf("at t=0 expected (0,0), got (%d,%d)", dx, dy)
+	}
+	a.advance(7.5)
+	if dx, dy := a.offset(); dx != -10 || dy != -3 {
+		t.Fatalf("at t=7.5 expected (-10,-3), got (%d,%d)", dx, dy)
+	}
+	a.advance(7.5)
+	if dx, dy := a.offset(); dx != -20 || dy != -6 {
+		t.Fatalf("at t=15 expected (-20,-6), got (%d,%d)", dx, dy)
+	}
+	a.advance(15)
+	if dx, dy := a.offset(); dx != 0 || dy != 0 {
+		t.Fatalf("at t=30 loop wrap expected (0,0), got (%d,%d)", dx, dy)
+	}
+
+	// Missing comma typo from ep_000_005_020_100c.txt
+	typo := parseSpriteAnimScript("relative_pos_x-10,0,70,liner", true)
+	if typo == nil {
+		t.Fatal("parser must tolerate missing comma typo relative_pos_x-10,0,70,liner")
+	}
+	typo.advance(35)
+	if dx, _ := typo.offset(); dx != -5 {
+		t.Fatalf("typo anim halfway expected -5, got %d", dx)
+	}
+
+	// Verify op=19 -> op=2 (25ms phase lag) -> op=19 -> op=23 preserves anim -> op=20 stops anim
+	mkNode := func(id, op int32, ints map[int]int32, s0 string) AdvNode {
+		var arr [53]int32
+		arr[0] = id
+		arr[3] = op
+		for k, v := range ints {
+			arr[k] = v
+		}
+		var strs [32][]byte
+		if s0 != "" {
+			strs[0] = []byte(s0)
+		}
+		return AdvNode{ID: id, Op: op, Ints: arr, Strs: strs}
+	}
+	sc := &AdvScript{
+		StartID: 1,
+		ByID:    map[int32]int{1: 0, 2: 1, 3: 2, 4: 3, 5: 4, 6: 5, 7: 6, 8: 7},
+		Nodes: []AdvNode{
+			mkNode(1, 15, map[int]int32{7: 102, 36: 2}, "cg/a.bmp"),
+			mkNode(2, 19, map[int]int32{4: 102, 5: 1, 36: 3}, animScript),
+			mkNode(3, 2, map[int]int32{4: 50, 36: 4}, ""), // 50ms = 3 frames phase offset
+			mkNode(4, 19, map[int]int32{4: 110, 5: 1, 36: 5}, animScript),
+			mkNode(5, 23, map[int]int32{7: 102, 36: 6}, "cg/b.bmp"),
+			mkNode(6, 5, map[int]int32{36: 7}, ""),
+			mkNode(7, 20, map[int]int32{4: 102, 36: 8}, ""),
+			mkNode(8, 5, map[int]int32{36: 0}, ""),
+		},
+	}
+	s := New()
+	s.ui = uiNone
+	s.scriptCache["scr/anim.txt"] = sc
+	s.scrScript = "scr/anim.txt"
+	s.scrNodeID = 1
+	_, _ = s.Run(32)
+	if !s.State().Animating {
+		t.Fatal("State().Animating must be true while op=19 sprite anim is active")
+	}
+	if s.spriteAnims[102] == nil || s.spriteAnims[110] == nil {
+		t.Fatalf("op=23 must preserve op=19 spriteAnim on slot 102")
+	}
+	if s.spriteAnims[102].elapsed <= s.spriteAnims[110].elapsed {
+		t.Fatalf("op=2 small wait must create phase offset: slot102=%v slot110=%v", s.spriteAnims[102].elapsed, s.spriteAnims[110].elapsed)
+	}
+	// Step past op=20 -> stops slot 102 while slot 110 remains active
+	_, _ = s.Run(16)
+	if s.spriteAnims[102] != nil || s.spriteAnims[110] == nil {
+		t.Fatalf("op=20(102) must stop slot 102 only")
+	}
+}
+
+func TestScreenShakesLockAndFlashLifecycle(t *testing.T) {
+	s := New()
+	s.ui = uiNone
+
+	// Type 8 decaying impact quake starts active and auto-stops after ~250ms
+	s.shake.startStandard(8, 30, s.effectRand)
+	if !s.State().Animating {
+		t.Fatal("active type 8 shake must set State().Animating=true")
+	}
+	s.advanceEffectsBy(300 * time.Millisecond)
+	if s.shake.active {
+		t.Fatal("type 8 decaying quake must auto-stop after 15+ frames")
+	}
+
+	// Type 6 continuous tremor + op=54 decay stop
+	s.shake.startStandard(6, 0, s.effectRand)
+	if !s.shake.active || s.shake.amp != 3.0 {
+		t.Fatalf("type 6 default amp must be 3.0, got %+v", s.shake)
+	}
+	s.shake.stop(10) // 10 frames (~167ms) decay
+	s.advanceEffectsBy(200 * time.Millisecond)
+	if s.shake.active {
+		t.Fatal("op=54 decay stop must deactivate shake after decayFrames")
+	}
+
+	// op=115 EX rhythmic vertical bobbing
+	s.shake.startEx(0, 4, 7, 0, 0, 4, 7, 0)
+	s.advanceEffectsBy(200 * time.Millisecond) // 12 frames -> 84 deg -> sin(84)*4 ≈ 4
+	_, sy := s.shake.offset()
+	if sy == 0 {
+		t.Fatal("op=115 EX vertical bobbing must produce non-zero Y offset")
+	}
+
+	// op=140 lock prevents slot 100 from moving while slot 102 moves
+	s.shakeLockedSlots[100] = true
+	if !s.shakeLockedSlots[100] || s.shakeLockedSlots[102] {
+		t.Fatal("shake lock map mismatch")
+	}
+
+	// op=50 flash fade-in, hold, fade-out & Compose overlay
+	s.shake.stop(0)
+	s.flash.start(255, 255, 255, 100, 100, 100)
+	if !s.State().Animating {
+		t.Fatal("active flash must set State().Animating=true")
+	}
+	s.advanceEffectsBy(150 * time.Millisecond) // mid-hold -> alpha 255
+	if a := s.flash.alpha(); a != 255 {
+		t.Fatalf("expected flash hold alpha 255, got %d", a)
+	}
+	buf := make([]byte, s.width*s.height*4)
+	s.dirty = true
+	dirty, err := s.Compose(unsafe.Pointer(&buf[0]), len(buf))
+	if err != nil || !dirty || buf[0] != 255 || buf[1] != 255 || buf[2] != 255 {
+		t.Fatalf("white flash must render white pixels in Compose: dirty=%v err=%v rgb=(%d,%d,%d)", dirty, err, buf[0], buf[1], buf[2])
+	}
+	s.advanceEffectsBy(200 * time.Millisecond)
+	if s.flash.active || s.State().Animating {
+		t.Fatal("flash must deactivate after fade-out and clear Animating")
+	}
+}
+
+func TestOp25TimedTweenAndOp26Interrupt(t *testing.T) {
+	s := New()
+	s.ui = uiNone
+	s.pendingSprites[102] = spriteObj{Path: "cg/a.bmp", X: 0, Y: 0, ScaleX: 1000, ScaleY: 1000, Alpha: 256, Visible: true}
+	s.commitPendingSprites()
+
+	// Enqueue 60-frame linear tween from X=0 -> X=300, Scale 1000 -> 1200
+	s.pendingSprites[102] = spriteObj{Path: "cg/a.bmp", X: 300, Y: 0, ScaleX: 1200, ScaleY: 1200, Alpha: 256, Visible: true}
+	s.activeSprites[102] = s.pendingSprites[102]
+	s.spriteTweens[102] = []*spriteTweenSeg{{
+		startFrame: 0, durFrames: 60, easingMode: 0,
+		hasPos: true, fromX: 0, toX: 300,
+		hasScale: true, fromSX: 1000, fromSY: 1000, toSX: 1200, toSY: 1200,
+	}}
+
+	if !s.State().Animating {
+		t.Fatal("active op=25 tween must set State().Animating=true")
+	}
+	// Advance 500ms (= 30 frames = halfway)
+	s.advanceEffectsBy(500 * time.Millisecond)
+	mid := applySpriteTweens(s.activeSprites[102], s.spriteTweens[102])
+	if mid.X != 150 || mid.ScaleX != 1100 {
+		t.Fatalf("halfway tween expected X=150 ScaleX=1100, got X=%d ScaleX=%d", mid.X, mid.ScaleX)
+	}
+
+	// op=26 interrupts and bakes intermediate state
+	s.interruptSpriteTween(102)
+	if s.State().Animating {
+		t.Fatal("op=26 interrupt must clear Animating")
+	}
+	if s.activeSprites[102].X != 150 || s.pendingSprites[102].X != 150 {
+		t.Fatalf("op=26 must bake intermediate position (150), got active=%d pending=%d", s.activeSprites[102].X, s.pendingSprites[102].X)
 	}
 }
