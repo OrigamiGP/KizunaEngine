@@ -2,9 +2,11 @@ package tactics
 
 import (
 	"encoding/binary"
+	"math"
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 	"unsafe"
 
 	"kizuna/enginego/core"
@@ -339,5 +341,118 @@ func TestSaveLoadFullStateAndNoDuplicateTitleSummary(t *testing.T) {
 	}
 	if !sawBGM || !sawSE || !sawVoice {
 		t.Fatalf("Load did not restore all audio streams: bgm=%v se=%v voice=%v evs=%+v", sawBGM, sawSE, sawVoice, evs)
+	}
+}
+
+func TestOp58CameraShakeWaitWithoutStoppingVoice(t *testing.T) {
+	writeWords := func(words ...uint32) []byte {
+		b := make([]byte, len(words)*4)
+		for i, w := range words {
+			binary.LittleEndian.PutUint32(b[i*4:], w)
+		}
+		return b
+	}
+	f32 := math.Float32bits
+	buf := writeWords(
+		58, f32(0), f32(30), // camOffset = (0, 30)
+		61, 3,               // waitMode = 3
+		62, 3,               // waitFrames = 3 (50ms)
+		1, 2,                // SET_RET = 2
+		0,                   // YIELD -> StepWait(50ms)
+		58, f32(0), f32(-27),
+		61, 3,
+		62, 3,
+		1, 2,
+		0,
+		58, f32(0), f32(0),
+		1, 1, // wait for dialogue click
+		0,
+	)
+
+	s := New()
+	s.ui = uiNone
+	s.scripts["shake.bin"] = buf
+	s.frames = []scriptFrame{{Script: "shake.bin", PC: 0}}
+	s.step = core.StepContinue
+
+	st, err := s.Run(64)
+	if err != nil || st != core.StepWait || s.State().WaitMs != 50 || s.camOffsetY != 30 {
+		t.Fatalf("step 1 mismatch: st=%v err=%v waitMs=%d camY=%v", st, err, s.State().WaitMs, s.camOffsetY)
+	}
+
+	// Advancing from StepWait must NOT emit stopVoice
+	_ = s.Audio()
+	st, err = s.Advance()
+	if err != nil || st != core.StepWait || s.camOffsetY != -27 {
+		t.Fatalf("step 2 mismatch: st=%v err=%v camY=%v", st, err, s.camOffsetY)
+	}
+	for _, ev := range s.Audio() {
+		if ev.Kind == audioKindStopVoice {
+			t.Fatalf("Advance during StepWait must not cut off playing voice: %+v", ev)
+		}
+	}
+
+	st, err = s.Advance()
+	if err != nil || st != core.StepAwaitInput || s.camOffsetY != 0 {
+		t.Fatalf("step 3 mismatch: st=%v err=%v camY=%v", st, err, s.camOffsetY)
+	}
+}
+
+func TestOp93Op95Op97SmoothTweensAndOp139VariableArgs(t *testing.T) {
+	writeWords := func(words ...uint32) []byte {
+		b := make([]byte, len(words)*4)
+		for i, w := range words {
+			binary.LittleEndian.PutUint32(b[i*4:], w)
+		}
+		return b
+	}
+	f32 := math.Float32bits
+	// Test op=93 white flash fade-in (12f), op=95 pos tween (12f), op=97 scale tween (12f),
+	// plus op=139 type=0 (8 args) and type=4 (6 args) landing cleanly on op=34 SET_LFLAG(99)
+	buf := writeWords(
+		93, 2, 12, 255, 255, 255, 255,
+		95, 13, 12, f32(500), f32(700),
+		97, 13, 12, f32(1.5), f32(1.5),
+		139, 0, 0, 0, 1, 20, 24, 24, 2, // 8 args
+		139, 4, 0, 5, 1, 64, 64,        // 6 args
+		34, 99,                         // SET_LFLAG(99) -> proves PC did not drift!
+		1, 1,
+		0,
+	)
+
+	s := New()
+	s.ui = uiNone
+	s.layers[13].X, s.layers[13].Y = 400, 600
+	s.layers[13].ScaleX, s.layers[13].ScaleY = 1.0, 1.0
+	s.scripts["fx.bin"] = buf
+	s.frames = []scriptFrame{{Script: "fx.bin", PC: 0}}
+	s.step = core.StepContinue
+
+	_, err := s.Run(128)
+	if err != nil {
+		t.Fatalf("Run failed: %v", err)
+	}
+	if !s.localFlags[99] {
+		t.Fatal("op=139 variable-length parsing drifted PC; SET_LFLAG(99) was not reached")
+	}
+	if !s.State().Animating {
+		t.Fatal("active op=93/95/97 tweens must report State().Animating=true")
+	}
+
+	// Halfway through 12 frames = 100ms
+	s.advanceEffectsBy(100 * time.Millisecond)
+	l2, hasC := s.effectiveLayer(2)
+	if !hasC || l2.A < 120 || l2.A > 136 {
+		t.Fatalf("halfway flash alpha expected ~128, got %d (hasC=%v)", l2.A, hasC)
+	}
+	l13, _ := s.effectiveLayer(13)
+	if math.Abs(float64(l13.X-450)) > 2 || math.Abs(float64(l13.ScaleX-1.25)) > 0.02 {
+		t.Fatalf("halfway pos/scale expected (450, 1.25), got (%v, %v)", l13.X, l13.ScaleX)
+	}
+
+	// Finish remaining 120ms -> tweens complete and Animating clears
+	s.advanceEffectsBy(120 * time.Millisecond)
+	if s.State().Animating {
+		t.Fatal("State().Animating must become false after tweens finish")
 	}
 }

@@ -158,8 +158,15 @@ type Session struct {
 	inReplay     bool
 
 	// Graphics state
-	layers     [20]layerObj
-	imgCache   map[string]*image.RGBA
+	layers          [20]layerObj
+	tweens          [20]layerTweens
+	camOffsetX      float32
+	camOffsetY      float32
+	waitMode        uint32
+	waitFrames      uint32
+	waitRemainingMs float64
+	lastEffectAt    time.Time
+	imgCache        map[string]*image.RGBA
 	thumbCache map[string]*image.RGBA
 	frame      *image.RGBA
 	dirty      bool
@@ -440,6 +447,7 @@ func (s *Session) enterTitle() {
 	s.hideMsgBox = false
 	s.musicPlayingIdx = -1
 	s.layers = defaultLayers()
+	s.clearAllEffects()
 	s.stopAudioAll()
 	// Exact match with title.bin pc=504 (op 42: ogg\bgm_12.ogg).
 	if len(s.bgmNames) > 0 {
@@ -477,6 +485,7 @@ func (s *Session) startNewGame() {
 	s.msgVisible = false
 	s.hideMsgBox = false
 	s.layers = defaultLayers()
+	s.clearAllEffects()
 	s.stopAudioAll()
 
 	// Start from NovelFlow.bin (which loads a_001.bin -> a_002.bin -> ...), fallback to a_001.bin
@@ -509,6 +518,7 @@ func (s *Session) startReplay(idx int) {
 	s.msgVisible = false
 	s.hideMsgBox = false
 	s.layers = defaultLayers()
+	s.clearAllEffects()
 	s.stopAudioAll()
 	s.frames = []scriptFrame{{Script: s.replays[idx].script, PC: 0}}
 	s.step = core.StepContinue
@@ -524,7 +534,7 @@ func (s *Session) Run(budget uint32) (core.Step, error) {
 		s.step = core.StepAwaitInput
 		return s.step, nil
 	}
-	if s.step == core.StepAwaitInput || s.step == core.StepAwaitChoice || s.step == core.StepFinished {
+	if s.step == core.StepAwaitInput || s.step == core.StepAwaitChoice || s.step == core.StepWait || s.step == core.StepFinished {
 		return s.step, nil
 	}
 	if budget == 0 {
@@ -655,8 +665,29 @@ func (s *Session) execOne(f *scriptFrame, buf []byte) bool {
 			s.retCode = 0
 			s.dirty = true
 			return false
-		case 2: // Wait for transition frames -> complete immediately for snappy mobile UX
+		case 2: // Wait for transition/shake/fade frames (op=62)
 			s.retCode = 0
+			frames := s.waitFrames
+			s.waitFrames = 0
+			if !s.skipMode && frames > 0 && (frames >= 2 || s.camOffsetX != 0 || s.camOffsetY != 0 || s.hasActiveEffects()) {
+				ms := uint32(math.Round(float64(frames) * 1000.0 / tacticsEffectFPS))
+				if ms < 16 {
+					ms = 16
+				}
+				if ms > 4000 {
+					ms = 4000
+				}
+				s.waitMs = ms
+				s.waitRemainingMs = float64(ms)
+				s.step = core.StepWait
+				s.dirty = true
+				return true
+			}
+			if s.skipMode {
+				s.finishAllTweens()
+			}
+			s.waitMs = 0
+			s.waitRemainingMs = 0
 			s.dirty = true
 			return false
 		case 9, 10: // System menu modal return
@@ -867,10 +898,18 @@ func (s *Session) execOne(f *scriptFrame, buf []byte) bool {
 		_ = readU32(buf, &f.PC)
 	case 55, 57:
 		// no args
-	case 58, 59, 60:
+	case 58: // CAM_OFFSET / SCREEN_SHAKE(dx, dy)
+		s.camOffsetX = readF32(buf, &f.PC)
+		s.camOffsetY = readF32(buf, &f.PC)
+		s.dirty = true
+	case 59, 60:
 		_ = readF32(buf, &f.PC)
 		_ = readF32(buf, &f.PC)
-	case 61, 62, 64, 68, 69, 74, 75:
+	case 61: // WAIT_MODE(mode)
+		s.waitMode = readU32(buf, &f.PC)
+	case 62: // WAIT_FRAMES(frames at 60fps)
+		s.waitFrames = readU32(buf, &f.PC)
+	case 64, 68, 69, 74, 75:
 		_ = readU32(buf, &f.PC)
 	case 63: // SET_VOICE_PREFIX(prefix, ext)
 		pOff := readU32(buf, &f.PC)
@@ -912,6 +951,7 @@ func (s *Session) execOne(f *scriptFrame, buf []byte) bool {
 			s.layers[id].Image = ""
 			s.layers[id].SpriteID = -1
 			s.layers[id].A = 0
+			s.tweens[id] = layerTweens{}
 			s.dirty = true
 		}
 	case 85, 86, 87: // LAYER_MODE0/2/1
@@ -944,21 +984,40 @@ func (s *Session) execOne(f *scriptFrame, buf []byte) bool {
 			s.layers[id].B = clampByte(b)
 			s.layers[id].A = clampByte(a)
 			s.layers[id].Visible = s.layers[id].A > 0
+			s.tweens[id].color = layerColorTween{}
 			s.dirty = true
 		}
-	case 93: // LAYER_COLOR_ANIM(id, frames, r, g, b, a) -> apply target color immediately
+	case 93: // LAYER_COLOR_ANIM(id, frames, r, g, b, a)
 		id := int(readU32(buf, &f.PC))
-		_ = readU32(buf, &f.PC)
+		frames := readU32(buf, &f.PC)
 		r := readU32(buf, &f.PC)
 		g := readU32(buf, &f.PC)
 		b := readU32(buf, &f.PC)
 		a := readU32(buf, &f.PC)
 		if id >= 0 && id < len(s.layers) {
-			s.layers[id].R = clampByte(r)
-			s.layers[id].G = clampByte(g)
-			s.layers[id].B = clampByte(b)
-			s.layers[id].A = clampByte(a)
-			s.layers[id].Visible = s.layers[id].A > 0
+			cur, _ := s.effectiveLayer(id)
+			nr, ng, nb, na := clampByte(r), clampByte(g), clampByte(b), clampByte(a)
+			s.layers[id].R = nr
+			s.layers[id].G = ng
+			s.layers[id].B = nb
+			s.layers[id].A = na
+			s.layers[id].Visible = na > 0
+			if frames > 1 && !s.skipMode && (cur.R != nr || cur.G != ng || cur.B != nb || cur.A != na) {
+				s.tweens[id].color = layerColorTween{
+					active:    true,
+					fromR:     float64(cur.R),
+					fromG:     float64(cur.G),
+					fromB:     float64(cur.B),
+					fromA:     float64(cur.A),
+					toR:       float64(nr),
+					toG:       float64(ng),
+					toB:       float64(nb),
+					toA:       float64(na),
+					durFrames: float64(frames),
+				}
+			} else {
+				s.tweens[id].color = layerColorTween{}
+			}
 			s.dirty = true
 		}
 	case 94: // LAYER_POS(id, x, y)
@@ -968,16 +1027,30 @@ func (s *Session) execOne(f *scriptFrame, buf []byte) bool {
 		if id >= 0 && id < len(s.layers) {
 			s.layers[id].X = x
 			s.layers[id].Y = y
+			s.tweens[id].pos = layerPosTween{}
 			s.dirty = true
 		}
 	case 95: // LAYER_POS_ANIM(id, frames, x, y)
 		id := int(readU32(buf, &f.PC))
-		_ = readU32(buf, &f.PC)
+		frames := readU32(buf, &f.PC)
 		x := readF32(buf, &f.PC)
 		y := readF32(buf, &f.PC)
 		if id >= 0 && id < len(s.layers) {
+			cur, _ := s.effectiveLayer(id)
 			s.layers[id].X = x
 			s.layers[id].Y = y
+			if frames > 1 && !s.skipMode && (cur.X != x || cur.Y != y) {
+				s.tweens[id].pos = layerPosTween{
+					active:    true,
+					fromX:     float64(cur.X),
+					fromY:     float64(cur.Y),
+					toX:       float64(x),
+					toY:       float64(y),
+					durFrames: float64(frames),
+				}
+			} else {
+				s.tweens[id].pos = layerPosTween{}
+			}
 			s.dirty = true
 		}
 	case 96: // LAYER_SCALE(id, sx, sy)
@@ -987,16 +1060,30 @@ func (s *Session) execOne(f *scriptFrame, buf []byte) bool {
 		if id >= 0 && id < len(s.layers) {
 			s.layers[id].ScaleX = sx
 			s.layers[id].ScaleY = sy
+			s.tweens[id].scale = layerScaleTween{}
 			s.dirty = true
 		}
 	case 97: // LAYER_SCALE_ANIM(id, frames, sx, sy)
 		id := int(readU32(buf, &f.PC))
-		_ = readU32(buf, &f.PC)
+		frames := readU32(buf, &f.PC)
 		sx := readF32(buf, &f.PC)
 		sy := readF32(buf, &f.PC)
 		if id >= 0 && id < len(s.layers) {
+			cur, _ := s.effectiveLayer(id)
 			s.layers[id].ScaleX = sx
 			s.layers[id].ScaleY = sy
+			if frames > 1 && !s.skipMode && (cur.ScaleX != sx || cur.ScaleY != sy) {
+				s.tweens[id].scale = layerScaleTween{
+					active:    true,
+					fromSX:    float64(cur.ScaleX),
+					fromSY:    float64(cur.ScaleY),
+					toSX:      float64(sx),
+					toSY:      float64(sy),
+					durFrames: float64(frames),
+				}
+			} else {
+				s.tweens[id].scale = layerScaleTween{}
+			}
 			s.dirty = true
 		}
 	case 98: // LAYER_ROT(id, deg)
@@ -1167,11 +1254,21 @@ func (s *Session) execOne(f *scriptFrame, buf []byte) bool {
 	case 137:
 		_ = readU32(buf, &f.PC)
 		_ = readU32(buf, &f.PC)
-	case 139: // FADE_START(type, layer, time, dir)
+	case 139: // FADE_START(type, slot, param2, dir, [type-specific params per Inraku.exe 0x44d2b0])
+		effType := readU32(buf, &f.PC)
 		_ = readU32(buf, &f.PC)
 		_ = readU32(buf, &f.PC)
 		_ = readU32(buf, &f.PC)
-		_ = readU32(buf, &f.PC)
+		switch effType {
+		case 0:
+			for k := 0; k < 4; k++ {
+				_ = readU32(buf, &f.PC)
+			}
+		case 4:
+			for k := 0; k < 2; k++ {
+				_ = readU32(buf, &f.PC)
+			}
+		}
 	case 141: // FADE_WAIT(id, mode)
 		_ = readU32(buf, &f.PC)
 		_ = readU32(buf, &f.PC)
@@ -1485,6 +1582,16 @@ func (s *Session) Advance() (core.Step, error) {
 	}
 	if s.step == core.StepAwaitChoice {
 		return s.step, nil
+	}
+	if s.step == core.StepWait {
+		if s.waitRemainingMs > 0 {
+			s.advanceEffectsBy(time.Duration(s.waitRemainingMs * float64(time.Millisecond)))
+		}
+		s.waitMs = 0
+		s.waitRemainingMs = 0
+		s.step = core.StepContinue
+		s.dirty = true
+		return s.Run(4096)
 	}
 	s.stopVoice()
 	s.step = core.StepContinue
@@ -2161,6 +2268,15 @@ func (s *Session) Compose(dst unsafe.Pointer, n int) (bool, error) {
 	if n < need {
 		return false, errors.New("tactics: buffer too small")
 	}
+	if s.ui == uiNone && (s.hasActiveEffects() || s.step == core.StepWait) {
+		wasAnim := s.hasActiveEffects()
+		s.advanceEffects(time.Now())
+		if wasAnim {
+			s.dirty = true
+		}
+	} else {
+		s.lastEffectAt = time.Time{}
+	}
 	if !s.dirty {
 		return false, nil
 	}
@@ -2269,12 +2385,16 @@ func blitScaledAlpha(dst *image.RGBA, src *image.RGBA, dx, dy, dw, dh int, alpha
 }
 
 func (s *Session) renderGameplay() {
-	// 1. Background / CG layer 0 (respects layer 0 X/Y pan and ScaleX/ScaleY zoom)
-	if s.layers[0].Image != "" {
-		if bg := s.loadImage(s.layers[0].Image); bg != nil {
+	camX := int(math.Round(float64(s.camOffsetX)))
+	camY := int(math.Round(float64(s.camOffsetY)))
+
+	// 1. Background / CG layer 0 (respects layer 0 X/Y pan, ScaleX/ScaleY zoom, and op=58 camera shake)
+	l0, hasColor0 := s.effectiveLayer(0)
+	if l0.Image != "" {
+		if bg := s.loadImage(l0.Image); bg != nil {
 			b := bg.Bounds()
-			sx := s.layers[0].ScaleX
-			sy := s.layers[0].ScaleY
+			sx := l0.ScaleX
+			sy := l0.ScaleY
 			if sx <= 0 {
 				sx = 1
 			}
@@ -2283,15 +2403,15 @@ func (s *Session) renderGameplay() {
 			}
 			dw := int(math.Round(float64(b.Dx()) * float64(sx)))
 			dh := int(math.Round(float64(b.Dy()) * float64(sy)))
-			cx := s.layers[0].X
-			cy := s.layers[0].Y
+			cx := l0.X
+			cy := l0.Y
 			if cx == 0 && cy == 0 {
 				cx, cy = float32(screenWidth)/2, float32(screenHeight)/2
 			}
-			dx := int(math.Round(float64(cx) - float64(dw)/2.0))
-			dy := int(math.Round(float64(cy) - float64(dh)/2.0))
-			alpha := s.layers[0].A
-			if alpha == 0 {
+			dx := int(math.Round(float64(cx)-float64(dw)/2.0)) + camX
+			dy := int(math.Round(float64(cy)-float64(dh)/2.0)) + camY
+			alpha := l0.A
+			if !hasColor0 && alpha == 0 {
 				alpha = 255
 			}
 			blitScaledAlpha(s.frame, bg, dx, dy, dw, dh, alpha)
@@ -2301,19 +2421,20 @@ func (s *Session) renderGameplay() {
 	// 2. Character sprite layers 13..18 sorted by ZOrder (descending z = behind in Tactics)
 	type drawItem struct {
 		idx int
-		z   float32
+		l   layerObj
 	}
 	var sprites []drawItem
 	for i := 13; i <= 18; i++ {
-		if s.layers[i].Visible && s.layers[i].SpriteID >= 0 && s.layers[i].SpriteID < len(s.spriteTable) && s.layers[i].A > 0 {
-			sprites = append(sprites, drawItem{idx: i, z: s.layers[i].ZOrder})
+		l, _ := s.effectiveLayer(i)
+		if l.Visible && l.SpriteID >= 0 && l.SpriteID < len(s.spriteTable) && l.A > 0 {
+			sprites = append(sprites, drawItem{idx: i, l: l})
 		}
 	}
 	sort.SliceStable(sprites, func(a, b int) bool {
-		return sprites[a].z > sprites[b].z
+		return sprites[a].l.ZOrder > sprites[b].l.ZOrder
 	})
 	for _, it := range sprites {
-		l := s.layers[it.idx]
+		l := it.l
 		reg := s.spriteTable[l.SpriteID]
 		img := s.loadImage(reg.Path)
 		if img == nil {
@@ -2330,14 +2451,14 @@ func (s *Session) renderGameplay() {
 		}
 		dw := int(math.Round(float64(b.Dx()) * float64(sx)))
 		dh := int(math.Round(float64(b.Dy()) * float64(sy)))
-		px := int(math.Round(float64(l.X) - float64(reg.PivotX)*float64(sx)))
-		py := int(math.Round(float64(l.Y) - float64(reg.PivotY)*float64(sy)))
+		px := int(math.Round(float64(l.X)-float64(reg.PivotX)*float64(sx))) + camX
+		py := int(math.Round(float64(l.Y)-float64(reg.PivotY)*float64(sy))) + camY
 		blitScaledAlpha(s.frame, img, px, py, dw, dh, l.A)
 	}
 
-	// 3. Fullscreen fade overlays (layers 2, 12, 19)
+	// 3. Fullscreen fade/flash overlays (layers 2, 12, 19)
 	for _, id := range []int{2, 12, 19} {
-		l := s.layers[id]
+		l, _ := s.effectiveLayer(id)
 		if l.SolidFill && l.Visible && l.A > 0 {
 			fillRectAlpha(s.frame, rect{0, 0, screenWidth, screenHeight}, color.RGBA{l.R, l.G, l.B, l.A})
 		}
@@ -2924,6 +3045,7 @@ func (s *Session) Load(slot uint32) (core.Step, error) {
 		s.cgFlags[k] = v
 	}
 	s.layers = sd.Layers
+	s.clearAllEffects()
 	s.voicePrefix = sd.VoicePrefix
 	s.voiceExt = sd.VoiceExt
 	s.lastVoice = sd.LastVoice
@@ -3059,6 +3181,7 @@ func (s *Session) State() core.State {
 		Bgm:                  s.bgm,
 		PC:                   pc,
 		WaitMs:               s.waitMs,
+		Animating:            s.ui == uiNone && s.hasActiveEffects(),
 		MessageWindowVisible: s.ui == uiNone && s.msgVisible && !s.hideMsgBox,
 		EngineMessageWindow:  engineWin,
 		ReplayActive:         s.inReplay,
