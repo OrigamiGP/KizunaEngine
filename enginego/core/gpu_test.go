@@ -335,15 +335,17 @@ func TestGpuRinjinFormulas(t *testing.T) {
 	}
 
 	// CMotionBlur3D 3-pass persistence at 60fps:
-	// param=200 -> a=100/255 -> 1-(155/255)^3 = 0.77531...
+	// param=200 -> a=100/255 -> 1-(155/255)^3 = 0.7754182...
 	k200 := GpuMotionBlurPersistence(200, 1.0)
-	if !almostEqual32(k200, 0.77531, 1e-4) {
-		t.Fatalf("MotionBlur(200, 1f) = %v, want ~0.77531", k200)
+	want200 := float32(1.0 - math.Pow(155.0/255.0, 3))
+	if !almostEqual32(k200, want200, 1e-5) {
+		t.Fatalf("MotionBlur(200, 1f) = %v, want %v", k200, want200)
 	}
-	// param=300 -> a=150/255 -> 1-(105/255)^3 = 0.93018...
+	// param=300 -> a=150/255 -> 1-(105/255)^3 = 0.9301851...
 	k300 := GpuMotionBlurPersistence(300, 1.0)
-	if !almostEqual32(k300, 0.93018, 1e-4) {
-		t.Fatalf("MotionBlur(300, 1f) = %v, want ~0.93018", k300)
+	want300 := float32(1.0 - math.Pow(105.0/255.0, 3))
+	if !almostEqual32(k300, want300, 1e-5) {
+		t.Fatalf("MotionBlur(300, 1f) = %v, want %v", k300, want300)
 	}
 	// Frame-rate independence: 2 frames at 60fps = k60^2.
 	k200TwoFrames := GpuMotionBlurPersistence(200, 2.0)
