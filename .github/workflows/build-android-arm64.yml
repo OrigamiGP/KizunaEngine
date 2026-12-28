@@ -25,7 +25,7 @@ jobs:
 
       - name: Go GPU protocol unit tests with race detector
         run: |
-          (cd enginego && go test -v -race ./core/... ./wire/... ./capi/...)
+          (cd enginego && go test -v -race ./core/... ./wire/... ./capi/... ./brand/nekosdk/...)
 
       - name: Run full Go unit tests (enginego & kernel)
         run: |

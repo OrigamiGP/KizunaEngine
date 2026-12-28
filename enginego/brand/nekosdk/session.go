@@ -78,7 +78,8 @@ type spriteObj struct {
 	CustomRotPivotY bool   `json:"crpy,omitempty"`
 	RotPivotX       int    `json:"rpx,omitempty"`
 	RotPivotY       int    `json:"rpy,omitempty"`
-	Alpha           int    `json:"alpha"` // 0..256
+	Blur            int    `json:"blur,omitempty"` // op=18 Ints[25]!=0 -> Ints[24] (0..255 Gaussian defocus)
+	Alpha           int    `json:"alpha"`          // 0..256
 	Visible         bool   `json:"visible"`
 }
 
@@ -195,9 +196,22 @@ type Session struct {
 	motionBlurFadeElapsed float64
 	motionBlurDecayFrames float64
 	motionBlurValid       bool
+	noiseActive           bool
+	noiseSeed             float32
 	lastEffectDtFrames    float64
 	lastEffectAt          time.Time
 	effectRand            *rand.Rand
+
+	// GPU Display List state (core.GpuSceneReporter)
+	gpuEnabled     bool
+	gpuEnc         *core.GpuEncoder
+	gpuTracker     *core.GpuTextureTracker
+	gpuNextTexID   uint32
+	gpuTexByKey    map[string]uint32
+	gpuTexMeta     map[uint32]gpuTexAsset
+	gpuUiTexGen    uint32
+	gpuMotionValid bool
+	gpuNeedResetMB bool
 
 	// Rendering caches
 	imgCache   map[string]*image.RGBA
@@ -303,6 +317,7 @@ const (
 	optShowMessageFrame = uint32(0)
 	optSkipOverlay      = uint32(1)
 	optAutoMode         = uint32(2)
+	optGpuCompositing   = uint32(3)
 
 	audioNoTarget       = uint32(0xFFFFFFFF)
 	audioChBGM          = uint32(1)
@@ -346,6 +361,12 @@ func New() *Session {
 		userCfgBackup:      defaultUserConfig(),
 		frame:              image.NewRGBA(image.Rect(0, 0, defaultWidth, defaultHeight)),
 		dirty:              true,
+		gpuEnabled:         true,
+		gpuEnc:             core.NewGpuEncoder(),
+		gpuTracker:         core.NewGpuTextureTracker(core.DefaultGpuTextureBudgetBytes),
+		gpuNextTexID:       gpuFirstAssetTexID,
+		gpuTexByKey:        make(map[string]uint32, 64),
+		gpuTexMeta:         make(map[uint32]gpuTexAsset, 64),
 		showMessageFrame:   true,
 		kodawari:           true,
 		gtMode:             true,
@@ -901,18 +922,27 @@ func (s *Session) stepScr() bool {
 		s.step = core.StepAwaitInput
 		s.dirty = true
 		return true
-	case 9: // [画面更新] (rinjin.exe CTransUpdateCg: crossfade / rule mask wipe)
+	case 9: // [画面更新] (rinjin.exe CTransUpdateCg: Fade/BitmapFade/Blur3/Zoom3/Zyami)
 		kind := int(n.Ints[4])
 		rawMs := int(n.Ints[5])
-		maskPath := strings.TrimSpace(decodeSJISBytes(n.Strs[0]))
+		maskPath := ""
+		if kind == 2 {
+			// Verified from rinjin.exe 0x4e3157: Strs[0] rule mask is ONLY loaded when type==2.
+			maskPath = strings.TrimSpace(decodeSJISBytes(n.Strs[0]))
+		}
 		ms := rawMs * clampInt(s.userCfg.WaitScale, 0, 200) / 100
 		if ms > 4000 {
 			ms = 4000
 		}
-		if s.userCfg.EffectOn && !s.skipMode && kind != 0 && ms >= 50 && s.pendingDirty && (len(s.activeSprites) > 0 || len(s.pendingSprites) > 0) {
+		// Zoom3 (53, 2371x), Blur3 (40, 21x), and Zyami (54, 7x) are self-animating
+		// visual effects even when no sprite changed (!s.pendingDirty).
+		selfAnimatingTrans := kind == 40 || kind == 53 || kind == 54
+		if s.userCfg.EffectOn && !s.skipMode && kind != 0 && ms >= 50 &&
+			(s.pendingDirty || selfAnimatingTrans) &&
+			(len(s.activeSprites) > 0 || len(s.pendingSprites) > 0) {
 			s.ensureStageBuffers()
 			// Snapshot active sprite descriptors (not frozen pixels) so live op=19 bounce,
-			// op=25 camera zoom, and shake keep moving smoothly in lockstep during op=9 crossfades!
+			// op=25 camera zoom, and shake keep moving smoothly in lockstep during op=9 transitions!
 			s.transPrevSprites = make(map[int]spriteObj, len(s.activeSprites))
 			for k, v := range s.activeSprites {
 				s.transPrevSprites[k] = v
@@ -997,6 +1027,10 @@ func (s *Session) stepScr() bool {
 			}
 			if n.Ints[23] != 0 {
 				sp.Alpha = clampInt(int(n.Ints[19]), 0, 256)
+			}
+			if n.Ints[25] != 0 {
+				// Verified from rinjin.exe 0x4e4357 -> CTalkCgImage::SetBlur (0x57b2b0).
+				sp.Blur = clampInt(int(n.Ints[24]), 0, 255)
 			}
 			s.pendingSprites[slot] = sp
 			s.pendingDirty = true
@@ -1324,6 +1358,18 @@ func (s *Session) stepScr() bool {
 			s.dirty = true
 		}
 		s.scrNodeID = n.Ints[36]
+	case 51: // [ノイズ開始]
+		if s.userCfg.EffectOn && !s.skipMode {
+			s.noiseActive = true
+			s.dirty = true
+		}
+		s.scrNodeID = n.Ints[36]
+	case 52: // [ノイズ終了]
+		if s.noiseActive {
+			s.noiseActive = false
+			s.dirty = true
+		}
+		s.scrNodeID = n.Ints[36]
 	case 53: // [画面揺らし]
 		kind := int(n.Ints[4])
 		if s.userCfg.EffectOn && !(s.skipMode && (kind == 4 || kind == 5 || kind == 8)) {
@@ -1373,6 +1419,8 @@ func (s *Session) stepScr() bool {
 			s.motionBlurDecayFrames = 36
 			if !wasActive {
 				s.motionBlurValid = false
+				s.gpuMotionValid = false
+				s.gpuNeedResetMB = true
 			}
 		}
 		s.scrNodeID = n.Ints[36]
@@ -1387,6 +1435,8 @@ func (s *Session) stepScr() bool {
 			s.motionBlurFadeElapsed = 0
 			s.motionBlurDecayFrames = 0
 			s.motionBlurValid = false
+			s.gpuMotionValid = false
+			s.gpuNeedResetMB = true
 		} else {
 			s.motionBlurFading = true
 			s.motionBlurFadeStart = s.motionBlurParam
@@ -5453,6 +5503,11 @@ func (s *Session) SetOption(key uint32, value bool) {
 	case optAutoMode:
 		if s.autoMode != value {
 			s.autoMode = value
+			s.dirty = true
+		}
+	case optGpuCompositing:
+		if s.gpuEnabled != value {
+			s.gpuEnabled = value
 			s.dirty = true
 		}
 	}

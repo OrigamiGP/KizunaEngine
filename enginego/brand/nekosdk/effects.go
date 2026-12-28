@@ -826,7 +826,7 @@ func (s *Session) hasActiveEffects() bool {
 			return true
 		}
 	}
-	if s.shake.active || s.flash.active || s.transition.active || s.waitRemainingMs > 0 {
+	if s.shake.active || s.flash.active || s.transition.active || s.waitRemainingMs > 0 || (s.noiseActive && s.userCfg.EffectOn) {
 		return true
 	}
 	if s.motionBlur && s.userCfg.EffectOn && (s.motionBlurFading || s.motionBlurDecayFrames > 0) {
@@ -886,6 +886,9 @@ func (s *Session) clearAllEffects() {
 	s.motionBlurFadeElapsed = 0
 	s.motionBlurDecayFrames = 0
 	s.motionBlurValid = false
+	s.gpuMotionValid = false
+	s.gpuNeedResetMB = true
+	s.noiseActive = false
 	s.lastEffectDtFrames = 1.0
 	s.lastEffectAt = time.Time{}
 }
@@ -908,6 +911,9 @@ func (s *Session) stopEffectsForConfigOff() {
 	s.motionBlurFadeElapsed = 0
 	s.motionBlurDecayFrames = 0
 	s.motionBlurValid = false
+	s.gpuMotionValid = false
+	s.gpuNeedResetMB = true
+	s.noiseActive = false
 	s.lastEffectDtFrames = 1.0
 	s.lastEffectAt = time.Time{}
 }
@@ -971,6 +977,12 @@ func (s *Session) advanceEffectsBy(dt time.Duration) {
 	if s.flash.active {
 		s.flash.advance(dtMs)
 	}
+	if s.noiseActive || (s.transition.active && s.transition.kind == 54) {
+		s.noiseSeed += float32(dtFrames)
+		if s.noiseSeed > 100000 {
+			s.noiseSeed = 0
+		}
+	}
 	if s.transition.active {
 		stageMoved = true
 		s.transition.advance(dtMs)
@@ -998,6 +1010,8 @@ func (s *Session) advanceEffectsBy(dt time.Duration) {
 				s.motionBlurFadeElapsed = 0
 				s.motionBlurDecayFrames = 0
 				s.motionBlurValid = false
+				s.gpuMotionValid = false
+				s.gpuNeedResetMB = true
 			} else {
 				s.motionBlurParam = s.motionBlurFadeStart * (1.0 - s.motionBlurFadeElapsed/s.motionBlurFadeDur)
 			}
