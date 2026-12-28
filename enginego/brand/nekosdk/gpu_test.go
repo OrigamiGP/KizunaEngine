@@ -182,6 +182,19 @@ func TestNekoGpuZoom3WithoutPendingDirtyAndBlurPass(t *testing.T) {
 }
 
 func TestOp50FlashWaitModeAndOp74GpuContinuity(t *testing.T) {
+	mkNode := func(id, op int32, fields map[int]int32, s0 string) AdvNode {
+		var ints [53]int32
+		ints[0] = id
+		ints[3] = op
+		for k, v := range fields {
+			ints[k] = v
+		}
+		var strs [32][]byte
+		if s0 != "" {
+			strs[0] = []byte(s0)
+		}
+		return AdvNode{ID: id, Op: op, Ints: ints, Strs: strs}
+	}
 	s := New()
 	s.ui = uiNone
 	s.imgCache["cg/a.bmp"] = makeSolidRGBA(1280, 720, color.RGBA{100, 120, 140, 255})
