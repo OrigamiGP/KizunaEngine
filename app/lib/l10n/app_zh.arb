@@ -178,6 +178,8 @@
   "paletteDeepOrange": "深橙色",
   "gameSettingsTitle": "游戏设置",
   "gameSettingsShowMessageFrame": "显示消息框",
+  "gameSettingsHighRefreshRate": "高帧率渲染（60fps）",
+  "gameSettingsHighRefreshRateNote": "提升动态演出流畅度，关闭则限 30fps 省电",
   "gameSettingsRootTitle": "游戏目录",
   "languageSettingsTitle": "语言设置",
   "languageSystem": "系统默认",

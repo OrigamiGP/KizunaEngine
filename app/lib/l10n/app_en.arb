@@ -131,6 +131,8 @@
   "paletteDeepOrange": "Deep orange",
   "gameSettingsTitle": "Game settings",
   "gameSettingsShowMessageFrame": "Show message frame",
+  "gameSettingsHighRefreshRate": "High refresh rate (60fps)",
+  "gameSettingsHighRefreshRateNote": "Smoother animations; disable to cap at 30fps for lower power use",
   "gameSettingsRootTitle": "Game directory",
   "languageSettingsTitle": "Language",
   "languageSystem": "System default",

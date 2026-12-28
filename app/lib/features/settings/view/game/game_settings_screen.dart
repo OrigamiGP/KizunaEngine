@@ -35,6 +35,19 @@ class GameSettingsScreen extends ConsumerWidget {
                     );
               },
             ),
+            SettingsTile.switchTile(
+              leading: const Icon(Icons.speed_outlined),
+              title: Text(l10n.gameSettingsHighRefreshRate),
+              description: Text(l10n.gameSettingsHighRefreshRateNote),
+              initialValue: settings.highRefreshRate,
+              onToggle: (value) {
+                ref
+                    .read(appSettingsProvider.notifier)
+                    .setHighRefreshRate(
+                      value ?? !settings.highRefreshRate,
+                    );
+              },
+            ),
           ],
         ),
       ],

@@ -7,6 +7,7 @@ const String _defaultPaletteId = 'purple';
 class AppSettings {
   final String? gameRoot;
   final bool showMessageFrame;
+  final bool highRefreshRate;
   final bool autoUpdateCheck;
   final AppThemeMode themeMode;
   final String themePaletteId;
@@ -17,6 +18,7 @@ class AppSettings {
   const AppSettings({
     this.gameRoot,
     this.showMessageFrame = true,
+    this.highRefreshRate = true,
     this.autoUpdateCheck = true,
     this.themeMode = AppThemeMode.system,
     this.themePaletteId = _defaultPaletteId,
@@ -29,6 +31,7 @@ class AppSettings {
     String? gameRoot,
     bool clearGameRoot = false,
     bool? showMessageFrame,
+    bool? highRefreshRate,
     bool? autoUpdateCheck,
     AppThemeMode? themeMode,
     String? themePaletteId,
@@ -39,6 +42,7 @@ class AppSettings {
       AppSettings(
         gameRoot: clearGameRoot ? null : (gameRoot ?? this.gameRoot),
         showMessageFrame: showMessageFrame ?? this.showMessageFrame,
+        highRefreshRate: highRefreshRate ?? this.highRefreshRate,
         autoUpdateCheck: autoUpdateCheck ?? this.autoUpdateCheck,
         themeMode: themeMode ?? this.themeMode,
         themePaletteId: themePaletteId ?? this.themePaletteId,
@@ -50,6 +54,7 @@ class AppSettings {
   Map<String, Object?> toJson() => <String, Object?>{
         'gameRoot': gameRoot,
         'showMessageFrame': showMessageFrame,
+        'highRefreshRate': highRefreshRate,
         'autoUpdateCheck': autoUpdateCheck,
         'themeMode': themeMode.name,
         'themePaletteId': themePaletteId,
@@ -65,6 +70,7 @@ class AppSettings {
       // 旧设置文件里没有这个键时也按"开启"处理：引擎渲染的消息窗口是默认形态，
       // 只有玩家显式关过才回落到 Flutter 的 MessageBox。
       showMessageFrame: _asBool(json['showMessageFrame'], true),
+      highRefreshRate: _asBool(json['highRefreshRate'], true),
       autoUpdateCheck: _asBool(json['autoUpdateCheck'], true),
       themeMode: _asThemeMode(json['themeMode']),
       themePaletteId: _asPaletteId(json['themePaletteId']),

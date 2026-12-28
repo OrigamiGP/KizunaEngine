@@ -543,6 +543,9 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
               ref.read(appSettingsProvider).valueOrDefault;
           next.setOption(
               KzOption.showMessageFrame, settings.showMessageFrame);
+          ref
+              .read(playerProvider.notifier)
+              .setHighRefreshRate(settings.highRefreshRate);
         }
       },
     );
@@ -558,6 +561,9 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
                 ref.read(appSettingsProvider).valueOrDefault;
             session.setOption(
                 KzOption.showMessageFrame, settings.showMessageFrame);
+            ref
+                .read(playerProvider.notifier)
+                .setHighRefreshRate(settings.highRefreshRate);
           }
         }
       },
@@ -577,6 +583,17 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
         if (session != null) {
           session.setOption(KzOption.showMessageFrame, next);
         }
+      },
+    );
+    ref.listen(
+      appSettingsProvider.select(
+        (value) => value.valueOrDefault.highRefreshRate,
+      ),
+      (previous, next) {
+        if (previous == next) {
+          return;
+        }
+        ref.read(playerProvider.notifier).setHighRefreshRate(next);
       },
     );
     // 横屏时底部工具条是叠在画面上的（68dp 高）。标题菜单和对话框正文都在

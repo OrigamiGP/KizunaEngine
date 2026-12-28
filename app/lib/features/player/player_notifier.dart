@@ -276,8 +276,13 @@ class PlayerNotifier extends Notifier<PlayerState> {
   // 音频与引擎逻辑队列分开：voice 走 SoLoud.loadFile 可能耗时数秒甚至失败，
   // 和 _tail 共用会让点击后的文本/状态更新排在音频加载后面。
   Future<void> _audioTail = Future<void>.value();
-  // 逻辑 pump 仍按 16ms，但画面合成单独限流到约 30fps。
+  // 逻辑 pump 仍按 16ms；开启高帧率渲染时 Go 引擎也按 14ms 阈值跑满 ~60fps（规避 16ms 定时器 1ms 抖动掉拍）。
   int _lastComposeAt = 0;
+  bool _highRefreshRate = true;
+
+  void setHighRefreshRate(bool value) {
+    _highRefreshRate = value;
+  }
   // 语音/BGM 物化已挪到 Go 后台，播放事件会晚于触发出现；引擎停在 awaitInput 空闲时
   // 不走 _sync（没有 run/pointer），晚到的事件就得等下次点击才播。
   // 故由 ticker 周期兜底轮询（约 8 次/秒的空 RPC，开销可忽略），_audioDraining 防重入。
@@ -1308,7 +1313,10 @@ class PlayerNotifier extends Notifier<PlayerState> {
     // krkr 的 16ms 不是"每 tick 都真的拷一帧"：引擎没送显时 `dirty=false`，C++ 侧
     // 连 memcpy 都不做，只是一次版本号比较 + 一次 RPC。真正的拷贝只发生在有新画面
     // 的那些 tick 上——这正是 60fps 动画需要的节奏。
-    final composeIntervalMs = _bridge?.frameDriven == true ? 16 : 33;
+    // 开启高帧率渲染时 Go 引擎与 krkr 一样跑 60fps；用 14ms 阈值规避 Timer.periodic(16ms)
+    // 偶发提前 1ms 触发导致的 60→30fps 掉拍，实际帧率仍由 16ms tick 与 frameBus.decodeBusy 背压封顶。
+    final composeIntervalMs =
+        (_bridge?.frameDriven == true || _highRefreshRate) ? 14 : 33;
     if (!_busy &&
         _pendingInput == 0 &&
         !_pressSent &&

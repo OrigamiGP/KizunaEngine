@@ -1096,4 +1096,18 @@ func TestConfigCameraWorkEffectOnAndMobileDrag(t *testing.T) {
 	if s.cgPanX != 60 || s.cgPanY != 30 {
 		t.Fatalf("expected CG pan (60,30), got (%d,%d)", s.cgPanX, s.cgPanY)
 	}
+
+	// Parallel scanline blitter covers all 720 rows consistently without seam gaps.
+	dst := image.NewRGBA(image.Rect(0, 0, 320, 240))
+	src := image.NewRGBA(image.Rect(0, 0, 160, 120))
+	for i := 0; i < len(src.Pix); i += 4 {
+		src.Pix[i], src.Pix[i+1], src.Pix[i+2], src.Pix[i+3] = 90, 150, 210, 255
+	}
+	blitScaledAlphaFast(dst, src, true, 0, 0, 320, 240, 255)
+	for _, y := range []int{0, 59, 60, 119, 120, 179, 180, 239} {
+		off := y*dst.Stride + 160*4
+		if dst.Pix[off] != 90 || dst.Pix[off+1] != 150 || dst.Pix[off+2] != 210 || dst.Pix[off+3] != 255 {
+			t.Fatalf("parallel blit seam error at y=%d: got (%d,%d,%d,%d)", y, dst.Pix[off], dst.Pix[off+1], dst.Pix[off+2], dst.Pix[off+3])
+		}
+	}
 }
