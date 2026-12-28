@@ -21,7 +21,6 @@ namespace {
 
 constexpr const char* kLogTag = "KizunaGPU";
 constexpr uint32_t kMaxQueuedFrames = 3;
-constexpr float kPi = 3.14159265358979323846f;
 
 #define LOGI(...) __android_log_print(ANDROID_LOG_INFO, kLogTag, __VA_ARGS__)
 #define LOGW(...) __android_log_print(ANDROID_LOG_WARN, kLogTag, __VA_ARGS__)
