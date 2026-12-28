@@ -182,15 +182,21 @@ type Session struct {
 	stagedEndState   map[int]spriteObj
 	shake            screenShake
 	shakeLockedSlots map[int]bool
-	flash            screenFlash
-	transition       screenTransition
-	waitMs           uint32
-	waitRemainingMs  float64
-	motionBlur       bool
-	motionBlurAlpha  int
-	motionBlurValid  bool
-	lastEffectAt     time.Time
-	effectRand       *rand.Rand
+	flash                 screenFlash
+	transition            screenTransition
+	waitMs                uint32
+	waitRemainingMs       float64
+	motionBlur            bool
+	motionBlurParam       float64
+	motionBlurFading      bool
+	motionBlurFadeStart   float64
+	motionBlurFadeDur     float64
+	motionBlurFadeElapsed float64
+	motionBlurDecayFrames float64
+	motionBlurValid       bool
+	lastEffectDtFrames    float64
+	lastEffectAt          time.Time
+	effectRand            *rand.Rand
 
 	// Rendering caches
 	imgCache   map[string]*image.RGBA
@@ -907,7 +913,6 @@ func (s *Session) stepScr() bool {
 			s.renderStageTo(s.transPrev)
 			s.commitPendingSprites()
 			s.transition.start(kind, ms, maskPath)
-			s.motionBlurValid = false
 			s.waitMs = uint32(ms)
 			s.waitRemainingMs = float64(ms)
 			s.step = core.StepWait
@@ -1350,16 +1355,36 @@ func (s *Session) stepScr() bool {
 		} else {
 			s.scrNodeID = n.Ints[37]
 		}
-	case 74: // [モーションブラー開始]
-		if s.userCfg.EffectOn && !s.skipMode {
+	case 74: // [モーションブラー開始] (rinjin.exe 0x4e5766 -> 0x50059c)
+		if s.userCfg.EffectOn {
+			p := float64(clampInt(int(n.Ints[4]), 1, 320))
 			s.motionBlur = true
-			s.motionBlurAlpha = clampInt(int(n.Ints[4]), 32, 220)
+			s.motionBlurParam = p
+			s.motionBlurFading = false
+			s.motionBlurFadeStart = 0
+			s.motionBlurFadeDur = 0
+			s.motionBlurFadeElapsed = 0
+			s.motionBlurDecayFrames = 36
 			s.motionBlurValid = false
 		}
 		s.scrNodeID = n.Ints[36]
-	case 75: // [モーションブラー終了]
-		s.motionBlur = false
-		s.motionBlurValid = false
+	case 75: // [モーションブラー終了] (rinjin.exe 0x4e5794 -> 0x5005e8)
+		fadeFrames := int(n.Ints[4])
+		if !s.motionBlur || fadeFrames <= 0 || s.skipMode || !s.userCfg.EffectOn {
+			s.motionBlur = false
+			s.motionBlurParam = 0
+			s.motionBlurFading = false
+			s.motionBlurFadeStart = 0
+			s.motionBlurFadeDur = 0
+			s.motionBlurFadeElapsed = 0
+			s.motionBlurDecayFrames = 0
+			s.motionBlurValid = false
+		} else {
+			s.motionBlurFading = true
+			s.motionBlurFadeStart = s.motionBlurParam
+			s.motionBlurFadeDur = float64(fadeFrames)
+			s.motionBlurFadeElapsed = 0
+		}
 		s.scrNodeID = n.Ints[36]
 	case 115: // [画面揺らしEX] (rinjin.exe 0x4e92c5..0x4e932e)
 		if s.userCfg.EffectOn {
@@ -1779,36 +1804,38 @@ func blitAlpha(dst *image.RGBA, src *image.RGBA, srcRect image.Rectangle, dx, dy
 	sPix := src.Pix
 	dPix := dst.Pix
 	a32 := uint32(alpha)
-	for row := 0; row < y1-y0; row++ {
-		sBase := (sy0+row)*src.Stride + sx0*4
-		dBase := (y0+row)*dst.Stride + x0*4
-		for i := 0; i < w*4; i += 4 {
-			si := sBase + i
-			sa := uint32(sPix[si+3])
-			if sa == 0 {
-				continue
-			}
-			if a32 != 255 {
-				sa = uint32(div255(sa * a32))
+	parallelRows(0, y1-y0, func(startRow, endRow int) {
+		for row := startRow; row < endRow; row++ {
+			sBase := (sy0+row)*src.Stride + sx0*4
+			dBase := (y0+row)*dst.Stride + x0*4
+			for i := 0; i < w*4; i += 4 {
+				si := sBase + i
+				sa := uint32(sPix[si+3])
 				if sa == 0 {
 					continue
 				}
-			}
-			di := dBase + i
-			if sa == 255 {
-				dPix[di+0] = sPix[si+0]
-				dPix[di+1] = sPix[si+1]
-				dPix[di+2] = sPix[si+2]
+				if a32 != 255 {
+					sa = uint32(div255(sa * a32))
+					if sa == 0 {
+						continue
+					}
+				}
+				di := dBase + i
+				if sa == 255 {
+					dPix[di+0] = sPix[si+0]
+					dPix[di+1] = sPix[si+1]
+					dPix[di+2] = sPix[si+2]
+					dPix[di+3] = 255
+					continue
+				}
+				inv := 255 - sa
+				dPix[di+0] = div255(uint32(sPix[si+0])*sa + uint32(dPix[di+0])*inv)
+				dPix[di+1] = div255(uint32(sPix[si+1])*sa + uint32(dPix[di+1])*inv)
+				dPix[di+2] = div255(uint32(sPix[si+2])*sa + uint32(dPix[di+2])*inv)
 				dPix[di+3] = 255
-				continue
 			}
-			inv := 255 - sa
-			dPix[di+0] = div255(uint32(sPix[si+0])*sa + uint32(dPix[di+0])*inv)
-			dPix[di+1] = div255(uint32(sPix[si+1])*sa + uint32(dPix[di+1])*inv)
-			dPix[di+2] = div255(uint32(sPix[si+2])*sa + uint32(dPix[di+2])*inv)
-			dPix[di+3] = 255
 		}
-	}
+	})
 }
 
 // parallelRows splits large horizontal scanline ranges across up to 4 goroutines
@@ -2085,16 +2112,18 @@ func fillRectAlpha(dst *image.RGBA, r rect, c color.RGBA) {
 	cr := uint32(c.R) * sa
 	cg := uint32(c.G) * sa
 	cb := uint32(c.B) * sa
-	for y := y0; y < y1; y++ {
-		dRow := y * dst.Stride
-		for x := x0; x < x1; x++ {
-			di := dRow + x*4
-			dPix[di+0] = div255(cr + uint32(dPix[di+0])*inv)
-			dPix[di+1] = div255(cg + uint32(dPix[di+1])*inv)
-			dPix[di+2] = div255(cb + uint32(dPix[di+2])*inv)
-			dPix[di+3] = 255
+	parallelRows(y0, y1, func(startY, endY int) {
+		for y := startY; y < endY; y++ {
+			dRow := y * dst.Stride
+			for x := x0; x < x1; x++ {
+				di := dRow + x*4
+				dPix[di+0] = div255(cr + uint32(dPix[di+0])*inv)
+				dPix[di+1] = div255(cg + uint32(dPix[di+1])*inv)
+				dPix[di+2] = div255(cb + uint32(dPix[di+2])*inv)
+				dPix[di+3] = 255
+			}
 		}
-	}
+	})
 }
 
 func blendCrossfade(dst, prev, cur *image.RGBA, t uint8) {
@@ -2185,8 +2214,15 @@ func blendMaskWipe(dst, prev, cur, mask *image.RGBA, progress float64) {
 	})
 }
 
-func blendMotionBlur(dst, prev *image.RGBA, trailAlpha uint8) {
-	if trailAlpha == 0 || prev == nil || len(prev.Pix) != len(dst.Pix) {
+// blendAndStoreMotionBlur blends prev (accumulated afterimage buffer) over dst
+// with trailAlpha and stores the blended result back into prev in a single
+// 4-way parallel pass (halving 3.69MB full-frame memory traffic at 60fps).
+func blendAndStoreMotionBlur(dst, prev *image.RGBA, trailAlpha uint8) {
+	if prev == nil || len(prev.Pix) != len(dst.Pix) {
+		return
+	}
+	if trailAlpha == 0 {
+		copy(prev.Pix, dst.Pix)
 		return
 	}
 	a := uint32(trailAlpha)
@@ -2198,10 +2234,13 @@ func blendMotionBlur(dst, prev *image.RGBA, trailAlpha uint8) {
 		start := startY * stride
 		end := endY * stride
 		for i := start; i < end; i += 4 {
-			dPix[i+0] = div255(uint32(pPix[i+0])*a + uint32(dPix[i+0])*inv)
-			dPix[i+1] = div255(uint32(pPix[i+1])*a + uint32(dPix[i+1])*inv)
-			dPix[i+2] = div255(uint32(pPix[i+2])*a + uint32(dPix[i+2])*inv)
-			dPix[i+3] = 255
+			r := div255(uint32(pPix[i+0])*a + uint32(dPix[i+0])*inv)
+			g := div255(uint32(pPix[i+1])*a + uint32(dPix[i+1])*inv)
+			b := div255(uint32(pPix[i+2])*a + uint32(dPix[i+2])*inv)
+			dPix[i+0], pPix[i+0] = r, r
+			dPix[i+1], pPix[i+1] = g, g
+			dPix[i+2], pPix[i+2] = b, b
+			dPix[i+3], pPix[i+3] = 255, 255
 		}
 	})
 }
@@ -3886,12 +3925,17 @@ func (s *Session) renderGameplay() {
 		}
 	} else {
 		s.renderStageTo(s.frame)
-		if s.motionBlur && s.userCfg.EffectOn {
-			s.ensureStageBuffers()
-			if s.motionBlurValid {
-				trail := uint8(clampInt(s.motionBlurAlpha/2, 24, 110))
-				blendMotionBlur(s.frame, s.blurBuf, trail)
-			}
+	}
+
+	// 1:1 rinjin.exe 0x500db3 -> CMotionBlur::Render (0x5bca59..0x5bcb6b):
+	// runs after stage/transition rendering (before message window), accumulating
+	// 3-pass ghosting trails (~77.5% persistence for param=200, ~93.0% for param=300).
+	if s.motionBlur && s.userCfg.EffectOn {
+		s.ensureStageBuffers()
+		if s.motionBlurValid {
+			trail := motionBlurTrailAlpha(s.motionBlurParam, s.lastEffectDtFrames)
+			blendAndStoreMotionBlur(s.frame, s.blurBuf, trail)
+		} else {
 			copy(s.blurBuf.Pix, s.frame.Pix)
 			s.motionBlurValid = true
 		}

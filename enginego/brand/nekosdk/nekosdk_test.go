@@ -1110,4 +1110,30 @@ func TestConfigCameraWorkEffectOnAndMobileDrag(t *testing.T) {
 			t.Fatalf("parallel blit seam error at y=%d: got (%d,%d,%d,%d)", y, dst.Pix[off], dst.Pix[off+1], dst.Pix[off+2], dst.Pix[off+3])
 		}
 	}
+
+	// Verify 1:1 PC CMotionBlur persistence math (param=200 -> ~198/255, param=300 -> ~237/255)
+	// and op=75 60-frame fade-out ramp.
+	a200 := motionBlurTrailAlpha(200, 1.0)
+	a300 := motionBlurTrailAlpha(300, 1.0)
+	if a200 < 195 || a200 > 201 {
+		t.Fatalf("param=200 3-pass PC trail expected ~198/255, got %d", a200)
+	}
+	if a300 < 234 || a300 > 240 {
+		t.Fatalf("param=300 3-pass PC trail expected ~237/255, got %d", a300)
+	}
+	s.ui = uiNone
+	s.motionBlur = true
+	s.motionBlurParam = 200
+	s.motionBlurFading = true
+	s.motionBlurFadeStart = 200
+	s.motionBlurFadeDur = 60
+	s.motionBlurFadeElapsed = 0
+	s.advanceEffectsBy(500 * time.Millisecond) // 30 frames -> param ~100 (<128 single pass)
+	if !s.motionBlur || s.motionBlurParam < 95 || s.motionBlurParam > 105 {
+		t.Fatalf("mid op=75 fadeout expected param ~100, got active=%v param=%.1f", s.motionBlur, s.motionBlurParam)
+	}
+	s.advanceEffectsBy(600 * time.Millisecond) // >60 frames -> cleanly finished
+	if s.motionBlur {
+		t.Fatalf("op=75 fadeout should finish after 60 frames")
+	}
 }

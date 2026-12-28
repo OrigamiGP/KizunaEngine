@@ -876,8 +876,8 @@ class EngineBridge {
       final dirty = reader.boolean(KzField.f17);
       if (dirty) {
         // 回包到达即代表 Go 侧已经写完这块缓冲（invoke 是同步 FFI），
-        // 这里在主 isolate 上一次 memcpy 把它搬进调用方的 Uint8List。
-        dst.setAll(0, buffer.asTypedList(dst.length));
+        // 使用 setRange 直接走原生 memmove 拷入调用方 Uint8List，避免 setAll 退化为逐字节循环。
+        dst.setRange(0, dst.length, buffer.asTypedList(dst.length));
       }
       // f104 与 dirty 无关：原生侧每次合成都会重新排版并返回，dirty 只描述位图。
       // 旧库不写这个字段时 _parseTextRuns 得到空列表（宿主不叠文字，退化成整帧位图）。

@@ -829,7 +829,41 @@ func (s *Session) hasActiveEffects() bool {
 	if s.shake.active || s.flash.active || s.transition.active || s.waitRemainingMs > 0 {
 		return true
 	}
+	if s.motionBlur && s.userCfg.EffectOn && (s.motionBlurFading || s.motionBlurDecayFrames > 0) {
+		return true
+	}
 	return false
+}
+
+// motionBlurTrailAlpha computes the exact 1:1 PC CMotionBlur persistence alpha
+// per rinjin.exe 0x5bca7a..0x5bcaff:
+//   - param >= 128 (all op=74 calls pass 200 or 300): draws previous accumulated buffer
+//     3 consecutive times with alpha = (param >> 1) / 255 -> k60 = 1 - (1 - a)^3
+//     (param=200 -> 198/255 = 77.5% trail; param=300 -> 237/255 = 93.0% trail)
+//   - 0 < param < 128 (during op=75 60f fade-out): draws once with alpha = param / 255
+// Scaled by real elapsed dtFrames (k = k60^dtFrames) for frame-rate-independent decay.
+func motionBlurTrailAlpha(param, dtFrames float64) uint8 {
+	p := int(math.Round(param))
+	if p <= 0 {
+		return 0
+	}
+	var k60 float64
+	if p >= 128 {
+		a := float64(clampInt(p>>1, 0, 255)) / 255.0
+		oneMinusA := 1.0 - a
+		k60 = 1.0 - oneMinusA*oneMinusA*oneMinusA
+	} else {
+		k60 = float64(p) / 255.0
+	}
+	if dtFrames <= 0 {
+		dtFrames = 1.0
+	} else if dtFrames < 0.25 {
+		dtFrames = 0.25
+	} else if dtFrames > 4.0 {
+		dtFrames = 4.0
+	}
+	k := math.Pow(k60, dtFrames)
+	return uint8(clampInt(int(math.Round(k*255.0)), 0, 250))
 }
 
 func (s *Session) clearAllEffects() {
@@ -844,7 +878,14 @@ func (s *Session) clearAllEffects() {
 	s.waitMs = 0
 	s.waitRemainingMs = 0
 	s.motionBlur = false
+	s.motionBlurParam = 0
+	s.motionBlurFading = false
+	s.motionBlurFadeStart = 0
+	s.motionBlurFadeDur = 0
+	s.motionBlurFadeElapsed = 0
+	s.motionBlurDecayFrames = 0
 	s.motionBlurValid = false
+	s.lastEffectDtFrames = 1.0
 	s.lastEffectAt = time.Time{}
 }
 
@@ -858,7 +899,14 @@ func (s *Session) stopEffectsForConfigOff() {
 	s.flash = screenFlash{}
 	s.transition = screenTransition{}
 	s.motionBlur = false
+	s.motionBlurParam = 0
+	s.motionBlurFading = false
+	s.motionBlurFadeStart = 0
+	s.motionBlurFadeDur = 0
+	s.motionBlurFadeElapsed = 0
+	s.motionBlurDecayFrames = 0
 	s.motionBlurValid = false
+	s.lastEffectDtFrames = 1.0
 	s.lastEffectAt = time.Time{}
 }
 
@@ -885,13 +933,19 @@ func (s *Session) advanceEffectsBy(dt time.Duration) {
 	}
 	dtMs := float64(dt) / float64(time.Millisecond)
 	dtFrames := dtMs * effectFPS / 1000.0
+	s.lastEffectDtFrames = dtFrames
 
+	stageMoved := false
 	for _, a := range s.spriteAnims {
 		if a != nil && !a.done {
 			a.advance(dtFrames)
+			stageMoved = true
 		}
 	}
 	for slot, segs := range s.spriteTweens {
+		if len(segs) > 0 {
+			stageMoved = true
+		}
 		kept := segs[:0]
 		for _, seg := range segs {
 			seg.elapsed += dtFrames
@@ -906,6 +960,7 @@ func (s *Session) advanceEffectsBy(dt time.Duration) {
 		}
 	}
 	if s.shake.active {
+		stageMoved = true
 		if s.effectRand == nil {
 			s.effectRand = rand.New(rand.NewSource(1))
 		}
@@ -915,7 +970,33 @@ func (s *Session) advanceEffectsBy(dt time.Duration) {
 		s.flash.advance(dtMs)
 	}
 	if s.transition.active {
+		stageMoved = true
 		s.transition.advance(dtMs)
+	}
+	if s.motionBlur {
+		if stageMoved {
+			s.motionBlurDecayFrames = 36
+		} else if s.motionBlurDecayFrames > 0 {
+			s.motionBlurDecayFrames -= dtFrames
+			if s.motionBlurDecayFrames < 0 {
+				s.motionBlurDecayFrames = 0
+			}
+		}
+		if s.motionBlurFading {
+			s.motionBlurFadeElapsed += dtFrames
+			if s.motionBlurFadeElapsed >= s.motionBlurFadeDur || s.motionBlurFadeDur <= 0 {
+				s.motionBlur = false
+				s.motionBlurParam = 0
+				s.motionBlurFading = false
+				s.motionBlurFadeStart = 0
+				s.motionBlurFadeDur = 0
+				s.motionBlurFadeElapsed = 0
+				s.motionBlurDecayFrames = 0
+				s.motionBlurValid = false
+			} else {
+				s.motionBlurParam = s.motionBlurFadeStart * (1.0 - s.motionBlurFadeElapsed/s.motionBlurFadeDur)
+			}
+		}
 	}
 	if s.waitRemainingMs > 0 {
 		s.waitRemainingMs -= dtMs

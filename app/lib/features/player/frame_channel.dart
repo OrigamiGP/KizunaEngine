@@ -140,6 +140,17 @@ class FrameBus {
     return now - _decodeSince < _decodeStuckMs;
   }
 
+  /// 60fps 流水线背压：三缓冲池允许 Go 侧合成下一帧与 UI 解码当前帧并行重叠，
+  /// 仅当单帧解码已耗时 >= 24ms（慢设备确实跟不上）时才暂停投喂，
+  /// 避免高速手机因 1ms 时序抖动整拍跳过而从 60fps 骤降到 30fps。
+  bool get decodeBacklogged {
+    if (!_decoding) {
+      return false;
+    }
+    final elapsed = DateTime.now().millisecondsSinceEpoch - _decodeSince;
+    return elapsed >= 24 && elapsed < _decodeStuckMs;
+  }
+
   void dispose() {
     frame.dispose();
   }

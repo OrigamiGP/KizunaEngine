@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:typed_data';
 
+import 'package:flutter/scheduler.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../core/bridge/engine_bridge.dart' hide TextRun;
@@ -259,7 +260,7 @@ class PlayerNotifier extends Notifier<PlayerState> {
   int _pendingHoverY = -1;
   int _pendingDragX = -1;
   int _pendingDragY = -1;
-  Timer? _ticker;
+  Ticker? _ticker;
   Uint8List _pixels = Uint8List(0);
   /// 合成写入目标的轮转池。见 [_nextPixelBuffer]：1080p 一帧 8.3MB，按帧新分配
   /// 会制造 ~500MB/s 的垃圾，GC 直接把渲染线程拖出掉帧。
@@ -276,8 +277,8 @@ class PlayerNotifier extends Notifier<PlayerState> {
   // 音频与引擎逻辑队列分开：voice 走 SoLoud.loadFile 可能耗时数秒甚至失败，
   // 和 _tail 共用会让点击后的文本/状态更新排在音频加载后面。
   Future<void> _audioTail = Future<void>.value();
-  // 逻辑 pump 仍按 16ms；开启高帧率渲染时 Go 引擎也按 14ms 阈值跑满 ~60fps（规避 16ms 定时器 1ms 抖动掉拍）。
-  int _lastComposeAt = 0;
+  // 逻辑 pump 仍随 VSync 节拍推进；开启高帧率渲染时按微秒级 14ms 阈值对齐 60Hz/120Hz VSync 跑稳 60fps。
+  int _lastComposeUs = 0;
   bool _highRefreshRate = true;
 
   void setHighRefreshRate(bool value) {
@@ -306,7 +307,7 @@ class PlayerNotifier extends Notifier<PlayerState> {
     _sessionNotifier = sessionNotifier;
     ref.onDispose(() {
       _dead = true;
-      _ticker?.cancel();
+      _ticker?.dispose();
       _ticker = null;
       // FrameView 监听的是这个 ValueNotifier，provider 销毁时必须一起释放，
       // 否则每开一次播放页就漏一个（连同它上面挂着的监听者）。
@@ -500,12 +501,12 @@ class PlayerNotifier extends Notifier<PlayerState> {
         // 存档槽位由引擎的 [data screen] 负责，宿主不需要在启动时读 280 个存档文件：
         // 只把 ready 置位，等引擎停在 AwaitTitle/AwaitInput 后按帧同步。
         state = state.copyWith(ready: true);
-        _ticker?.cancel();
-        // 16ms 是游戏逻辑帧节拍（WAIT FRAME=1 的恢复节奏），不是渲染帧率：
-        // 33ms 会把引擎侧 10–50ms 的 pointer 响应推到下一个 tick，把 60fps 拖成 15fps。
-        _ticker = Timer.periodic(const Duration(milliseconds: 16), (_) {
+        _ticker?.dispose();
+        // 使用 Flutter VSync Ticker 对齐屏幕刷新节拍（60Hz 每拍 / 120Hz 每两拍），
+        // 彻底消除 Timer.periodic(16ms) 与显示 VSync 相位漂移造成的周期性掉帧抖动。
+        _ticker = Ticker((_) {
           _onTick();
-        });
+        })..start();
         await _resolve(await bridge.run(budget: 4096));
       } catch (error) {
         if (!_dead) {
@@ -1313,35 +1314,39 @@ class PlayerNotifier extends Notifier<PlayerState> {
     // krkr 的 16ms 不是"每 tick 都真的拷一帧"：引擎没送显时 `dirty=false`，C++ 侧
     // 连 memcpy 都不做，只是一次版本号比较 + 一次 RPC。真正的拷贝只发生在有新画面
     // 的那些 tick 上——这正是 60fps 动画需要的节奏。
-    // 开启高帧率渲染时 Go 引擎与 krkr 一样跑 60fps；用 14ms 阈值规避 Timer.periodic(16ms)
-    // 偶发提前 1ms 触发导致的 60→30fps 掉拍，实际帧率仍由 16ms tick 与 frameBus.decodeBusy 背压封顶。
-    final composeIntervalMs =
-        (_bridge?.frameDriven == true || _highRefreshRate) ? 14 : 33;
+    // 开启高帧率渲染时 Go 引擎与 krkr 一样锁 60fps：
+    // 1. 使用微秒级 14ms 阈值配合 VSync Ticker：60Hz(16.67ms) 每拍一次、120Hz(8.33ms) 精准每两拍一次，零相位漂移；
+    // 2. 使用 frameBus.decodeBacklogged 允许 CPU 合成(第 N+1 帧)与 UI 纹理解码(第 N 帧)在三缓冲上真流水线并行，
+    //    不再因 1ms 解码重叠整拍跳过导致 60→30fps 忽快忽慢。
+    final highFps = _bridge?.frameDriven == true || _highRefreshRate;
+    final composeIntervalUs = highFps ? 14000 : 30000;
+    final decodeBlocked =
+        highFps ? frameBus.decodeBacklogged : frameBus.decodeBusy;
+    final nowUs = DateTime.now().microsecondsSinceEpoch;
     if (!_busy &&
         _pendingInput == 0 &&
         !_pressSent &&
         !_composing &&
-        !frameBus.decodeBusy &&
+        !decodeBlocked &&
         (state.isAnimating || _needsCompose) &&
-        now - _lastComposeAt >= composeIntervalMs) {
-      _lastComposeAt = now;
+        nowUs - _lastComposeUs >= composeIntervalUs) {
+      _lastComposeUs = nowUs;
       // 不在这里清 _needsCompose：_compose 可能因 bridge==null/_composing/尺寸无效提前返回，
       // 提前清标记会把这个合成请求永久丢掉，表现为"点了没反应，得再点一次"。
       // 改由 _compose 真正开工（置 _composing=true）时才消费，早退时留标记由下一 tick 重试。
       _compose();
     }
     // 语音/BGM 物化已挪到 Go 后台，播放事件会晚于触发出现；引擎停在 awaitInput 空闲时
-    // 没有 _sync 轮询，晚到的事件会一直等到下次点击才播。这里按约 120ms 兜底 drain 一次
-    // （一次空 RPC，开销可忽略），_audioDraining 防重入。
-    // 但要避开两个窗口：用户输入在途（别把空 RPC 排在点击前面）、最近 300ms 内 sync 过
-    // （_sync 已经取走事件，纯属重复）。_audioPollAt 只在真正发包时更新，所以被挡住的
-    // 这段时间不会攒成连续的补发。
+    // 没有 _sync 轮询，晚到的事件会一直等到下次点击才播。这里按约 120ms（动画期放宽至 250ms
+    // 且避开 _composing，防止与 60fps 合成争抢 Go 侧 handle.mu 锁造成掉帧）兜底 drain 一次。
+    final audioPollIntervalMs = state.isAnimating ? 250 : 120;
     if (!_busy &&
         _pendingInput == 0 &&
         !_pressSent &&
+        !_composing &&
         !_audioDraining &&
         now - _syncAt >= 300 &&
-        now - _audioPollAt >= 120) {
+        now - _audioPollAt >= audioPollIntervalMs) {
       _audioPollAt = now;
       _audioDraining = true;
       _drainAudio();
