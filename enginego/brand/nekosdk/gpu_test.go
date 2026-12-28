@@ -29,6 +29,7 @@ func TestNekoGpuZoom3WithoutPendingDirtyAndBlurPass(t *testing.T) {
 	// 1. Place slots 102 (blurred base CG via op=18 Ints[25]=1 Ints[24]=10) and 110 (foreground overlay).
 	s.pendingSprites[102] = spriteObj{Path: "cg/c001.bmp", Anchor: 0, ScaleX: 1100, ScaleY: 1100, Blur: 10, Alpha: 256, Visible: true}
 	s.pendingSprites[110] = spriteObj{Path: "cg/fg110.bmp", Anchor: 0, ScaleX: 1200, ScaleY: 1200, Alpha: 200, Visible: true}
+	s.pendingDirty = true
 	s.commitPendingSprites()
 	if s.pendingDirty {
 		t.Fatalf("pendingDirty should be false right after commitPendingSprites")
