@@ -8,6 +8,7 @@ import 'package:ffi/ffi.dart';
 import '../diagnostics/crash.dart';
 import '../platform/app_paths.dart';
 import '../text/host_text.dart';
+import 'gpu_native.dart';
 import 'native.dart';
 import 'protocol_consts.dart';
 import 'wire.dart';
@@ -231,6 +232,24 @@ typedef TitleMenuItem = ({
 // 待播影片：path 是绝对路径（宿主交给 fvp），serial 用来判重。
 typedef MovieRequest = ({String path, int serial, double audioGain});
 typedef DetectResult = ({String brandId, String brandName});
+typedef GpuCaps = ({
+  bool supported,
+  int width,
+  int height,
+  int protocolVersion,
+});
+typedef GpuComposeResult = ({
+  bool dirty,
+  bool fallbackCpu,
+  bool detached,
+  TextRunSnapshot runs,
+  int width,
+  int height,
+  int framesRendered,
+  int lastFrameUs,
+  int epoch,
+  int glErrors,
+});
 
 // 取请求头里的 seq：每条通道的所有 RPC 共用一个回包端口，靠 seq 配对，
 // 所以 worker 的每条回包都必须带上请求里的 seq（包括 native 库加载失败的兜底应答）。
@@ -354,12 +373,130 @@ void _composeWorkerMain(List<Object?> args) {
     return;
   }
   final engine = bindings;
+  NativeGpuBindings? gpu;
+  bool gpuChecked = false;
+  int gpuSeq = 1;
   incoming.listen((message) {
     final parts = message as List;
     final reply = parts[1] as SendPort;
     if (parts[0] == null) {
       incoming.close();
       reply.send(Uint8List(0));
+      return;
+    }
+    if (parts[0] == 'gpu_compose') {
+      final gpuHandle = parts[2] as int;
+      final surfW = parts[3] as int;
+      final surfH = parts[4] as int;
+      if (!gpuChecked) {
+        gpuChecked = true;
+        gpu = NativeGpuBindings.tryOpen();
+      }
+      final g = gpu;
+      if (g == null || gpuHandle == 0) {
+        reply.send(<Object?>[false, true, false, 0, 0, Uint8List(0), 0, 0, 0, 0]);
+        return;
+      }
+      final epoch = g.getEpoch(gpuHandle);
+      if (epoch == 0) {
+        // Surface temporarily detached (e.g. backgrounding); wait for onSurfaceAvailable.
+        reply.send(<Object?>[false, false, true, 0, 0, Uint8List(0), 0, 0, 0, 0]);
+        return;
+      }
+      try {
+        final w = KzWriter();
+        w.u32(KzField.gpuEpoch, epoch);
+        w.u32(KzField.surfaceWidth, surfW);
+        w.u32(KzField.surfaceHeight, surfH);
+        final seq = gpuSeq++;
+        final rawResp =
+            engine.invoke(handle, kzBuildRequest(KzOp.gpuCompose, seq, w.takeBytes()));
+        final parsed = kzParseResponse(rawResp);
+        if (parsed.status != KzStatus.ok) {
+          reply.send(<Object?>[false, true, false, 0, 0, Uint8List(0), 0, 0, epoch, 0]);
+          return;
+        }
+        final r = parsed.reader;
+        final canvasW = r.u32(KzField.canvasWidth);
+        final canvasH = r.u32(KzField.canvasHeight);
+        final fallbackCpu = r.boolean(KzField.gpuFallbackCpu);
+        if (fallbackCpu) {
+          reply.send(<Object?>[false, true, false, canvasW, canvasH, Uint8List(0), 0, 0, epoch, 0]);
+          return;
+        }
+        final dirty = r.boolean(KzField.f17);
+
+        // 1. Evict textures dropped from Go LRU.
+        final evRaw = r.raw(KzField.gpuEvictions);
+        if (evRaw.length >= 4) {
+          final count = evRaw.length ~/ 4;
+          final bd = ByteData.sublistView(evRaw);
+          final ids = List<int>.generate(
+              count, (i) => bd.getUint32(i * 4, Endian.little));
+          g.evictTextures(gpuHandle, ids);
+        }
+
+        // 2. Zero-Dart-heap texture upload: Go writes directly into C++ staging buffer!
+        r.each(KzField.gpuUploads, (item) {
+          final texId = item.u32(KzField.gpuTexId);
+          final texW = item.u32(KzField.f2);
+          final texH = item.u32(KzField.f3);
+          final texFmt = item.u32(KzField.gpuTexFormat);
+          final byteSize = item.u32(KzField.f25);
+          if (texId == 0 || texW == 0 || texH == 0 || byteSize == 0) {
+            return;
+          }
+          final staging = g.allocUpload(byteSize);
+          if (staging == nullptr) {
+            return;
+          }
+          final rw = KzWriter();
+          rw.u32(KzField.gpuTexId, texId);
+          rw.u64(KzField.f15, staging.address);
+          rw.u32(KzField.f16, byteSize);
+          final rSeq = gpuSeq++;
+          final readResp = engine.invoke(
+              handle, kzBuildRequest(KzOp.gpuReadTexture, rSeq, rw.takeBytes()));
+          final readParsed = kzParseResponse(readResp);
+          final written = readParsed.status == KzStatus.ok
+              ? readParsed.reader.u32(KzField.f25)
+              : 0;
+          if (written == byteSize) {
+            g.commitUpload(
+              nativeHandle: gpuHandle,
+              texId: texId,
+              width: texW,
+              height: texH,
+              format: texFmt,
+              data: staging,
+              byteLen: byteSize,
+            );
+          } else {
+            g.freeUpload(staging);
+          }
+        });
+
+        // 3. Submit compact (~400B) KZDL v1 Display List to GL thread.
+        final dl = r.raw(KzField.gpuDisplayList);
+        if (dl.isNotEmpty) {
+          g.submitFrame(gpuHandle, dl);
+        }
+        final stats = g.getStats(gpuHandle);
+        reply.send(<Object?>[
+          dirty,
+          false,
+          false,
+          canvasW,
+          canvasH,
+          rawResp,
+          stats.framesRendered,
+          stats.lastFrameUs,
+          stats.epoch,
+          stats.glErrors,
+        ]);
+      } catch (_) {
+        reply.send(<Object?>[false, true, false, 0, 0, Uint8List(0), 0, 0, epoch, 0]);
+      }
       return;
     }
     final request = parts[0] as Uint8List;
@@ -470,6 +607,24 @@ class _WorkerChannel {
 
   // 请 worker 关掉自己的输入口并回 ack。返回即代表该 isolate 不会再发起新的 FFI 调用
   // （回调串行，ack 排在它前面所有消息之后）；isolate 已经死过时由 dead 立刻叫醒，不空等。
+  Future<List<Object?>?> invokeGpuCompose(
+      int gpuHandle, int width, int height) async {
+    if (_closed || dead) {
+      return null;
+    }
+    final reply = ReceivePort();
+    try {
+      _port.send(<Object?>['gpu_compose', reply.sendPort, gpuHandle, width, height]);
+      final result = await Future.any<Object?>(<Future<Object?>>[
+        reply.first,
+        _exited.future.then<Object?>((_) => null),
+      ]);
+      return result is List<Object?> ? result : null;
+    } finally {
+      reply.close();
+    }
+  }
+
   Future<void> shutdown() async {
     if (_closed) {
       return;
@@ -518,6 +673,7 @@ class EngineBridge {
   int _composeBufSize = 0;
   // 记录在飞的 compose：dispose 时必须等它写完再释放缓冲，否则会踩已释放内存。
   Future<KzReader>? _composeFlight;
+  Future<List<Object?>?>? _gpuComposeFlight;
   // 旧库不认识 OpFrame(37) 时会回 StatusBadRequest；撞到一次即置 false，
   // 之后调用方直接走 text+state+audio 三连 RPC（等价旧行为），不再白跑一个失败往返。
   bool _frameSupported = true;
@@ -644,6 +800,12 @@ class EngineBridge {
     if (flight != null) {
       try {
         await flight;
+      } catch (_) {}
+    }
+    final gpuFlight = _gpuComposeFlight;
+    if (gpuFlight != null) {
+      try {
+        await gpuFlight;
       } catch (_) {}
     }
     // 2) 关 compose worker 的输入口并等 ack。必须早于第 4 步：主 worker 的 shutdown 会
@@ -814,6 +976,97 @@ class EngineBridge {
     writer.i32(KzField.f13, x);
     writer.i32(KzField.f14, y);
     return _stepOf(await _invoke(KzOp.pointer, writer.takeBytes()));
+  }
+
+  Future<GpuCaps> gpuCaps() async {
+    try {
+      final reader = await _invoke(KzOp.gpuCaps, Uint8List(0));
+      return (
+        supported: reader.boolean(KzField.f1),
+        width: reader.u32(KzField.canvasWidth),
+        height: reader.u32(KzField.canvasHeight),
+        protocolVersion: reader.u32(KzField.gpuProtocolVersion),
+      );
+    } on KzEngineException catch (e) {
+      if (e.status == KzStatus.badRequest) {
+        return (supported: false, width: 0, height: 0, protocolVersion: 0);
+      }
+      rethrow;
+    }
+  }
+
+  /// Runs OpGpuCompose + zero-copy OpGpuReadTexture->libkizunagpu staging upload
+  /// + KZDL submitFrame entirely inside the background compose worker isolate.
+  Future<GpuComposeResult> composeGpuIsolate({
+    required int gpuHandle,
+    required int width,
+    required int height,
+  }) async {
+    final channel = _compose;
+    if (_closed || channel == null || channel.dead || gpuHandle == 0) {
+      return (
+        dirty: false,
+        fallbackCpu: true,
+        detached: false,
+        runs: const <TextRun>[],
+        width: width,
+        height: height,
+        framesRendered: 0,
+        lastFrameUs: 0,
+        epoch: 0,
+        glErrors: 0,
+      );
+    }
+    final flight = channel.invokeGpuCompose(gpuHandle, width, height);
+    _gpuComposeFlight = flight;
+    try {
+      final reply = await flight;
+      if (reply == null || reply.length < 10) {
+        return (
+          dirty: false,
+          fallbackCpu: true,
+          detached: false,
+          runs: const <TextRun>[],
+          width: width,
+          height: height,
+          framesRendered: 0,
+          lastFrameUs: 0,
+          epoch: 0,
+          glErrors: 0,
+        );
+      }
+      final dirty = reply[0] as bool;
+      final fallbackCpu = reply[1] as bool;
+      final detached = reply[2] as bool;
+      final canvasW = reply[3] as int;
+      final canvasH = reply[4] as int;
+      final rawResp = reply[5] as Uint8List;
+      final framesRendered = reply[6] as int;
+      final lastFrameUs = reply[7] as int;
+      final epoch = reply[8] as int;
+      final glErrors = reply[9] as int;
+      var runs = const <TextRun>[];
+      if (!fallbackCpu && !detached && rawResp.length >= 16) {
+        final parsed = kzParseResponse(rawResp);
+        if (parsed.status == KzStatus.ok) {
+          runs = _parseTextRuns(parsed.reader);
+        }
+      }
+      return (
+        dirty: dirty,
+        fallbackCpu: fallbackCpu,
+        detached: detached,
+        runs: runs,
+        width: canvasW,
+        height: canvasH,
+        framesRendered: framesRendered,
+        lastFrameUs: lastFrameUs,
+        epoch: epoch,
+        glErrors: glErrors,
+      );
+    } finally {
+      _gpuComposeFlight = null;
+    }
   }
 
   // 主 worker 上的合成：compose worker 不可用时的回退路径（也保留了改动前的调用方式）。

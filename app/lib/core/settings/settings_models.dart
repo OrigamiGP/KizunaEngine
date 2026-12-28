@@ -8,6 +8,7 @@ class AppSettings {
   final String? gameRoot;
   final bool showMessageFrame;
   final bool highRefreshRate;
+  final bool gpuCompositing;
   final bool autoUpdateCheck;
   final AppThemeMode themeMode;
   final String themePaletteId;
@@ -19,6 +20,7 @@ class AppSettings {
     this.gameRoot,
     this.showMessageFrame = true,
     this.highRefreshRate = true,
+    this.gpuCompositing = true,
     this.autoUpdateCheck = true,
     this.themeMode = AppThemeMode.system,
     this.themePaletteId = _defaultPaletteId,
@@ -32,6 +34,7 @@ class AppSettings {
     bool clearGameRoot = false,
     bool? showMessageFrame,
     bool? highRefreshRate,
+    bool? gpuCompositing,
     bool? autoUpdateCheck,
     AppThemeMode? themeMode,
     String? themePaletteId,
@@ -43,6 +46,7 @@ class AppSettings {
         gameRoot: clearGameRoot ? null : (gameRoot ?? this.gameRoot),
         showMessageFrame: showMessageFrame ?? this.showMessageFrame,
         highRefreshRate: highRefreshRate ?? this.highRefreshRate,
+        gpuCompositing: gpuCompositing ?? this.gpuCompositing,
         autoUpdateCheck: autoUpdateCheck ?? this.autoUpdateCheck,
         themeMode: themeMode ?? this.themeMode,
         themePaletteId: themePaletteId ?? this.themePaletteId,
@@ -55,6 +59,7 @@ class AppSettings {
         'gameRoot': gameRoot,
         'showMessageFrame': showMessageFrame,
         'highRefreshRate': highRefreshRate,
+        'gpuCompositing': gpuCompositing,
         'autoUpdateCheck': autoUpdateCheck,
         'themeMode': themeMode.name,
         'themePaletteId': themePaletteId,
@@ -71,6 +76,7 @@ class AppSettings {
       // 只有玩家显式关过才回落到 Flutter 的 MessageBox。
       showMessageFrame: _asBool(json['showMessageFrame'], true),
       highRefreshRate: _asBool(json['highRefreshRate'], true),
+      gpuCompositing: _asBool(json['gpuCompositing'], true),
       autoUpdateCheck: _asBool(json['autoUpdateCheck'], true),
       themeMode: _asThemeMode(json['themeMode']),
       themePaletteId: _asPaletteId(json['themePaletteId']),

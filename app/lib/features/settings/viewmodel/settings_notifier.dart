@@ -94,6 +94,11 @@ class SettingsNotifier extends AsyncNotifier<AppSettings> {
     await _store(current.copyWith(highRefreshRate: value));
   }
 
+  Future<void> setGpuCompositing(bool value) async {
+    final current = state.valueOrDefault;
+    await _store(current.copyWith(gpuCompositing: value));
+  }
+
   Future<void> setAutoUpdateCheck(bool value) async {
     final current = state.valueOrDefault;
     await _store(current.copyWith(autoUpdateCheck: value));

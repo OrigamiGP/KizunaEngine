@@ -49,6 +49,21 @@ class GameSettingsScreen extends ConsumerWidget {
                     );
               },
             ),
+            SettingsTile.switchTile(
+              leading: const Icon(Icons.layers_outlined),
+              title: const Text('GPU 硬件合成 (OpenGL ES 3.0)'),
+              description: const Text(
+                '原生 GPU 合成双线性缩放、高斯模糊、3-Pass 残影与全部转场；关闭可随时切回 CPU 路径对照',
+              ),
+              initialValue: settings.gpuCompositing,
+              onToggle: (value) {
+                ref
+                    .read(appSettingsProvider.notifier)
+                    .setGpuCompositing(
+                      value ?? !settings.gpuCompositing,
+                    );
+              },
+            ),
             SettingsTile.navigation(
               leading: const Icon(Icons.memory_outlined),
               title: const Text('GPU 硬件合成诊断 (GLES 3.0)'),

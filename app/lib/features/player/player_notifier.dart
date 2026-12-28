@@ -1,10 +1,12 @@
 import 'dart:async';
 import 'dart:typed_data';
 
+import 'package:flutter/foundation.dart' show debugPrint;
 import 'package:flutter/scheduler.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../core/bridge/engine_bridge.dart' hide TextRun;
+import '../../core/bridge/gpu_native.dart';
 import '../../core/bridge/protocol_consts.dart';
 import 'frame_channel.dart';
 import 'frame_painter.dart' show clearTextLayoutCache;
@@ -280,9 +282,101 @@ class PlayerNotifier extends Notifier<PlayerState> {
   // 逻辑 pump 仍随 VSync 节拍推进；开启高帧率渲染时按微秒级 14ms 阈值对齐 60Hz/120Hz VSync 跑稳 60fps。
   int _lastComposeUs = 0;
   bool _highRefreshRate = true;
+  bool _gpuCompositingEnabled = true;
+  bool _gpuSupported = false;
+  bool _gpuActive = false;
+  bool _appPaused = false;
+  GpuSurfaceHandle? _gpuSurface;
+  int _gpuFpsWindowFrames = 0;
+  int _gpuFpsWindowStartMs = 0;
 
   void setHighRefreshRate(bool value) {
     _highRefreshRate = value;
+  }
+
+  void setAppPaused(bool paused) {
+    if (_appPaused == paused) {
+      return;
+    }
+    _appPaused = paused;
+    if (!paused && !_dead) {
+      _needsCompose = true;
+    }
+  }
+
+  Future<void> setGpuCompositing(bool value) async {
+    _gpuCompositingEnabled = value;
+    final bridge = _bridge;
+    if (bridge != null && !_dead) {
+      unawaited(bridge.setOption(KzOption.gpuCompositing, value));
+    }
+    if (!value) {
+      if (_gpuActive) {
+        _gpuActive = false;
+        frameBus.detachGpuSurface();
+        _needsCompose = true;
+      }
+      return;
+    }
+    if (!_gpuActive && _gpuSupported && bridge != null && !_dead) {
+      await _activateGpuSurface(state.width, state.height);
+    }
+  }
+
+  Future<void> _maybeInitGpuSurface(
+      EngineBridge bridge, int width, int height) async {
+    if (bridge.frameDriven || width <= 0 || height <= 0) {
+      return;
+    }
+    try {
+      final caps = await bridge.gpuCaps();
+      if (_dead) return;
+      _gpuSupported = caps.supported;
+      if (!_gpuSupported || !_gpuCompositingEnabled) {
+        return;
+      }
+      await _activateGpuSurface(width, height);
+    } catch (_) {
+      _gpuSupported = false;
+    }
+  }
+
+  Future<void> _activateGpuSurface(int width, int height) async {
+    if (_dead || width <= 0 || height <= 0) return;
+    var surface = _gpuSurface;
+    if (surface == null) {
+      surface = await GpuSurfaceChannel.createSurface(
+        width: width,
+        height: height,
+      );
+      if (_dead) {
+        if (surface != null) {
+          unawaited(GpuSurfaceChannel.disposeSurface(surface.textureId));
+        }
+        return;
+      }
+      if (surface == null) {
+        return;
+      }
+      _gpuSurface = surface;
+    } else {
+      await GpuSurfaceChannel.resizeSurface(
+        textureId: surface.textureId,
+        width: width,
+        height: height,
+      );
+    }
+    if (!_dead && _gpuCompositingEnabled) {
+      _gpuActive = true;
+      _gpuFpsWindowFrames = 0;
+      _gpuFpsWindowStartMs = DateTime.now().millisecondsSinceEpoch;
+      frameBus.attachGpuSurface(
+        textureId: surface.textureId,
+        canvasWidth: width,
+        canvasHeight: height,
+      );
+      _needsCompose = true;
+    }
   }
   // 语音/BGM 物化已挪到 Go 后台，播放事件会晚于触发出现；引擎停在 awaitInput 空闲时
   // 不走 _sync（没有 run/pointer），晚到的事件就得等下次点击才播。
@@ -321,14 +415,26 @@ class PlayerNotifier extends Notifier<PlayerState> {
       } catch (_) {}
       final bridge = _bridge;
       _bridge = null;
+      final gpuSurface = _gpuSurface;
+      _gpuSurface = null;
+      _gpuActive = false;
       try {
         unawaited(_audio.dispose());
       } catch (_) {}
-      if (bridge != null) {
-        try {
-          unawaited(bridge.dispose());
-        } catch (_) {}
-      }
+      // Must wait for bridge.dispose() (which shuts down _compose worker FIFO)
+      // BEFORE destroying libkizunagpu nativeHandle to guarantee zero UAF.
+      unawaited(() async {
+        if (bridge != null) {
+          try {
+            await bridge.dispose();
+          } catch (_) {}
+        }
+        if (gpuSurface != null) {
+          try {
+            await GpuSurfaceChannel.disposeSurface(gpuSurface.textureId);
+          } catch (_) {}
+        }
+      }());
       Future<void>.microtask(() {
         try {
           sessionNotifier.clearIf(bridge);
@@ -500,6 +606,7 @@ class PlayerNotifier extends Notifier<PlayerState> {
         state = state.copyWith(width: opened.width, height: opened.height);
         _pixels = _nextPixelBuffer(opened.width * opened.height * 4);
         await bridge.start();
+        await _maybeInitGpuSurface(bridge, opened.width, opened.height);
         // 存档槽位由引擎的 [data screen] 负责，宿主不需要在启动时读 280 个存档文件：
         // 只把 ready 置位，等引擎停在 AwaitTitle/AwaitInput 后按帧同步。
         state = state.copyWith(ready: true);
@@ -1263,7 +1370,7 @@ class PlayerNotifier extends Notifier<PlayerState> {
   }
 
   void _onTick() {
-    if (_dead) {
+    if (_dead || _appPaused) {
       return;
     }
     final now = DateTime.now().millisecondsSinceEpoch;
@@ -1320,10 +1427,12 @@ class PlayerNotifier extends Notifier<PlayerState> {
     // 1. 使用微秒级 14ms 阈值配合 VSync Ticker：60Hz(16.67ms) 每拍一次、120Hz(8.33ms) 精准每两拍一次，零相位漂移；
     // 2. 使用 frameBus.decodeBacklogged 允许 CPU 合成(第 N+1 帧)与 UI 纹理解码(第 N 帧)在三缓冲上真流水线并行，
     //    不再因 1ms 解码重叠整拍跳过导致 60→30fps 忽快忽慢。
-    final highFps = _bridge?.frameDriven == true || _highRefreshRate;
+    final highFps =
+        _gpuActive || _bridge?.frameDriven == true || _highRefreshRate;
     final composeIntervalUs = highFps ? 14000 : 30000;
-    final decodeBlocked =
-        highFps ? frameBus.decodeBacklogged : frameBus.decodeBusy;
+    final decodeBlocked = _gpuActive
+        ? false
+        : (highFps ? frameBus.decodeBacklogged : frameBus.decodeBusy);
     final nowUs = DateTime.now().microsecondsSinceEpoch;
     if (!_busy &&
         _pendingInput == 0 &&
@@ -1415,6 +1524,65 @@ class PlayerNotifier extends Notifier<PlayerState> {
     // 都保留 _needsCompose，交给下一 tick 重试。
     _needsCompose = false;
     try {
+      final gpuSurface = _gpuSurface;
+      if (_gpuActive && gpuSurface != null) {
+        final gpuRes = await bridge.composeGpuIsolate(
+          gpuHandle: gpuSurface.nativeHandle,
+          width: width,
+          height: height,
+        );
+        if (_dead) {
+          return;
+        }
+        if (gpuRes.detached) {
+          // Surface temporarily torn down (backgrounding); retry when resumed.
+          _needsCompose = true;
+          return;
+        }
+        if (!gpuRes.fallbackCpu) {
+          if (gpuRes.width > 0 &&
+              gpuRes.height > 0 &&
+              (gpuRes.width != width || gpuRes.height != height)) {
+            state = state.copyWith(width: gpuRes.width, height: gpuRes.height);
+            unawaited(GpuSurfaceChannel.resizeSurface(
+              textureId: gpuSurface.textureId,
+              width: gpuRes.width,
+              height: gpuRes.height,
+            ));
+            frameBus.attachGpuSurface(
+              textureId: gpuSurface.textureId,
+              canvasWidth: gpuRes.width,
+              canvasHeight: gpuRes.height,
+            );
+            _needsCompose = true;
+            return;
+          }
+          if (gpuRes.dirty) {
+            final runs = _toFrameRuns(gpuRes.runs);
+            if (!_sameRuns(runs, _publishedRuns)) {
+              _publishedRuns = runs;
+              frameBus.publishGpuRuns(runs);
+            }
+            _gpuFpsWindowFrames++;
+            final nowMs = DateTime.now().millisecondsSinceEpoch;
+            final dtMs = nowMs - _gpuFpsWindowStartMs;
+            if (dtMs >= 2000) {
+              final fps = (_gpuFpsWindowFrames * 1000.0) / dtMs;
+              debugPrint(
+                'KizunaGpuPlayer: fps=${fps.toStringAsFixed(1)} '
+                'epoch=${gpuRes.epoch} frames=${gpuRes.framesRendered} '
+                'lastUs=${gpuRes.lastFrameUs} glErr=${gpuRes.glErrors}',
+              );
+              _gpuFpsWindowFrames = 0;
+              _gpuFpsWindowStartMs = nowMs;
+            }
+          }
+          return;
+        }
+        // Engine requested CPU fallback (e.g. toggled off or unsupported mode).
+        _gpuActive = false;
+        frameBus.detachGpuSurface();
+      }
       // 走 compose 专用 isolate：合成与 pointer/advance/run/frame 现在真并发，
       // 过渡动画期间 30-60ms 的合成不再把点击 RPC 堵在后面。compose isolate 起不来
       // 或中途崩了时，bridge 内部自动回退到主 worker 的 compose，画面不冻结。

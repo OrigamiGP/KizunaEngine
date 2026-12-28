@@ -92,7 +92,11 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
               channel: channel,
             );
       };
-      ref.read(playerProvider.notifier).attachAudio(_RealAudioAdapter(audio));
+      final notifier = ref.read(playerProvider.notifier);
+      notifier.attachAudio(_RealAudioAdapter(audio));
+      final initSettings = ref.read(appSettingsProvider).valueOrDefault;
+      notifier.setHighRefreshRate(initSettings.highRefreshRate);
+      unawaited(notifier.setGpuCompositing(initSettings.gpuCompositing));
       final current = ref.read(playerProvider);
       if (!current.ready && current.error == null) {
         _start();
@@ -102,19 +106,15 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
+    final paused = state != AppLifecycleState.resumed;
+    if (mounted) {
+      ref.read(playerProvider.notifier).setAppPaused(paused);
+    }
     final audio = _audio;
     if (audio == null) {
       return;
     }
-    switch (state) {
-      case AppLifecycleState.resumed:
-        unawaited(audio.setAppPaused(false));
-      case AppLifecycleState.inactive:
-      case AppLifecycleState.hidden:
-      case AppLifecycleState.paused:
-      case AppLifecycleState.detached:
-        unawaited(audio.setAppPaused(true));
-    }
+    unawaited(audio.setAppPaused(paused));
   }
 
   void _stopAudioForExit() {
@@ -543,9 +543,14 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
               ref.read(appSettingsProvider).valueOrDefault;
           next.setOption(
               KzOption.showMessageFrame, settings.showMessageFrame);
+          next.setOption(
+              KzOption.gpuCompositing, settings.gpuCompositing);
           ref
               .read(playerProvider.notifier)
               .setHighRefreshRate(settings.highRefreshRate);
+          unawaited(ref
+              .read(playerProvider.notifier)
+              .setGpuCompositing(settings.gpuCompositing));
         }
       },
     );
@@ -561,9 +566,14 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
                 ref.read(appSettingsProvider).valueOrDefault;
             session.setOption(
                 KzOption.showMessageFrame, settings.showMessageFrame);
+            session.setOption(
+                KzOption.gpuCompositing, settings.gpuCompositing);
             ref
                 .read(playerProvider.notifier)
                 .setHighRefreshRate(settings.highRefreshRate);
+            unawaited(ref
+                .read(playerProvider.notifier)
+                .setGpuCompositing(settings.gpuCompositing));
           }
         }
       },
@@ -594,6 +604,17 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
           return;
         }
         ref.read(playerProvider.notifier).setHighRefreshRate(next);
+      },
+    );
+    ref.listen(
+      appSettingsProvider.select(
+        (value) => value.valueOrDefault.gpuCompositing,
+      ),
+      (previous, next) {
+        if (previous == next) {
+          return;
+        }
+        unawaited(ref.read(playerProvider.notifier).setGpuCompositing(next));
       },
     );
     // 横屏时底部工具条是叠在画面上的（68dp 高）。标题菜单和对话框正文都在

@@ -119,6 +119,8 @@ class KzOption {
   // 宿主 AUTO 状态：emon 用它维护 SkipModeFlag 的 0x04 位，
   // 让对话框上的 AUTO 图标由原脚本自己显示/隐藏。
   static const int autoMode = 2;
+  // GPU 硬件合成开关（Phase 4）：默认开启，关闭可实时回退至 CPU Compose() 路径做 A/B 对照。
+  static const int gpuCompositing = 3;
 }
 
 class KzField {
