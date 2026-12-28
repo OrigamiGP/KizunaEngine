@@ -282,9 +282,20 @@ type spriteTweenSeg struct {
 	hasScale       bool
 	fromSX, fromSY float64
 	toSX, toSY     float64
+	customPivotX   bool
+	customPivotY   bool
+	scalePivotX    int
+	scalePivotY    int
 
-	hasAlpha         bool
-	fromA, toA       float64
+	hasRot           bool
+	fromRot, toRot   float64
+	customRotPivotX  bool
+	customRotPivotY  bool
+	rotPivotX        int
+	rotPivotY        int
+
+	hasAlpha   bool
+	fromA, toA float64
 }
 
 func (seg *spriteTweenSeg) progress() float64 {
@@ -320,7 +331,7 @@ func applySpriteTweens(sp spriteObj, segs []*spriteTweenSeg) spriteObj {
 	if len(segs) == 0 {
 		return sp
 	}
-	gotPos, gotScale, gotAlpha := false, false, false
+	gotPos, gotScale, gotRot, gotAlpha := false, false, false, false
 	for _, seg := range segs {
 		u := seg.progress()
 		if seg.hasPos && !gotPos {
@@ -331,7 +342,19 @@ func applySpriteTweens(sp spriteObj, segs []*spriteTweenSeg) spriteObj {
 		if seg.hasScale && !gotScale {
 			sp.ScaleX = int(math.Round(seg.fromSX + (seg.toSX-seg.fromSX)*u))
 			sp.ScaleY = int(math.Round(seg.fromSY + (seg.toSY-seg.fromSY)*u))
+			sp.CustomPivotX = seg.customPivotX
+			sp.CustomPivotY = seg.customPivotY
+			sp.ScalePivotX = seg.scalePivotX
+			sp.ScalePivotY = seg.scalePivotY
 			gotScale = true
+		}
+		if seg.hasRot && !gotRot {
+			sp.RotDeg = int(math.Round(seg.fromRot + (seg.toRot-seg.fromRot)*u))
+			sp.CustomRotPivotX = seg.customRotPivotX
+			sp.CustomRotPivotY = seg.customRotPivotY
+			sp.RotPivotX = seg.rotPivotX
+			sp.RotPivotY = seg.rotPivotY
+			gotRot = true
 		}
 		if seg.hasAlpha && !gotAlpha {
 			a := int(math.Round(seg.fromA + (seg.toA-seg.fromA)*u))
@@ -344,7 +367,7 @@ func applySpriteTweens(sp spriteObj, segs []*spriteTweenSeg) spriteObj {
 			sp.Alpha = a
 			gotAlpha = true
 		}
-		if gotPos && gotScale && gotAlpha {
+		if gotPos && gotScale && gotRot && gotAlpha {
 			break
 		}
 	}
@@ -725,8 +748,72 @@ func (f *screenFlash) alpha() uint8 {
 }
 
 // =========================================================================
+// op=9: Screen Transition ([画面更新] Crossfade / Mask Wipe)
+// =========================================================================
+
+type screenTransition struct {
+	active    bool
+	kind      int // 1/53=crossfade, 2=rule mask wipe
+	durMs     float64
+	elapsedMs float64
+	maskPath  string
+}
+
+func (tr *screenTransition) start(kind, durMs int, maskPath string) {
+	if durMs <= 0 {
+		*tr = screenTransition{}
+		return
+	}
+	*tr = screenTransition{
+		active:   true,
+		kind:     kind,
+		durMs:    float64(durMs),
+		maskPath: maskPath,
+	}
+}
+
+func (tr *screenTransition) advance(dtMs float64) {
+	if !tr.active {
+		return
+	}
+	tr.elapsedMs += dtMs
+	if tr.elapsedMs >= tr.durMs {
+		*tr = screenTransition{}
+	}
+}
+
+func (tr *screenTransition) progress() float64 {
+	if !tr.active || tr.durMs <= 0 {
+		return 1.0
+	}
+	u := tr.elapsedMs / tr.durMs
+	if u < 0 {
+		return 0
+	}
+	if u > 1 {
+		return 1
+	}
+	return u
+}
+
+func isCGSpritePath(rel string) bool {
+	norm := normalizeNekoPath(rel)
+	return strings.HasPrefix(norm, "cg/") || strings.Contains(norm, "/cg/")
+}
+
+// =========================================================================
 // Session Effect Lifecycle Helpers
 // =========================================================================
+
+func (s *Session) isSlotAnimating(slot int) bool {
+	if segs := s.spriteTweens[slot]; len(segs) > 0 {
+		return true
+	}
+	if a := s.spriteAnims[slot]; a != nil && !a.done {
+		return true
+	}
+	return false
+}
 
 func (s *Session) hasActiveEffects() bool {
 	for _, a := range s.spriteAnims {
@@ -739,7 +826,7 @@ func (s *Session) hasActiveEffects() bool {
 			return true
 		}
 	}
-	if s.shake.active || s.flash.active {
+	if s.shake.active || s.flash.active || s.transition.active || s.waitRemainingMs > 0 {
 		return true
 	}
 	return false
@@ -748,9 +835,30 @@ func (s *Session) hasActiveEffects() bool {
 func (s *Session) clearAllEffects() {
 	s.spriteAnims = make(map[int]*spriteAnim)
 	s.spriteTweens = make(map[int][]*spriteTweenSeg)
+	s.stagedTweens = make(map[int][]*spriteTweenSeg)
+	s.stagedEndState = make(map[int]spriteObj)
 	s.shake = screenShake{}
 	s.shakeLockedSlots = make(map[int]bool)
 	s.flash = screenFlash{}
+	s.transition = screenTransition{}
+	s.waitMs = 0
+	s.waitRemainingMs = 0
+	s.motionBlur = false
+	s.motionBlurValid = false
+	s.lastEffectAt = time.Time{}
+}
+
+func (s *Session) stopEffectsForConfigOff() {
+	s.spriteAnims = make(map[int]*spriteAnim)
+	// Snap running tweens to their final target state (pendingSprites/activeSprites already hold targets).
+	s.spriteTweens = make(map[int][]*spriteTweenSeg)
+	s.stagedTweens = make(map[int][]*spriteTweenSeg)
+	s.stagedEndState = make(map[int]spriteObj)
+	s.shake = screenShake{}
+	s.flash = screenFlash{}
+	s.transition = screenTransition{}
+	s.motionBlur = false
+	s.motionBlurValid = false
 	s.lastEffectAt = time.Time{}
 }
 
@@ -806,29 +914,41 @@ func (s *Session) advanceEffectsBy(dt time.Duration) {
 	if s.flash.active {
 		s.flash.advance(dtMs)
 	}
+	if s.transition.active {
+		s.transition.advance(dtMs)
+	}
+	if s.waitRemainingMs > 0 {
+		s.waitRemainingMs -= dtMs
+		if s.waitRemainingMs < 0 {
+			s.waitRemainingMs = 0
+		}
+	}
+}
+
+func (s *Session) bakeSlotLiveState(slot int) {
+	if segs := s.spriteTweens[slot]; len(segs) > 0 {
+		if sp, ok := s.pendingSprites[slot]; ok {
+			s.pendingSprites[slot] = applySpriteTweens(sp, segs)
+		}
+		if sp, ok := s.activeSprites[slot]; ok {
+			s.activeSprites[slot] = applySpriteTweens(sp, segs)
+		}
+		delete(s.spriteTweens, slot)
+	}
+	delete(s.stagedTweens, slot)
+	delete(s.stagedEndState, slot)
 }
 
 func (s *Session) interruptSpriteTween(slot int) {
-	bakeSlot := func(sl int) {
-		segs := s.spriteTweens[sl]
-		if len(segs) == 0 {
-			return
-		}
-		if sp, ok := s.pendingSprites[sl]; ok {
-			s.pendingSprites[sl] = applySpriteTweens(sp, segs)
-		}
-		if sp, ok := s.activeSprites[sl]; ok {
-			s.activeSprites[sl] = applySpriteTweens(sp, segs)
-		}
-		delete(s.spriteTweens, sl)
-	}
 	if slot == 0 {
 		for sl := range s.spriteTweens {
-			bakeSlot(sl)
+			s.bakeSlotLiveState(sl)
 		}
+		s.stagedTweens = make(map[int][]*spriteTweenSeg)
+		s.stagedEndState = make(map[int]spriteObj)
 		return
 	}
-	bakeSlot(slot)
+	s.bakeSlotLiveState(slot)
 }
 
 func parseSlotList(raw string) []int {

@@ -153,6 +153,9 @@ func (s *Session) closeConfig(commit bool) {
 		s.blindOff = s.userCfg.BlindOff
 		s.applyLiveBGMVolume()
 	}
+	if !s.userCfg.EffectOn {
+		s.stopEffectsForConfigOff()
+	}
 	if s.uiPrev == uiTitle {
 		s.ui = uiTitle
 		s.step = core.StepAwaitTitle
@@ -642,6 +645,41 @@ func (s *Session) renderConfig() {
 	}
 
 	s.renderRightMenubar(5)
+}
+
+func (s *Session) handleConfigDrag(px, py int) {
+	switch s.configTab {
+	case 0: // 画面設定: MsgOpacity slider
+		if cfgSliderBarRect(311).pad(12, 16).contains(px, py) {
+			v := clampInt((px-155)*100/300, 0, 100)
+			if v != s.userCfg.MsgOpacity {
+				s.userCfg.MsgOpacity = v
+				s.dirty = true
+			}
+		}
+	case 1: // 文字・操作設定: WaitScale slider
+		if cfgSliderBarRect(573).pad(12, 16).contains(px, py) {
+			v := clampInt((px-155)*200/300, 0, 200)
+			if v != s.userCfg.WaitScale {
+				s.userCfg.WaitScale = v
+				s.dirty = true
+			}
+		}
+	case 2: // 音設定: 6 volume sliders
+		for i := 0; i < 6; i++ {
+			if cfgSliderBarRect(cfgVolBarYs[i]).pad(12, 14).contains(px, py) {
+				v := clampInt((px-155)*100/300, 0, 100)
+				if v != s.userCfg.Volumes[i] {
+					s.userCfg.Volumes[i] = v
+					if i == 0 || i == 1 {
+						s.applyLiveBGMVolume()
+					}
+					s.dirty = true
+				}
+				return
+			}
+		}
+	}
 }
 
 func (s *Session) handleConfigClick(px, py int) (core.Step, error) {

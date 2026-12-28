@@ -885,3 +885,215 @@ func TestOp25TimedTweenAndOp26Interrupt(t *testing.T) {
 		t.Fatalf("op=26 must bake intermediate position (150), got active=%d pending=%d", s.activeSprites[102].X, s.pendingSprites[102].X)
 	}
 }
+
+func TestOp25RunningTweenReplacedByLaterZoomOut(t *testing.T) {
+	// Reproduces Replay #1 (ep_000_000_004_100.txt id=340..355):
+	// op=18 zooms to 2000% (-640,360), op=25 starts 3600f (60s) pan to 1800% (ints[31]=0, ints[32]=1),
+	// then 7 lines later op=25 (ints[31]=0, ints[32]=1, dur=20) zooms back out to 1100% (0,0).
+	mkNode := func(id, op int32, ints map[int]int32, s0 string) AdvNode {
+		var arr [53]int32
+		arr[0] = id
+		arr[3] = op
+		for k, v := range ints {
+			arr[k] = v
+		}
+		var strs [32][]byte
+		if s0 != "" {
+			strs[0] = []byte(s0)
+		}
+		return AdvNode{ID: id, Op: op, Ints: arr, Strs: strs}
+	}
+	sc := &AdvScript{
+		StartID: 1,
+		ByID:    map[int32]int{1: 0, 2: 1, 3: 2, 4: 3, 5: 4, 6: 5},
+		Nodes: []AdvNode{
+			mkNode(1, 15, map[int]int32{7: 102, 36: 2}, "cg/cg_000_001.bmp"),
+			mkNode(2, 18, map[int]int32{4: 1, 5: -640, 6: 360, 7: 102, 8: 2000, 9: 2000, 12: 1, 13: 1, 20: 1, 21: 1, 36: 3}, ""),
+			mkNode(3, 25, map[int]int32{7: 102, 8: 1800, 9: 1800, 12: 1, 13: 1, 20: 1, 21: 1, 29: 3600, 32: 1, 36: 4}, ""),
+			mkNode(4, 5, map[int]int32{36: 5}, ""),
+			mkNode(5, 25, map[int]int32{7: 102, 8: 1100, 9: 1100, 12: 1, 13: 1, 20: 1, 21: 1, 29: 20, 32: 1, 36: 6}, ""),
+			mkNode(6, 5, map[int]int32{36: 0}, ""),
+		},
+	}
+	s := New()
+	s.ui = uiNone
+	s.scriptCache["scr/replay1.txt"] = sc
+	s.scrScript = "scr/replay1.txt"
+	s.scrNodeID = 1
+
+	_, _ = s.Run(32) // pauses at dialogue node 4 while 3600f tween is running
+	s.advanceEffectsBy(5 * time.Second)
+	mid1 := applySpriteTweens(s.activeSprites[102], s.spriteTweens[102])
+	if mid1.ScaleX < 1900 {
+		t.Fatalf("after 5s of 60s zoom expected scale near 1983, got %d", mid1.ScaleX)
+	}
+
+	// Advance to node 5 (20f zoom-out to 1100%) -> MUST replace the 3600f tween, not append behind it!
+	_, _ = s.Advance()
+	if len(s.spriteTweens[102]) != 1 || s.spriteTweens[102][0].durFrames != 20 {
+		t.Fatalf("later op=25 must replace running 3600f tween, got %d segs", len(s.spriteTweens[102]))
+	}
+	// After 400ms (>20 frames), CG must be fully zoomed out to 1100 at (0,0)
+	s.advanceEffectsBy(400 * time.Millisecond)
+	if len(s.spriteTweens[102]) != 0 {
+		t.Fatalf("20f zoom-out tween should have finished after 400ms")
+	}
+	if s.activeSprites[102].ScaleX != 1100 || s.activeSprites[102].X != 0 || s.activeSprites[102].Y != 0 {
+		t.Fatalf("CG stayed zoomed in! got X=%d Y=%d ScaleX=%d", s.activeSprites[102].X, s.activeSprites[102].Y, s.activeSprites[102].ScaleX)
+	}
+}
+
+func TestOp25StagedChainAndUnstartedStage(t *testing.T) {
+	mkNode := func(id, op int32, ints map[int]int32, s0 string) AdvNode {
+		var arr [53]int32
+		arr[0] = id
+		arr[3] = op
+		for k, v := range ints {
+			arr[k] = v
+		}
+		var strs [32][]byte
+		if s0 != "" {
+			strs[0] = []byte(s0)
+		}
+		return AdvNode{ID: id, Op: op, Ints: arr, Strs: strs}
+	}
+	// Case A: staged 2-part op=25 (id=3 ints[32]=0 dur=-60 -> id=4 ints[32]=1 start=60 dur=120)
+	// Case B: unstarted op=25 (id=6 ints[32]=0 dur=20 alpha=0) must NOT hide sprite before dialogue!
+	sc := &AdvScript{
+		StartID: 1,
+		ByID:    map[int32]int{1: 0, 2: 1, 3: 2, 4: 3, 5: 4, 6: 5, 7: 6},
+		Nodes: []AdvNode{
+			mkNode(1, 15, map[int]int32{7: 102, 36: 2}, "cg/a.bmp"),
+			mkNode(2, 18, map[int]int32{7: 102, 8: 2000, 9: 2000, 12: 1, 13: 1, 21: 1, 36: 3}, ""),
+			mkNode(3, 25, map[int]int32{7: 102, 8: 1200, 9: 1200, 12: 1, 13: 1, 21: 1, 29: -60, 30: 1, 32: 0, 36: 4}, ""),
+			mkNode(4, 25, map[int]int32{7: 102, 8: 1000, 9: 1000, 12: 1, 13: 1, 21: 1, 28: 60, 29: 120, 32: 1, 36: 5}, ""),
+			mkNode(5, 5, map[int]int32{36: 6}, ""),
+			mkNode(6, 25, map[int]int32{7: 102, 19: 0, 23: 1, 29: 20, 32: 0, 36: 7}, ""),
+			mkNode(7, 5, map[int]int32{36: 0}, ""),
+		},
+	}
+	s := New()
+	s.ui = uiNone
+	s.scriptCache["scr/stage.txt"] = sc
+	s.scrScript = "scr/stage.txt"
+	s.scrNodeID = 1
+
+	_, _ = s.Run(32)
+	if len(s.spriteTweens[102]) != 2 {
+		t.Fatalf("expected 2 chained tween segments, got %d", len(s.spriteTweens[102]))
+	}
+	s.advanceEffectsBy(1 * time.Second) // 60 frames -> seg1 done, seg2 at start (1200)
+	if len(s.spriteTweens[102]) != 1 {
+		t.Fatalf("after 60f seg1 should finish leaving seg2, got %d", len(s.spriteTweens[102]))
+	}
+	s.advanceEffectsBy(2 * time.Second) // 120 frames -> seg2 done (1000)
+	if s.activeSprites[102].ScaleX != 1000 {
+		t.Fatalf("expected final scale 1000, got %d", s.activeSprites[102].ScaleX)
+	}
+
+	// Advance past unstarted alpha=0 op=25 (ints[32]=0): sprite MUST stay Alpha=256!
+	_, _ = s.Advance()
+	if s.activeSprites[102].Alpha != 256 {
+		t.Fatalf("unstarted op=25 (ints[32]=0) must not alter sprite alpha, got %d", s.activeSprites[102].Alpha)
+	}
+}
+
+func TestOp9TransitionOp2WaitAndTapToSkip(t *testing.T) {
+	mkNode := func(id, op int32, ints map[int]int32, s0 string) AdvNode {
+		var arr [53]int32
+		arr[0] = id
+		arr[3] = op
+		for k, v := range ints {
+			arr[k] = v
+		}
+		var strs [32][]byte
+		if s0 != "" {
+			strs[0] = []byte(s0)
+		}
+		return AdvNode{ID: id, Op: op, Ints: arr, Strs: strs}
+	}
+	sc := &AdvScript{
+		StartID: 1,
+		ByID:    map[int32]int{1: 0, 2: 1, 3: 2, 4: 3},
+		Nodes: []AdvNode{
+			mkNode(1, 15, map[int]int32{7: 100, 36: 2}, "bg/white.bmp"),
+			mkNode(2, 9, map[int]int32{4: 1, 5: 1000, 6: 256, 36: 3}, ""),
+			mkNode(3, 2, map[int]int32{4: 800, 36: 4}, ""),
+			mkNode(4, 5, map[int]int32{36: 0}, ""),
+		},
+	}
+	s := New()
+	s.ui = uiNone
+	white := image.NewRGBA(image.Rect(0, 0, s.width, s.height))
+	for i := 0; i < len(white.Pix); i += 4 {
+		white.Pix[i], white.Pix[i+1], white.Pix[i+2], white.Pix[i+3] = 200, 200, 200, 255
+	}
+	s.imgCache["bg/white.bmp"] = white
+	s.imgOpaque["bg/white.bmp"] = true
+	s.scriptCache["scr/trans.txt"] = sc
+	s.scrScript = "scr/trans.txt"
+	s.scrNodeID = 1
+
+	st, _ := s.Run(32)
+	if st != core.StepWait || !s.transition.active || !s.State().Animating || s.State().WaitMs != 1000 {
+		t.Fatalf("op=9 must enter StepWait crossfade: st=%v trans=%v anim=%v waitMs=%d", st, s.transition.active, s.State().Animating, s.State().WaitMs)
+	}
+	// Halfway through 1000ms crossfade from black to rgb(200,200,200) -> ~100
+	s.advanceEffectsBy(500 * time.Millisecond)
+	buf := make([]byte, s.width*s.height*4)
+	s.dirty = true
+	_, _ = s.Compose(unsafe.Pointer(&buf[0]), len(buf))
+	if buf[0] < 80 || buf[0] > 120 {
+		t.Fatalf("halfway crossfade expected ~100, got %d", buf[0])
+	}
+	// Tap skips transition -> advances to op=2 wait (800ms)
+	st, _ = s.Pointer(ptrTap, 640, 360)
+	if st != core.StepWait || s.transition.active || s.State().WaitMs != 800 {
+		t.Fatalf("tap during op=9 should skip into op=2 wait(800ms): st=%v waitMs=%d", st, s.State().WaitMs)
+	}
+	// Tap again skips op=2 wait -> lands on dialogue node 4
+	st, _ = s.Pointer(ptrTap, 640, 360)
+	if st != core.StepAwaitInput || s.curScrNodeID != 4 {
+		t.Fatalf("tap during op=2 wait should advance to dialogue node 4: st=%v node=%d", st, s.curScrNodeID)
+	}
+}
+
+func TestConfigCameraWorkEffectOnAndMobileDrag(t *testing.T) {
+	s := New()
+	s.ui = uiNone
+	s.userCfg.CameraWork = false
+	cg := image.NewRGBA(image.Rect(0, 0, s.width, s.height))
+	for i := 0; i < len(cg.Pix); i += 4 {
+		cg.Pix[i], cg.Pix[i+1], cg.Pix[i+2], cg.Pix[i+3] = 240, 180, 120, 255
+	}
+	s.imgCache["cg/test.bmp"] = cg
+	s.imgOpaque["cg/test.bmp"] = true
+	s.activeSprites[102] = spriteObj{Path: "cg/test.bmp", X: -640, Y: 360, ScaleX: 2000, ScaleY: 2000, Alpha: 256, Visible: true}
+	s.dirty = true
+	buf := make([]byte, s.width*s.height*4)
+	_, _ = s.Compose(unsafe.Pointer(&buf[0]), len(buf))
+	if buf[0] != 240 || buf[1] != 180 || buf[2] != 120 {
+		t.Fatalf("CameraWork=false must render CG full-frame cleanly, got rgb=(%d,%d,%d)", buf[0], buf[1], buf[2])
+	}
+
+	// Mobile drag in Config Tab 2 scrubs Master Volume slider smoothly
+	s.ui = uiConfig
+	s.configTab = 2
+	_, _ = s.Pointer(ptrDrag, 305, cfgVolBarYs[0]+5) // (305-155)/300 = 50%
+	if s.userCfg.Volumes[0] != 50 {
+		t.Fatalf("ptrDrag on config volume slider expected 50, got %d", s.userCfg.Volumes[0])
+	}
+
+	// Mobile drag in zoomed CG Viewer pans smoothly and resets on zoom=0
+	s.ui = uiCGView
+	s.cgGroups = []cgGroupEntry{{Variants: []string{"cg/test.bmp"}}}
+	s.cgGroupIdx = 0
+	s.cgVarIdx = 0
+	s.cgZoom = 2
+	s.cgBarVisible = false
+	_, _ = s.Pointer(ptrDrag, 400, 300)
+	_, _ = s.Pointer(ptrDrag, 460, 330)
+	if s.cgPanX != 60 || s.cgPanY != 30 {
+		t.Fatalf("expected CG pan (60,30), got (%d,%d)", s.cgPanX, s.cgPanY)
+	}
+}

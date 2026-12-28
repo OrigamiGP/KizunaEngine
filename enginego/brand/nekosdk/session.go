@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"image"
 	"image/color"
+	"math"
 	"math/rand"
 	"os"
 	"path/filepath"
@@ -55,15 +56,28 @@ func (r rect) contains(px, py int) bool {
 	return px >= r.x && py >= r.y && px < r.x+r.w && py < r.y+r.h
 }
 
+func (r rect) pad(dx, dy int) rect {
+	return rect{r.x - dx, r.y - dy, r.w + dx*2, r.h + dy*2}
+}
+
 type spriteObj struct {
-	Path    string `json:"path"`
-	Anchor  int    `json:"anchor"` // 0=center, 1=center char, 2=left char, 3=right char
-	X       int    `json:"x"`
-	Y       int    `json:"y"`
-	ScaleX  int    `json:"sx"` // permille (1000 = 1.0)
-	ScaleY  int    `json:"sy"`
-	Alpha   int    `json:"alpha"` // 0..256
-	Visible bool   `json:"visible"`
+	Path            string `json:"path"`
+	Anchor          int    `json:"anchor"` // 0=top-left (rinjin.exe 0x4e3c91), 1=center, 2=left(-256), 3=right(+256), 4=far-left(-512), 5=far-right(+512)
+	X               int    `json:"x"`
+	Y               int    `json:"y"`
+	ScaleX          int    `json:"sx"` // permille (1000 = 1.0)
+	ScaleY          int    `json:"sy"`
+	CustomPivotX    bool   `json:"cpx,omitempty"`
+	CustomPivotY    bool   `json:"cpy,omitempty"`
+	ScalePivotX     int    `json:"spx,omitempty"`
+	ScalePivotY     int    `json:"spy,omitempty"`
+	RotDeg          int    `json:"rot,omitempty"` // degrees
+	CustomRotPivotX bool   `json:"crpx,omitempty"`
+	CustomRotPivotY bool   `json:"crpy,omitempty"`
+	RotPivotX       int    `json:"rpx,omitempty"`
+	RotPivotY       int    `json:"rpy,omitempty"`
+	Alpha           int    `json:"alpha"` // 0..256
+	Visible         bool   `json:"visible"`
 }
 
 type savedLoopAudio struct {
@@ -159,19 +173,31 @@ type Session struct {
 	activeSprites  map[int]spriteObj
 	pendingDirty   bool
 
-	// Real-time visual effects & animations (op=19/20, op=25/26, op=50, op=53/54/55/115/140/141)
+	// Real-time visual effects & animations (op=2, op=9, op=19/20, op=25/26, op=50, op=53/54/55/115/140/141, op=74/75)
 	spriteAnims      map[int]*spriteAnim
 	spriteTweens     map[int][]*spriteTweenSeg
+	stagedTweens     map[int][]*spriteTweenSeg
+	stagedEndState   map[int]spriteObj
 	shake            screenShake
 	shakeLockedSlots map[int]bool
 	flash            screenFlash
+	transition       screenTransition
+	waitMs           uint32
+	waitRemainingMs  float64
+	motionBlur       bool
+	motionBlurAlpha  int
+	motionBlurValid  bool
 	lastEffectAt     time.Time
 	effectRand       *rand.Rand
 
 	// Rendering caches
 	imgCache   map[string]*image.RGBA
+	imgOpaque  map[string]bool
 	thumbCache map[string]*image.RGBA
 	frame      *image.RGBA
+	stageBuf   *image.RGBA
+	transPrev  *image.RGBA
+	blurBuf    *image.RGBA
 	dirty      bool
 	textRuns   []core.TextRun
 
@@ -226,6 +252,8 @@ type Session struct {
 	cgGroupIdx      int // index into s.cgGroups
 	cgVarIdx        int
 	cgZoom          int // 0=100%, 1=125%, 2=150%
+	cgPanX          int
+	cgPanY          int
 	cgBarVisible    bool
 	replayCat       int // 0=和樹とのエッチ, 1=金森とのエッチ
 	replayPage      int
@@ -235,6 +263,9 @@ type Session struct {
 	hoverY          int
 	hoverValid      bool
 	lastHoverKey    string
+	dragActive      bool
+	dragLastX       int
+	dragLastY       int
 	hostReq         string
 	hostReqSerial   uint32
 	lastErr         string
@@ -256,6 +287,7 @@ const (
 	ptrRelease    = uint32(2)
 	ptrTap        = uint32(3)
 	ptrRightClick = uint32(4)
+	ptrDrag       = uint32(6)
 
 	optShowMessageFrame = uint32(0)
 	optSkipOverlay      = uint32(1)
@@ -286,9 +318,12 @@ func New() *Session {
 		activeSprites:      make(map[int]spriteObj),
 		spriteAnims:        make(map[int]*spriteAnim),
 		spriteTweens:       make(map[int][]*spriteTweenSeg),
+		stagedTweens:       make(map[int][]*spriteTweenSeg),
+		stagedEndState:     make(map[int]spriteObj),
 		shakeLockedSlots:   make(map[int]bool),
 		effectRand:         rand.New(rand.NewSource(time.Now().UnixNano())),
 		imgCache:           make(map[string]*image.RGBA),
+		imgOpaque:          make(map[string]bool),
 		thumbCache:         make(map[string]*image.RGBA),
 		audioMatPath:       make(map[string]string),
 		activeSEChs:        make(map[uint32]bool),
@@ -631,7 +666,7 @@ func (s *Session) commitPendingSprites() {
 }
 
 func (s *Session) Run(budget uint32) (core.Step, error) {
-	if s.ui != uiNone {
+	if s.ui != uiNone || s.step == core.StepWait {
 		return s.step, nil
 	}
 	if budget == 0 {
@@ -793,22 +828,37 @@ func (s *Session) stepScr() bool {
 		return false
 	}
 	switch n.Op {
-	case 0, 1, 2:
-		if n.Op == 2 {
-			if s.pendingDirty {
-				s.commitPendingSprites()
+	case 0, 1:
+		s.scrNodeID = n.Ints[36]
+	case 2: // [ウエイト]
+		if s.pendingDirty {
+			s.commitPendingSprites()
+		}
+		// Preserve small phase-offset waits (e.g. 25ms) between multi-layer op=19 starts.
+		if n.Ints[4] > 0 && n.Ints[4] <= 200 && len(s.spriteAnims) > 0 {
+			dtFrames := float64(n.Ints[4]) * effectFPS / 1000.0
+			for _, a := range s.spriteAnims {
+				if a != nil && !a.done {
+					a.advance(dtFrames)
+				}
 			}
-			// Preserve small phase-offset waits (e.g. 25ms) between multi-layer op=19 starts.
-			if n.Ints[4] > 0 && n.Ints[4] <= 200 && len(s.spriteAnims) > 0 {
-				dtFrames := float64(n.Ints[4]) * effectFPS / 1000.0
-				for _, a := range s.spriteAnims {
-					if a != nil && !a.done {
-						a.advance(dtFrames)
-					}
+			s.scrNodeID = n.Ints[36]
+		} else {
+			s.scrNodeID = n.Ints[36]
+			if n.Ints[4] > 0 && s.userCfg.WaitOn && !s.skipMode {
+				ms := int(n.Ints[4]) * clampInt(s.userCfg.WaitScale, 0, 200) / 100
+				if ms > 8000 {
+					ms = 8000
+				}
+				if ms >= 50 {
+					s.waitMs = uint32(ms)
+					s.waitRemainingMs = float64(ms)
+					s.step = core.StepWait
+					s.dirty = true
+					return true
 				}
 			}
 		}
-		s.scrNodeID = n.Ints[36]
 	case 4:
 		s.msgVisible = false
 		s.dirty = true
@@ -840,7 +890,28 @@ func (s *Session) stepScr() bool {
 		s.step = core.StepAwaitInput
 		s.dirty = true
 		return true
-	case 9:
+	case 9: // [画面更新] (rinjin.exe CTransUpdateCg: crossfade / rule mask wipe)
+		kind := int(n.Ints[4])
+		rawMs := int(n.Ints[5])
+		maskPath := strings.TrimSpace(decodeSJISBytes(n.Strs[0]))
+		ms := rawMs * clampInt(s.userCfg.WaitScale, 0, 200) / 100
+		if ms > 4000 {
+			ms = 4000
+		}
+		if s.userCfg.EffectOn && !s.skipMode && kind != 0 && ms >= 50 && (len(s.activeSprites) > 0 || len(s.pendingSprites) > 0) {
+			s.ensureStageBuffers()
+			s.renderStageTo(s.transPrev)
+			s.commitPendingSprites()
+			s.transition.start(kind, ms, maskPath)
+			s.motionBlurValid = false
+			s.waitMs = uint32(ms)
+			s.waitRemainingMs = float64(ms)
+			s.step = core.StepWait
+			s.dirty = true
+			s.scrNodeID = n.Ints[36]
+			return true
+		}
+		s.transition = screenTransition{}
 		s.commitPendingSprites()
 		s.scrNodeID = n.Ints[36]
 	case 15:
@@ -859,6 +930,8 @@ func (s *Session) stepScr() bool {
 			}
 			delete(s.spriteAnims, slot)
 			delete(s.spriteTweens, slot)
+			delete(s.stagedTweens, slot)
+			delete(s.stagedEndState, slot)
 			s.pendingDirty = true
 		}
 		s.scrNodeID = n.Ints[36]
@@ -867,20 +940,19 @@ func (s *Session) stepScr() bool {
 		delete(s.pendingSprites, slot)
 		delete(s.spriteAnims, slot)
 		delete(s.spriteTweens, slot)
+		delete(s.stagedTweens, slot)
+		delete(s.stagedEndState, slot)
 		s.pendingDirty = true
 		s.scrNodeID = n.Ints[36]
-	case 18, 25:
+	case 18: // [画像情報変更] (rinjin.exe 0x4e41fc)
 		slot := int(n.Ints[7])
-		if sp, ok := s.pendingSprites[slot]; ok {
-			prev := sp
-			if n.Op == 25 && n.Ints[31] != 0 {
-				if segs := s.spriteTweens[slot]; len(segs) > 0 {
-					prev = applySpriteTweens(sp, segs)
-				}
-				delete(s.spriteTweens, slot)
-			}
-			if n.Ints[20] != 0 {
-				// ints[4]==1 means relative offset (delta), ints[4]==0 means absolute position.
+		if _, ok := s.pendingSprites[slot]; ok {
+			// Per rinjin.exe 0x4ef3a5/0x4ef53e, SetPos/SetScale stops active sprite anime first.
+			s.bakeSlotLiveState(slot)
+			delete(s.spriteAnims, slot)
+			sp := s.pendingSprites[slot]
+			allowCam := s.userCfg.CameraWork || !isCGSpritePath(sp.Path)
+			if n.Ints[20] != 0 && allowCam {
 				if n.Ints[4] == 1 {
 					sp.X += int(n.Ints[5])
 					sp.Y += int(n.Ints[6])
@@ -889,65 +961,150 @@ func (s *Session) stepScr() bool {
 					sp.Y = int(n.Ints[6])
 				}
 			}
-			if n.Ints[21] != 0 {
+			if n.Ints[21] != 0 && allowCam {
 				if n.Ints[8] > 0 {
 					sp.ScaleX = int(n.Ints[8])
 				}
 				if n.Ints[9] > 0 {
 					sp.ScaleY = int(n.Ints[9])
 				}
+				sp.CustomPivotX = n.Ints[12] == 0
+				sp.CustomPivotY = n.Ints[13] == 0
+				sp.ScalePivotX = int(n.Ints[10])
+				sp.ScalePivotY = int(n.Ints[11])
+			}
+			if n.Ints[22] != 0 && allowCam {
+				sp.RotDeg = int(n.Ints[14])
+				sp.CustomRotPivotX = n.Ints[17] == 0
+				sp.CustomRotPivotY = n.Ints[18] == 0
+				sp.RotPivotX = int(n.Ints[15])
+				sp.RotPivotY = int(n.Ints[16])
 			}
 			if n.Ints[23] != 0 {
-				a := int(n.Ints[19])
-				if a < 0 {
-					a = 0
-				}
-				if a > 256 {
-					a = 256
-				}
-				sp.Alpha = a
+				sp.Alpha = clampInt(int(n.Ints[19]), 0, 256)
 			}
 			s.pendingSprites[slot] = sp
 			s.pendingDirty = true
+		}
+		s.scrNodeID = n.Ints[36]
+	case 25: // [画像情報変更EX] (rinjin.exe 0x46732f / 0x4f0682 / 0x4f0975 / 0x4f0d48)
+		slot := int(n.Ints[7])
+		if _, ok := s.pendingSprites[slot]; ok {
+			// Per rinjin.exe 0x4673de: if Ints[31]!=0 OR slot is currently animating (IsRunning),
+			// discard the previous animation (baking current live state) instead of appending behind it!
+			if n.Ints[31] != 0 || s.isSlotAnimating(slot) {
+				s.bakeSlotLiveState(slot)
+				delete(s.spriteAnims, slot)
+			}
+			sp := s.pendingSprites[slot]
+			prev := sp
+			if len(s.stagedTweens[slot]) > 0 {
+				prev = s.stagedEndState[slot]
+			}
+			next := prev
+			allowCam := s.userCfg.CameraWork || !isCGSpritePath(sp.Path)
+			hasPos := n.Ints[20] != 0 && allowCam
+			hasScale := n.Ints[21] != 0 && allowCam
+			hasRot := n.Ints[22] != 0 && allowCam
+			hasAlpha := n.Ints[23] != 0
 
-			if n.Op == 25 && n.Ints[29] != 0 && !s.skipMode {
-				dur := int(n.Ints[29])
-				easeOut := false
-				if dur < 0 {
-					dur = -dur
-					easeOut = true
+			if hasPos {
+				if n.Ints[4] == 1 {
+					next.X += int(n.Ints[5])
+					next.Y += int(n.Ints[6])
+				} else {
+					next.X = int(n.Ints[5])
+					next.Y = int(n.Ints[6])
 				}
-				startF := float64(maxInt(0, int(n.Ints[28])))
-				seg := &spriteTweenSeg{
-					startFrame: startF,
-					durFrames:  float64(dur),
-					easingMode: int(n.Ints[30]),
-					easeOut:    easeOut,
+			}
+			if hasScale {
+				if n.Ints[8] > 0 {
+					next.ScaleX = int(n.Ints[8])
 				}
-				hasAny := false
-				if n.Ints[20] != 0 {
-					seg.hasPos = true
-					seg.fromX, seg.fromY = float64(prev.X), float64(prev.Y)
-					seg.toX, seg.toY = float64(sp.X), float64(sp.Y)
-					hasAny = true
+				if n.Ints[9] > 0 {
+					next.ScaleY = int(n.Ints[9])
 				}
-				if n.Ints[21] != 0 {
-					seg.hasScale = true
-					seg.fromSX, seg.fromSY = float64(prev.ScaleX), float64(prev.ScaleY)
-					seg.toSX, seg.toSY = float64(sp.ScaleX), float64(sp.ScaleY)
-					hasAny = true
+				next.CustomPivotX = n.Ints[12] == 0
+				next.CustomPivotY = n.Ints[13] == 0
+				next.ScalePivotX = int(n.Ints[10])
+				next.ScalePivotY = int(n.Ints[11])
+			}
+			if hasRot {
+				next.RotDeg = int(n.Ints[14])
+				next.CustomRotPivotX = n.Ints[17] == 0
+				next.CustomRotPivotY = n.Ints[18] == 0
+				next.RotPivotX = int(n.Ints[15])
+				next.RotPivotY = int(n.Ints[16])
+			}
+			if hasAlpha {
+				next.Alpha = clampInt(int(n.Ints[19]), 0, 256)
+			}
+
+			dur := int(n.Ints[29])
+			easeOut := false
+			if dur < 0 {
+				dur = -dur
+				easeOut = true
+			}
+			seg := &spriteTweenSeg{
+				startFrame:      float64(maxInt(0, int(n.Ints[28]))),
+				durFrames:       float64(dur),
+				easingMode:      int(n.Ints[30]),
+				easeOut:         easeOut,
+				hasPos:          hasPos,
+				fromX:           float64(prev.X),
+				fromY:           float64(prev.Y),
+				toX:             float64(next.X),
+				toY:             float64(next.Y),
+				hasScale:        hasScale,
+				fromSX:          float64(prev.ScaleX),
+				fromSY:          float64(prev.ScaleY),
+				toSX:            float64(next.ScaleX),
+				toSY:            float64(next.ScaleY),
+				customPivotX:    next.CustomPivotX,
+				customPivotY:    next.CustomPivotY,
+				scalePivotX:     next.ScalePivotX,
+				scalePivotY:     next.ScalePivotY,
+				hasRot:          hasRot,
+				fromRot:         float64(prev.RotDeg),
+				toRot:           float64(next.RotDeg),
+				customRotPivotX: next.CustomRotPivotX,
+				customRotPivotY: next.CustomRotPivotY,
+				rotPivotX:       next.RotPivotX,
+				rotPivotY:       next.RotPivotY,
+				hasAlpha:        hasAlpha,
+				fromA:           float64(prev.Alpha),
+				toA:             float64(next.Alpha),
+			}
+			// Per rinjin.exe 0x467990: Ints[32]==0 stages into buffer without starting;
+			// Ints[32]!=0 starts the staged chain now. Instant dur==0 with empty stage applies directly.
+			startNow := n.Ints[32] != 0 || (dur == 0 && len(s.stagedTweens[slot]) == 0)
+			s.stagedTweens[slot] = append(s.stagedTweens[slot], seg)
+			s.stagedEndState[slot] = next
+
+			if startNow {
+				segs := s.stagedTweens[slot]
+				finalSP := s.stagedEndState[slot]
+				delete(s.stagedTweens, slot)
+				delete(s.stagedEndState, slot)
+				s.pendingSprites[slot] = finalSP
+				s.pendingDirty = true
+				if act, okAct := s.activeSprites[slot]; okAct && act.Path == finalSP.Path {
+					s.activeSprites[slot] = finalSP
 				}
-				if n.Ints[23] != 0 {
-					seg.hasAlpha = true
-					seg.fromA, seg.toA = float64(prev.Alpha), float64(sp.Alpha)
-					hasAny = true
+				hasTimed := false
+				for _, sg := range segs {
+					if sg.durFrames > 0 && (sg.hasPos || sg.hasScale || sg.hasRot || sg.hasAlpha) {
+						hasTimed = true
+						break
+					}
 				}
-				if hasAny {
-					s.spriteTweens[slot] = append(s.spriteTweens[slot], seg)
-					s.dirty = true
+				if hasTimed && s.userCfg.EffectOn && !s.skipMode {
+					s.spriteTweens[slot] = segs
+				} else {
+					delete(s.spriteTweens, slot)
 				}
-			} else {
-				delete(s.spriteTweens, slot)
+				s.dirty = true
 			}
 		}
 		s.scrNodeID = n.Ints[36]
@@ -955,9 +1112,14 @@ func (s *Session) stepScr() bool {
 		slot := int(n.Ints[4])
 		loop := n.Ints[5] != 0
 		raw := decodeSJISBytes(n.Strs[0])
-		if anim := parseSpriteAnimScript(raw, loop); anim != nil {
-			s.spriteAnims[slot] = anim
-			s.dirty = true
+		s.bakeSlotLiveState(slot)
+		if s.userCfg.EffectOn {
+			if anim := parseSpriteAnimScript(raw, loop); anim != nil {
+				s.spriteAnims[slot] = anim
+				s.dirty = true
+			}
+		} else {
+			delete(s.spriteAnims, slot)
 		}
 		s.scrNodeID = n.Ints[36]
 	case 20: // [画像情報変更アニメ終了]
@@ -973,6 +1135,9 @@ func (s *Session) stepScr() bool {
 		s.pendingSprites = make(map[int]spriteObj)
 		s.spriteAnims = make(map[int]*spriteAnim)
 		s.spriteTweens = make(map[int][]*spriteTweenSeg)
+		s.stagedTweens = make(map[int][]*spriteTweenSeg)
+		s.stagedEndState = make(map[int]spriteObj)
+		s.motionBlurValid = false
 		s.pendingDirty = true
 		s.scrNodeID = n.Ints[36]
 	case 23:
@@ -1136,15 +1301,18 @@ func (s *Session) stepScr() bool {
 			Group:   audioNoTarget,
 		})
 		s.scrNodeID = n.Ints[36]
-	case 50: // [フラッシュ]
-		if !s.skipMode {
-			s.flash.start(int(n.Ints[5]), int(n.Ints[6]), int(n.Ints[7]), int(n.Ints[9]), int(n.Ints[4]), int(n.Ints[11]))
+	case 50: // [フラッシュ] (rinjin.exe 0x466ee4)
+		if s.userCfg.EffectOn && !s.skipMode {
+			fadeInMs := int(n.Ints[9])
+			holdMs := int(n.Ints[4])
+			fadeOutMs := int(n.Ints[11])
+			s.flash.start(int(n.Ints[5]), int(n.Ints[6]), int(n.Ints[7]), fadeInMs, holdMs, fadeOutMs)
 			s.dirty = true
 		}
 		s.scrNodeID = n.Ints[36]
 	case 53: // [画面揺らし]
 		kind := int(n.Ints[4])
-		if !(s.skipMode && (kind == 4 || kind == 5 || kind == 8)) {
+		if s.userCfg.EffectOn && !(s.skipMode && (kind == 4 || kind == 5 || kind == 8)) {
 			if s.effectRand == nil {
 				s.effectRand = rand.New(rand.NewSource(time.Now().UnixNano()))
 			}
@@ -1157,16 +1325,18 @@ func (s *Session) stepScr() bool {
 		s.dirty = true
 		s.scrNodeID = n.Ints[36]
 	case 55: // [画面揺らし_手ブレ]
-		if s.effectRand == nil {
-			s.effectRand = rand.New(rand.NewSource(time.Now().UnixNano()))
+		if s.userCfg.EffectOn {
+			if s.effectRand == nil {
+				s.effectRand = rand.New(rand.NewSource(time.Now().UnixNano()))
+			}
+			s.shake.startHandheld(
+				float64(n.Ints[5]), float64(n.Ints[6]),
+				float64(n.Ints[7]), float64(n.Ints[8]),
+				n.Ints[9] != 0, n.Ints[10] != 0,
+				s.effectRand,
+			)
+			s.dirty = true
 		}
-		s.shake.startHandheld(
-			float64(n.Ints[5]), float64(n.Ints[6]),
-			float64(n.Ints[7]), float64(n.Ints[8]),
-			n.Ints[9] != 0, n.Ints[10] != 0,
-			s.effectRand,
-		)
-		s.dirty = true
 		s.scrNodeID = n.Ints[36]
 	case 60:
 		// Verified across all 33 op 60 [回想再生か？] nodes in scr.pak:
@@ -1176,12 +1346,25 @@ func (s *Session) stepScr() bool {
 		} else {
 			s.scrNodeID = n.Ints[37]
 		}
+	case 74: // [モーションブラー開始]
+		if s.userCfg.EffectOn && !s.skipMode {
+			s.motionBlur = true
+			s.motionBlurAlpha = clampInt(int(n.Ints[4]), 32, 220)
+			s.motionBlurValid = false
+		}
+		s.scrNodeID = n.Ints[36]
+	case 75: // [モーションブラー終了]
+		s.motionBlur = false
+		s.motionBlurValid = false
+		s.scrNodeID = n.Ints[36]
 	case 115: // [画面揺らしEX] (rinjin.exe 0x4e92c5..0x4e932e)
-		s.shake.startEx(
-			float64(n.Ints[11]), float64(n.Ints[5]), float64(n.Ints[6]), float64(n.Ints[7]),
-			float64(n.Ints[12]), float64(n.Ints[8]), float64(n.Ints[9]), float64(n.Ints[10]),
-		)
-		s.dirty = true
+		if s.userCfg.EffectOn {
+			s.shake.startEx(
+				float64(n.Ints[11]), float64(n.Ints[5]), float64(n.Ints[6]), float64(n.Ints[7]),
+				float64(n.Ints[12]), float64(n.Ints[8]), float64(n.Ints[9]), float64(n.Ints[10]),
+			)
+			s.dirty = true
+		}
 		s.scrNodeID = n.Ints[36]
 	case 140: // [画面揺らしロック]
 		for _, sl := range parseSlotList(decodeSJISBytes(n.Strs[0])) {
@@ -1415,6 +1598,19 @@ func (s *Session) setKodawari(on bool) {
 	s.dirty = true
 }
 
+func isRGBAOpaque(img *image.RGBA) bool {
+	if img == nil {
+		return false
+	}
+	pix := img.Pix
+	for i := 3; i < len(pix); i += 4 {
+		if pix[i] != 255 {
+			return false
+		}
+	}
+	return true
+}
+
 func (s *Session) loadImageRaw(key string) *image.RGBA {
 	if key == "" {
 		return nil
@@ -1433,6 +1629,7 @@ func (s *Session) loadImageRaw(key string) *image.RGBA {
 		for k := range s.imgCache {
 			if !strings.HasPrefix(k, "obj/") && !strings.HasPrefix(k, "sys_1/obj/") && !strings.HasPrefix(k, "sys_3/obj/") {
 				delete(s.imgCache, k)
+				delete(s.imgOpaque, k)
 				if len(s.imgCache) <= 32 {
 					break
 				}
@@ -1440,22 +1637,30 @@ func (s *Session) loadImageRaw(key string) *image.RGBA {
 		}
 	}
 	s.imgCache[key] = img
+	s.imgOpaque[key] = isRGBAOpaque(img)
 	return img
 }
 
-func (s *Session) loadImage(rel string) *image.RGBA {
+func (s *Session) loadImageWithOpaque(rel string) (*image.RGBA, bool) {
 	if rel == "" {
-		return nil
+		return nil, false
 	}
 	resolved := s.resolveTexturePath(rel)
 	if img := s.loadImageRaw(resolved); img != nil {
-		return img
+		return img, s.imgOpaque[resolved]
 	}
 	orig := normalizeNekoPath(rel)
 	if orig != resolved {
-		return s.loadImageRaw(orig)
+		if img := s.loadImageRaw(orig); img != nil {
+			return img, s.imgOpaque[orig]
+		}
 	}
-	return nil
+	return nil, false
+}
+
+func (s *Session) loadImage(rel string) *image.RGBA {
+	img, _ := s.loadImageWithOpaque(rel)
+	return img
 }
 
 func (s *Session) loadThumb(rel string, tw, th int) *image.RGBA {
@@ -1517,6 +1722,37 @@ func (s *Session) blitCell(img *image.RGBA, cols, rows, c, r, dx, dy int) {
 	blitAlpha(s.frame, img, cellRect(img, cols, rows, c, r), dx, dy, 255)
 }
 
+// div255 computes exact v/255 for all v in [0, 65025] without integer division.
+func div255(v uint32) uint8 {
+	return uint8((v + 1 + (v >> 8)) >> 8)
+}
+
+func blitAlphaOpaque(dst *image.RGBA, src *image.RGBA, srcRect image.Rectangle, dx, dy int) {
+	if src == nil {
+		return
+	}
+	sb := srcRect.Intersect(src.Bounds())
+	if sb.Empty() {
+		return
+	}
+	db := dst.Bounds()
+	x0 := maxInt(dx, db.Min.X)
+	y0 := maxInt(dy, db.Min.Y)
+	x1 := minInt(dx+sb.Dx(), db.Max.X)
+	y1 := minInt(dy+sb.Dy(), db.Max.Y)
+	if x0 >= x1 || y0 >= y1 {
+		return
+	}
+	sx0 := sb.Min.X + (x0 - dx)
+	sy0 := sb.Min.Y + (y0 - dy)
+	rowBytes := (x1 - x0) * 4
+	for y := 0; y < y1-y0; y++ {
+		sOff := (sy0+y)*src.Stride + sx0*4
+		dOff := (y0+y)*dst.Stride + x0*4
+		copy(dst.Pix[dOff:dOff+rowBytes], src.Pix[sOff:sOff+rowBytes])
+	}
+}
+
 func blitAlpha(dst *image.RGBA, src *image.RGBA, srcRect image.Rectangle, dx, dy int, alpha uint8) {
 	if src == nil || alpha == 0 {
 		return
@@ -1526,39 +1762,52 @@ func blitAlpha(dst *image.RGBA, src *image.RGBA, srcRect image.Rectangle, dx, dy
 		return
 	}
 	db := dst.Bounds()
-	for y := 0; y < sb.Dy(); y++ {
-		ty := dy + y
-		if ty < db.Min.Y || ty >= db.Max.Y {
-			continue
-		}
-		for x := 0; x < sb.Dx(); x++ {
-			tx := dx + x
-			if tx < db.Min.X || tx >= db.Max.X {
-				continue
-			}
-			si := (sb.Min.Y+y)*src.Stride + (sb.Min.X+x)*4
-			sa := (uint32(src.Pix[si+3]) * uint32(alpha)) / 255
+	x0 := maxInt(dx, db.Min.X)
+	y0 := maxInt(dy, db.Min.Y)
+	x1 := minInt(dx+sb.Dx(), db.Max.X)
+	y1 := minInt(dy+sb.Dy(), db.Max.Y)
+	if x0 >= x1 || y0 >= y1 {
+		return
+	}
+	sx0 := sb.Min.X + (x0 - dx)
+	sy0 := sb.Min.Y + (y0 - dy)
+	w := x1 - x0
+	sPix := src.Pix
+	dPix := dst.Pix
+	a32 := uint32(alpha)
+	for row := 0; row < y1-y0; row++ {
+		sBase := (sy0+row)*src.Stride + sx0*4
+		dBase := (y0+row)*dst.Stride + x0*4
+		for i := 0; i < w*4; i += 4 {
+			si := sBase + i
+			sa := uint32(sPix[si+3])
 			if sa == 0 {
 				continue
 			}
-			di := ty*dst.Stride + tx*4
+			if a32 != 255 {
+				sa = uint32(div255(sa * a32))
+				if sa == 0 {
+					continue
+				}
+			}
+			di := dBase + i
 			if sa == 255 {
-				dst.Pix[di+0] = src.Pix[si+0]
-				dst.Pix[di+1] = src.Pix[si+1]
-				dst.Pix[di+2] = src.Pix[si+2]
-				dst.Pix[di+3] = 255
+				dPix[di+0] = sPix[si+0]
+				dPix[di+1] = sPix[si+1]
+				dPix[di+2] = sPix[si+2]
+				dPix[di+3] = 255
 				continue
 			}
 			inv := 255 - sa
-			dst.Pix[di+0] = uint8((uint32(src.Pix[si+0])*sa + uint32(dst.Pix[di+0])*inv) / 255)
-			dst.Pix[di+1] = uint8((uint32(src.Pix[si+1])*sa + uint32(dst.Pix[di+1])*inv) / 255)
-			dst.Pix[di+2] = uint8((uint32(src.Pix[si+2])*sa + uint32(dst.Pix[di+2])*inv) / 255)
-			dst.Pix[di+3] = 255
+			dPix[di+0] = div255(uint32(sPix[si+0])*sa + uint32(dPix[di+0])*inv)
+			dPix[di+1] = div255(uint32(sPix[si+1])*sa + uint32(dPix[di+1])*inv)
+			dPix[di+2] = div255(uint32(sPix[si+2])*sa + uint32(dPix[di+2])*inv)
+			dPix[di+3] = 255
 		}
 	}
 }
 
-func blitScaledAlpha(dst *image.RGBA, src *image.RGBA, dx, dy, dw, dh int, alpha uint8) {
+func blitScaledAlphaFast(dst *image.RGBA, src *image.RGBA, opaque bool, dx, dy, dw, dh int, alpha uint8) {
 	if src == nil || alpha == 0 || dw <= 0 || dh <= 0 {
 		return
 	}
@@ -1568,7 +1817,11 @@ func blitScaledAlpha(dst *image.RGBA, src *image.RGBA, dx, dy, dw, dh int, alpha
 		return
 	}
 	if dw == sw && dh == sh {
-		blitAlpha(dst, src, sb, dx, dy, alpha)
+		if opaque && alpha == 255 {
+			blitAlphaOpaque(dst, src, sb, dx, dy)
+		} else {
+			blitAlpha(dst, src, sb, dx, dy, alpha)
+		}
 		return
 	}
 	db := dst.Bounds()
@@ -1576,36 +1829,188 @@ func blitScaledAlpha(dst *image.RGBA, src *image.RGBA, dx, dy, dw, dh int, alpha
 	y0 := maxInt(dy, db.Min.Y)
 	x1 := minInt(dx+dw, db.Max.X)
 	y1 := minInt(dy+dh, db.Max.Y)
+	if x0 >= x1 || y0 >= y1 {
+		return
+	}
+	sPix := src.Pix
+	dPix := dst.Pix
+	stepX := (int64(sw) << 16) / int64(dw)
+	uStart := int64(x0-dx) * stepX
+	maxSX := sw - 1
+
+	if opaque && alpha == 255 {
+		for ty := y0; ty < y1; ty++ {
+			sy := int((int64(ty-dy) * int64(sh)) / int64(dh))
+			if sy < 0 {
+				sy = 0
+			} else if sy >= sh {
+				sy = sh - 1
+			}
+			sRow := sy * src.Stride
+			dRow := ty * dst.Stride
+			u := uStart
+			for tx := x0; tx < x1; tx++ {
+				sx := int(u >> 16)
+				if sx > maxSX {
+					sx = maxSX
+				}
+				u += stepX
+				si := sRow + sx*4
+				di := dRow + tx*4
+				dPix[di+0] = sPix[si+0]
+				dPix[di+1] = sPix[si+1]
+				dPix[di+2] = sPix[si+2]
+				dPix[di+3] = 255
+			}
+		}
+		return
+	}
+
+	a32 := uint32(alpha)
 	for ty := y0; ty < y1; ty++ {
-		sy := ((ty - dy) * sh) / dh
-		if sy < 0 || sy >= sh {
-			continue
+		sy := int((int64(ty-dy) * int64(sh)) / int64(dh))
+		if sy < 0 {
+			sy = 0
+		} else if sy >= sh {
+			sy = sh - 1
 		}
 		sRow := sy * src.Stride
 		dRow := ty * dst.Stride
+		u := uStart
 		for tx := x0; tx < x1; tx++ {
-			sx := ((tx - dx) * sw) / dw
-			if sx < 0 || sx >= sw {
-				continue
+			sx := int(u >> 16)
+			if sx > maxSX {
+				sx = maxSX
 			}
+			u += stepX
 			si := sRow + sx*4
-			sa := (uint32(src.Pix[si+3]) * uint32(alpha)) / 255
+			sa := uint32(sPix[si+3])
 			if sa == 0 {
 				continue
 			}
+			if a32 != 255 {
+				sa = uint32(div255(sa * a32))
+				if sa == 0 {
+					continue
+				}
+			}
 			di := dRow + tx*4
 			if sa == 255 {
-				dst.Pix[di+0] = src.Pix[si+0]
-				dst.Pix[di+1] = src.Pix[si+1]
-				dst.Pix[di+2] = src.Pix[si+2]
-				dst.Pix[di+3] = 255
+				dPix[di+0] = sPix[si+0]
+				dPix[di+1] = sPix[si+1]
+				dPix[di+2] = sPix[si+2]
+				dPix[di+3] = 255
 				continue
 			}
 			inv := 255 - sa
-			dst.Pix[di+0] = uint8((uint32(src.Pix[si+0])*sa + uint32(dst.Pix[di+0])*inv) / 255)
-			dst.Pix[di+1] = uint8((uint32(src.Pix[si+1])*sa + uint32(dst.Pix[di+1])*inv) / 255)
-			dst.Pix[di+2] = uint8((uint32(src.Pix[si+2])*sa + uint32(dst.Pix[di+2])*inv) / 255)
-			dst.Pix[di+3] = 255
+			dPix[di+0] = div255(uint32(sPix[si+0])*sa + uint32(dPix[di+0])*inv)
+			dPix[di+1] = div255(uint32(sPix[si+1])*sa + uint32(dPix[di+1])*inv)
+			dPix[di+2] = div255(uint32(sPix[si+2])*sa + uint32(dPix[di+2])*inv)
+			dPix[di+3] = 255
+		}
+	}
+}
+
+func blitScaledAlpha(dst *image.RGBA, src *image.RGBA, dx, dy, dw, dh int, alpha uint8) {
+	blitScaledAlphaFast(dst, src, false, dx, dy, dw, dh, alpha)
+}
+
+func blitRotatedScaledAlpha(dst *image.RGBA, src *image.RGBA, cx, cy, pivX, pivY float64, scaleX, scaleY, rotDeg float64, alpha uint8) {
+	if src == nil || alpha == 0 || scaleX <= 0 || scaleY <= 0 {
+		return
+	}
+	sb := src.Bounds()
+	sw, sh := sb.Dx(), sb.Dy()
+	if sw <= 0 || sh <= 0 {
+		return
+	}
+	rad := rotDeg * math.Pi / 180.0
+	cosR := math.Cos(rad)
+	sinR := math.Sin(rad)
+	invSX := 1.0 / scaleX
+	invSY := 1.0 / scaleY
+
+	// Compute destination bounding box from the 4 transformed corners.
+	corners := [4][2]float64{
+		{-pivX, -pivY},
+		{float64(sw) - pivX, -pivY},
+		{-pivX, float64(sh) - pivY},
+		{float64(sw) - pivX, float64(sh) - pivY},
+	}
+	minX, minY := math.Inf(1), math.Inf(1)
+	maxX, maxY := math.Inf(-1), math.Inf(-1)
+	for _, c := range corners {
+		sx := c[0] * scaleX
+		sy := c[1] * scaleY
+		rx := cx + sx*cosR - sy*sinR
+		ry := cy + sx*sinR + sy*cosR
+		if rx < minX {
+			minX = rx
+		}
+		if rx > maxX {
+			maxX = rx
+		}
+		if ry < minY {
+			minY = ry
+		}
+		if ry > maxY {
+			maxY = ry
+		}
+	}
+	db := dst.Bounds()
+	x0 := maxInt(int(math.Floor(minX)), db.Min.X)
+	y0 := maxInt(int(math.Floor(minY)), db.Min.Y)
+	x1 := minInt(int(math.Ceil(maxX)), db.Max.X)
+	y1 := minInt(int(math.Ceil(maxY)), db.Max.Y)
+	if x0 >= x1 || y0 >= y1 {
+		return
+	}
+
+	// Fixed-point 16.16 inverse affine deltas per destination pixel step.
+	dux := int64(math.Round(cosR * invSX * 65536.0))
+	dvx := int64(math.Round(-sinR * invSY * 65536.0))
+	sPix := src.Pix
+	dPix := dst.Pix
+	a32 := uint32(alpha)
+
+	for ty := y0; ty < y1; ty++ {
+		dyf := float64(ty) - cy
+		dxf := float64(x0) - cx
+		u := int64(math.Round(((dxf*cosR+dyf*sinR)*invSX + pivX) * 65536.0))
+		v := int64(math.Round(((-dxf*sinR+dyf*cosR)*invSY + pivY) * 65536.0))
+		dRow := ty * dst.Stride
+		for tx := x0; tx < x1; tx++ {
+			sx := int(u >> 16)
+			sy := int(v >> 16)
+			u += dux
+			v += dvx
+			if sx < 0 || sx >= sw || sy < 0 || sy >= sh {
+				continue
+			}
+			si := sy*src.Stride + sx*4
+			sa := uint32(sPix[si+3])
+			if sa == 0 {
+				continue
+			}
+			if a32 != 255 {
+				sa = uint32(div255(sa * a32))
+				if sa == 0 {
+					continue
+				}
+			}
+			di := dRow + tx*4
+			if sa == 255 {
+				dPix[di+0] = sPix[si+0]
+				dPix[di+1] = sPix[si+1]
+				dPix[di+2] = sPix[si+2]
+				dPix[di+3] = 255
+				continue
+			}
+			inv := 255 - sa
+			dPix[di+0] = div255(uint32(sPix[si+0])*sa + uint32(dPix[di+0])*inv)
+			dPix[di+1] = div255(uint32(sPix[si+1])*sa + uint32(dPix[di+1])*inv)
+			dPix[di+2] = div255(uint32(sPix[si+2])*sa + uint32(dPix[di+2])*inv)
+			dPix[di+3] = 255
 		}
 	}
 }
@@ -1619,24 +2024,137 @@ func fillRectAlpha(dst *image.RGBA, r rect, c color.RGBA) {
 	y0 := maxInt(r.y, db.Min.Y)
 	x1 := minInt(r.x+r.w, db.Max.X)
 	y1 := minInt(r.y+r.h, db.Max.Y)
+	if x0 >= x1 || y0 >= y1 {
+		return
+	}
+	dPix := dst.Pix
 	sa := uint32(c.A)
+	if sa == 255 {
+		rowBytes := (x1 - x0) * 4
+		firstOff := y0*dst.Stride + x0*4
+		for i := 0; i < rowBytes; i += 4 {
+			dPix[firstOff+i+0] = c.R
+			dPix[firstOff+i+1] = c.G
+			dPix[firstOff+i+2] = c.B
+			dPix[firstOff+i+3] = 255
+		}
+		firstRow := dPix[firstOff : firstOff+rowBytes]
+		for y := y0 + 1; y < y1; y++ {
+			off := y*dst.Stride + x0*4
+			copy(dPix[off:off+rowBytes], firstRow)
+		}
+		return
+	}
 	inv := 255 - sa
+	cr := uint32(c.R) * sa
+	cg := uint32(c.G) * sa
+	cb := uint32(c.B) * sa
 	for y := y0; y < y1; y++ {
 		dRow := y * dst.Stride
 		for x := x0; x < x1; x++ {
 			di := dRow + x*4
-			if sa == 255 {
-				dst.Pix[di+0] = c.R
-				dst.Pix[di+1] = c.G
-				dst.Pix[di+2] = c.B
-				dst.Pix[di+3] = 255
+			dPix[di+0] = div255(cr + uint32(dPix[di+0])*inv)
+			dPix[di+1] = div255(cg + uint32(dPix[di+1])*inv)
+			dPix[di+2] = div255(cb + uint32(dPix[di+2])*inv)
+			dPix[di+3] = 255
+		}
+	}
+}
+
+func blendCrossfade(dst, prev, cur *image.RGBA, t uint8) {
+	if t == 0 {
+		copy(dst.Pix, prev.Pix)
+		return
+	}
+	if t == 255 {
+		copy(dst.Pix, cur.Pix)
+		return
+	}
+	a := uint32(t)
+	inv := 255 - a
+	dPix, pPix, cPix := dst.Pix, prev.Pix, cur.Pix
+	n := len(dPix)
+	for i := 0; i < n; i += 4 {
+		dPix[i+0] = div255(uint32(cPix[i+0])*a + uint32(pPix[i+0])*inv)
+		dPix[i+1] = div255(uint32(cPix[i+1])*a + uint32(pPix[i+1])*inv)
+		dPix[i+2] = div255(uint32(cPix[i+2])*a + uint32(pPix[i+2])*inv)
+		dPix[i+3] = 255
+	}
+}
+
+func blendMaskWipe(dst, prev, cur, mask *image.RGBA, progress float64) {
+	if mask == nil || mask.Bounds().Dx() <= 0 || mask.Bounds().Dy() <= 0 {
+		blendCrossfade(dst, prev, cur, uint8(clampInt(int(math.Round(progress*255.0)), 0, 255)))
+		return
+	}
+	const soft = 48
+	th := int(math.Round(progress*float64(255+soft))) - soft
+	mb := mask.Bounds()
+	mw, mh := mb.Dx(), mb.Dy()
+	db := dst.Bounds()
+	dw, dh := db.Dx(), db.Dy()
+	dPix, pPix, cPix, mPix := dst.Pix, prev.Pix, cur.Pix, mask.Pix
+	sameDim := mw == dw && mh == dh
+	stepX := (int64(mw) << 16) / int64(dw)
+	for y := 0; y < dh; y++ {
+		dRow := y * dst.Stride
+		var mRow int
+		if sameDim {
+			mRow = y * mask.Stride
+		} else {
+			my := (y * mh) / dh
+			mRow = my * mask.Stride
+		}
+		var u int64
+		for x := 0; x < dw; x++ {
+			var mi int
+			if sameDim {
+				mi = mRow + x*4
 			} else {
-				dst.Pix[di+0] = uint8((uint32(c.R)*sa + uint32(dst.Pix[di+0])*inv) / 255)
-				dst.Pix[di+1] = uint8((uint32(c.G)*sa + uint32(dst.Pix[di+1])*inv) / 255)
-				dst.Pix[di+2] = uint8((uint32(c.B)*sa + uint32(dst.Pix[di+2])*inv) / 255)
-				dst.Pix[di+3] = 255
+				mx := int(u >> 16)
+				if mx >= mw {
+					mx = mw - 1
+				}
+				u += stepX
+				mi = mRow + mx*4
+			}
+			m := int(mPix[mi])
+			di := dRow + x*4
+			if m <= th {
+				dPix[di+0] = cPix[di+0]
+				dPix[di+1] = cPix[di+1]
+				dPix[di+2] = cPix[di+2]
+				dPix[di+3] = 255
+			} else if m >= th+soft {
+				dPix[di+0] = pPix[di+0]
+				dPix[di+1] = pPix[di+1]
+				dPix[di+2] = pPix[di+2]
+				dPix[di+3] = 255
+			} else {
+				a := uint32((th+soft-m)*255) / soft
+				inv := 255 - a
+				dPix[di+0] = div255(uint32(cPix[di+0])*a + uint32(pPix[di+0])*inv)
+				dPix[di+1] = div255(uint32(cPix[di+1])*a + uint32(pPix[di+1])*inv)
+				dPix[di+2] = div255(uint32(cPix[di+2])*a + uint32(pPix[di+2])*inv)
+				dPix[di+3] = 255
 			}
 		}
+	}
+}
+
+func blendMotionBlur(dst, prev *image.RGBA, trailAlpha uint8) {
+	if trailAlpha == 0 || prev == nil || len(prev.Pix) != len(dst.Pix) {
+		return
+	}
+	a := uint32(trailAlpha)
+	inv := 255 - a
+	dPix, pPix := dst.Pix, prev.Pix
+	n := len(dPix)
+	for i := 0; i < n; i += 4 {
+		dPix[i+0] = div255(uint32(pPix[i+0])*a + uint32(dPix[i+0])*inv)
+		dPix[i+1] = div255(uint32(pPix[i+1])*a + uint32(dPix[i+1])*inv)
+		dPix[i+2] = div255(uint32(pPix[i+2])*a + uint32(dPix[i+2])*inv)
+		dPix[i+3] = 255
 	}
 }
 
@@ -1674,14 +2192,29 @@ func (s *Session) canSaveNow() bool {
 // Frame Composition & 1:1 Native rinjin.exe 1280x720 UI
 // =========================================================================
 
+func (s *Session) ensureStageBuffers() {
+	if s.stageBuf == nil || s.stageBuf.Bounds().Dx() != s.width || s.stageBuf.Bounds().Dy() != s.height {
+		s.stageBuf = image.NewRGBA(image.Rect(0, 0, s.width, s.height))
+	}
+	if s.transPrev == nil || s.transPrev.Bounds().Dx() != s.width || s.transPrev.Bounds().Dy() != s.height {
+		s.transPrev = image.NewRGBA(image.Rect(0, 0, s.width, s.height))
+	}
+	if s.blurBuf == nil || s.blurBuf.Bounds().Dx() != s.width || s.blurBuf.Bounds().Dy() != s.height {
+		s.blurBuf = image.NewRGBA(image.Rect(0, 0, s.width, s.height))
+	}
+}
+
 func (s *Session) Compose(dst unsafe.Pointer, n int) (bool, error) {
 	need := s.width * s.height * 4
 	if n < need {
 		return false, errors.New("nekosdk: compose buffer too small")
 	}
-	if s.ui == uiNone && s.hasActiveEffects() {
+	if s.ui == uiNone && (s.hasActiveEffects() || s.step == core.StepWait) {
+		wasAnim := s.hasActiveEffects()
 		s.advanceEffects(time.Now())
-		s.dirty = true
+		if wasAnim {
+			s.dirty = true
+		}
 	} else {
 		s.lastEffectAt = time.Time{}
 	}
@@ -1697,7 +2230,9 @@ func (s *Session) Compose(dst unsafe.Pointer, n int) (bool, error) {
 
 func (s *Session) render() {
 	s.textRuns = s.textRuns[:0]
-	fillRectAlpha(s.frame, rect{0, 0, s.width, s.height}, color.RGBA{0, 0, 0, 255})
+	if s.ui != uiNone {
+		fillRectAlpha(s.frame, rect{0, 0, s.width, s.height}, color.RGBA{0, 0, 0, 255})
+	}
 
 	switch s.ui {
 	case uiTitle:
@@ -2331,6 +2866,8 @@ func (s *Session) handleCGGridClick(px, py int) (core.Step, error) {
 			s.cgGroupIdx = indices[pos]
 			s.cgVarIdx = 0
 			s.cgZoom = 0
+			s.cgPanX = 0
+			s.cgPanY = 0
 			s.cgBarVisible = true
 			s.ui = uiCGView
 			s.playCurrentCGBGM()
@@ -2370,7 +2907,7 @@ func (s *Session) renderCGView() {
 		return
 	}
 	curCG := g.Variants[s.cgVarIdx]
-	if img := s.loadImage(curCG); img != nil {
+	if img, opaque := s.loadImageWithOpaque(curCG); img != nil {
 		scalePct := 100
 		if s.cgZoom == 1 {
 			scalePct = 125
@@ -2379,9 +2916,13 @@ func (s *Session) renderCGView() {
 		}
 		dw := s.width * scalePct / 100
 		dh := s.height * scalePct / 100
-		dx := (s.width - dw) / 2
-		dy := (s.height - dh) / 2
-		blitScaledAlpha(s.frame, img, dx, dy, dw, dh, 255)
+		maxPanX := (dw - s.width) / 2
+		maxPanY := (dh - s.height) / 2
+		s.cgPanX = clampInt(s.cgPanX, -maxPanX, maxPanX)
+		s.cgPanY = clampInt(s.cgPanY, -maxPanY, maxPanY)
+		dx := (s.width-dw)/2 + s.cgPanX
+		dy := (s.height-dh)/2 + s.cgPanY
+		blitScaledAlphaFast(s.frame, img, opaque, dx, dy, dw, dh, 255)
 	}
 	if !s.cgBarVisible {
 		return
@@ -2495,6 +3036,8 @@ func (s *Session) stepCGGroup(delta int) {
 	s.cgGroupIdx = indices[pos]
 	s.cgVarIdx = 0
 	s.cgZoom = 0
+	s.cgPanX = 0
+	s.cgPanY = 0
 	s.playCurrentCGBGM()
 	s.dirty = true
 }
@@ -2522,13 +3065,13 @@ func (s *Session) handleCGViewClick(px, py int) (core.Step, error) {
 		s.dirty = true
 		return s.step, nil
 	}
-	if cgHideBarRect.contains(px, py) {
+	if cgHideBarRect.pad(8, 8).contains(px, py) {
 		s.playClickSE()
 		s.cgBarVisible = false
 		s.dirty = true
 		return s.step, nil
 	}
-	if cgBGMBarRect.contains(px, py) {
+	if cgBGMBarRect.pad(6, 10).contains(px, py) {
 		s.playClickSE()
 		s.userCfg.Volumes[1] = clampInt((px-cgBGMBarRect.x)*100/cgBGMBarRect.w, 0, 100)
 		s.userCfg.Mutes[1] = false
@@ -2539,7 +3082,7 @@ func (s *Session) handleCGViewClick(px, py int) (core.Step, error) {
 	}
 	// Zoom buttons (-, 1:1, +)
 	for i := 0; i < 3; i++ {
-		if !cgZoomRects[i].contains(px, py) {
+		if !cgZoomRects[i].pad(4, 8).contains(px, py) {
 			continue
 		}
 		if (i == 0 && s.cgZoom == 0) || (i == 2 && s.cgZoom == 2) {
@@ -2551,8 +3094,12 @@ func (s *Session) handleCGViewClick(px, py int) (core.Step, error) {
 			if s.cgZoom > 0 {
 				s.cgZoom--
 			}
+			if s.cgZoom == 0 {
+				s.cgPanX, s.cgPanY = 0, 0
+			}
 		case 1:
 			s.cgZoom = 0
+			s.cgPanX, s.cgPanY = 0, 0
 		case 2:
 			if s.cgZoom < 2 {
 				s.cgZoom++
@@ -3120,14 +3667,33 @@ func msgBottomBtnRect(i int) rect {
 	return rect{13 + i*73, 690, 71, 26}
 }
 
-func (s *Session) renderGameplay() {
+func (s *Session) renderStageTo(dst *image.RGBA) {
 	slots := make([]int, 0, len(s.activeSprites))
 	for k := range s.activeSprites {
 		slots = append(slots, k)
 	}
 	sort.Ints(slots)
 
-	shakeX, shakeY := s.shake.offset()
+	type drawItem struct {
+		img    *image.RGBA
+		opaque bool
+		dx, dy int
+		dw, dh int
+		cx, cy float64
+		pivX   float64
+		pivY   float64
+		scaleX float64
+		scaleY float64
+		rotDeg float64
+		alpha  uint8
+	}
+	items := make([]drawItem, 0, len(slots))
+
+	shakeX, shakeY := 0, 0
+	if s.userCfg.EffectOn {
+		shakeX, shakeY = s.shake.offset()
+	}
+
 	for _, slot := range slots {
 		sp := s.activeSprites[slot]
 		if segs := s.spriteTweens[slot]; len(segs) > 0 {
@@ -3136,11 +3702,18 @@ func (s *Session) renderGameplay() {
 		if !sp.Visible || sp.Alpha <= 0 || sp.Path == "" {
 			continue
 		}
-		img := s.loadImage(sp.Path)
+		img, opaque := s.loadImageWithOpaque(sp.Path)
 		if img == nil {
 			continue
 		}
+		if !s.userCfg.CameraWork && isCGSpritePath(sp.Path) {
+			sp.X, sp.Y = 0, 0
+			sp.ScaleX, sp.ScaleY = 1000, 1000
+			sp.CustomPivotX, sp.CustomPivotY = false, false
+			sp.RotDeg = 0
+		}
 		b := img.Bounds()
+		imgW, imgH := b.Dx(), b.Dy()
 		sx := sp.ScaleX
 		sy := sp.ScaleY
 		if sx <= 0 {
@@ -3149,37 +3722,134 @@ func (s *Session) renderGameplay() {
 		if sy <= 0 {
 			sy = 1000
 		}
-		dw := b.Dx() * sx / 1000
-		dh := b.Dy() * sy / 1000
-		cx := s.width / 2
-		cy := s.height / 2
-		// Anchor 2/3 left/right character positioning applies only to non-fullscreen sprites.
-		if dw < s.width {
-			switch sp.Anchor {
-			case 2:
-				cx = s.width * 28 / 100
-			case 3:
-				cx = s.width * 72 / 100
+		dw := imgW * sx / 1000
+		dh := imgH * sy / 1000
+
+		// Exact rinjin.exe CTransLoadSprite (0x4e3b1a..0x4e3cb0) anchor math:
+		// Anchor 0 = top-left (X, Y); Anchor 1..5 = centered + {0, -256, +256, -512, +512}.
+		baseX, baseY := sp.X, sp.Y
+		switch sp.Anchor {
+		case 1:
+			baseX += (s.width - imgW) / 2
+			baseY += (s.height - imgH) / 2
+		case 2:
+			baseX += (s.width - imgW) / 2
+			if imgW < s.width {
+				baseX -= 256
 			}
+			baseY += (s.height - imgH) / 2
+		case 3:
+			baseX += (s.width - imgW) / 2
+			if imgW < s.width {
+				baseX += 256
+			}
+			baseY += (s.height - imgH) / 2
+		case 4:
+			baseX += (s.width - imgW) / 2
+			if imgW < s.width {
+				baseX -= 512
+			}
+			baseY += (s.height - imgH) / 2
+		case 5:
+			baseX += (s.width - imgW) / 2
+			if imgW < s.width {
+				baseX += 512
+			}
+			baseY += (s.height - imgH) / 2
 		}
+
+		pivX := imgW / 2
+		if sp.CustomPivotX {
+			pivX = sp.ScalePivotX
+		}
+		pivY := imgH / 2
+		if sp.CustomPivotY {
+			pivY = sp.ScalePivotY
+		}
+
 		animDX, animDY := 0, 0
-		if anim := s.spriteAnims[slot]; anim != nil {
-			animDX, animDY = anim.offset()
+		if s.userCfg.EffectOn {
+			if anim := s.spriteAnims[slot]; anim != nil {
+				animDX, animDY = anim.offset()
+			}
 		}
 		shDX, shDY := 0, 0
 		if !s.shakeLockedSlots[slot] {
 			shDX, shDY = shakeX, shakeY
 		}
-		dx := cx + sp.X + animDX + shDX - dw/2
-		dy := cy + sp.Y + animDY + shDY - dh/2
+
+		dx := baseX + pivX - (pivX*sx)/1000 + animDX + shDX
+		dy := baseY + pivY - (pivY*sy)/1000 + animDY + shDY
 		a := sp.Alpha
 		if a > 255 {
 			a = 255
 		}
-		blitScaledAlpha(s.frame, img, dx, dy, dw, dh, uint8(a))
+		rotDeg := float64(sp.RotDeg % 360)
+		items = append(items, drawItem{
+			img:    img,
+			opaque: opaque,
+			dx:     dx,
+			dy:     dy,
+			dw:     dw,
+			dh:     dh,
+			cx:     float64(baseX+pivX+animDX+shDX),
+			cy:     float64(baseY+pivY+animDY+shDY),
+			pivX:   float64(pivX),
+			pivY:   float64(pivY),
+			scaleX: float64(sx) / 1000.0,
+			scaleY: float64(sy) / 1000.0,
+			rotDeg: rotDeg,
+			alpha:  uint8(a),
+		})
 	}
 
-	if fa := s.flash.alpha(); fa > 0 {
+	// Skip redundant 921,600-pixel black clear when bottom-most sprite is opaque and covers entire canvas.
+	needClear := true
+	if len(items) > 0 {
+		it := items[0]
+		if it.opaque && it.alpha == 255 && it.rotDeg == 0 &&
+			it.dx <= 0 && it.dy <= 0 && it.dx+it.dw >= s.width && it.dy+it.dh >= s.height {
+			needClear = false
+		}
+	}
+	if needClear {
+		fillRectAlpha(dst, rect{0, 0, s.width, s.height}, color.RGBA{0, 0, 0, 255})
+	}
+
+	for _, it := range items {
+		if it.rotDeg != 0 {
+			blitRotatedScaledAlpha(dst, it.img, it.cx, it.cy, it.pivX, it.pivY, it.scaleX, it.scaleY, it.rotDeg, it.alpha)
+		} else {
+			blitScaledAlphaFast(dst, it.img, it.opaque, it.dx, it.dy, it.dw, it.dh, it.alpha)
+		}
+	}
+}
+
+func (s *Session) renderGameplay() {
+	if s.transition.active && s.transPrev != nil && s.userCfg.EffectOn {
+		s.ensureStageBuffers()
+		s.renderStageTo(s.stageBuf)
+		u := s.transition.progress()
+		if s.transition.kind == 2 && s.transition.maskPath != "" {
+			mask := s.loadImage(s.transition.maskPath)
+			blendMaskWipe(s.frame, s.transPrev, s.stageBuf, mask, u)
+		} else {
+			blendCrossfade(s.frame, s.transPrev, s.stageBuf, uint8(clampInt(int(math.Round(u*255.0)), 0, 255)))
+		}
+	} else {
+		s.renderStageTo(s.frame)
+		if s.motionBlur && s.userCfg.EffectOn {
+			s.ensureStageBuffers()
+			if s.motionBlurValid {
+				trail := uint8(clampInt(s.motionBlurAlpha/2, 24, 110))
+				blendMotionBlur(s.frame, s.blurBuf, trail)
+			}
+			copy(s.blurBuf.Pix, s.frame.Pix)
+			s.motionBlurValid = true
+		}
+	}
+
+	if fa := s.flash.alpha(); fa > 0 && s.userCfg.EffectOn {
 		fillRectAlpha(s.frame, rect{0, 0, s.width, s.height}, color.RGBA{s.flash.r, s.flash.g, s.flash.b, fa})
 	}
 
@@ -3375,6 +4045,12 @@ func (s *Session) renderGameplay() {
 }
 
 func (s *Session) handleGameplayClick(px, py int) (core.Step, error) {
+	if s.step == core.StepWait {
+		if s.userCfg.SkipWaitOnClick {
+			return s.Advance()
+		}
+		return s.step, nil
+	}
 	if s.hideMsgBox {
 		s.hideMsgBox = false
 		s.dirty = true
@@ -3390,9 +4066,9 @@ func (s *Session) handleGameplayClick(px, py int) (core.Step, error) {
 		return s.step, nil
 	}
 	if s.showMessageFrame && s.msgVisible {
-		// Right 3 buttons (l001_000)
+		// Right 3 buttons (l001_000): invisible touch padding (44x34, non-overlapping) for mobile ergonomics.
 		for i := 0; i < 3; i++ {
-			if !msgRightBtnRects[i].contains(px, py) {
+			if !msgRightBtnRects[i].pad(10, 5).contains(px, py) {
 				continue
 			}
 			switch i {
@@ -3421,27 +4097,30 @@ func (s *Session) handleGameplayClick(px, py int) (core.Step, error) {
 			}
 			return s.step, nil
 		}
-		// Bottom-right 4 buttons (l008_000 + l008_001)
-		if msgExpressRect.contains(px, py) {
+		// Bottom-right 4 buttons (l008_000 + l008_001) with mobile bottom-edge touch padding.
+		bottomHit := func(r rect) bool {
+			return (rect{r.x, r.y - 8, r.w, r.h + 14}).contains(px, py)
+		}
+		if bottomHit(msgExpressRect) {
 			if s.hasActiveKodawariSprite() {
 				s.playClickSE()
 				s.setKodawari(!s.kodawari)
 			}
 			return s.step, nil
 		}
-		if msgGTRect.contains(px, py) {
+		if bottomHit(msgGTRect) {
 			s.playClickSE()
 			s.gtMode = !s.gtMode
 			s.dirty = true
 			return s.step, nil
 		}
-		if msgEjacRect.contains(px, py) || msgExtRect.contains(px, py) {
+		if bottomHit(msgEjacRect) || bottomHit(msgExtRect) {
 			// Swallow click on disabled H-loop controls so it doesn't accidentally advance dialogue
 			return s.step, nil
 		}
-		// Bottom 9 buttons (l002_000 + replay k000_000)
+		// Bottom 9 buttons (l002_000 + replay k000_000) with mobile bottom-edge touch padding.
 		for i := 0; i < 9; i++ {
-			if !msgBottomBtnRect(i).contains(px, py) {
+			if !bottomHit(msgBottomBtnRect(i)) {
 				continue
 			}
 			if (i == 0 || i == 2) && s.inReplay {
@@ -3559,6 +4238,17 @@ func (s *Session) Advance() (core.Step, error) {
 		s.hideMsgBox = false
 		s.dirty = true
 		return s.step, nil
+	}
+	if s.step == core.StepWait {
+		if s.waitRemainingMs > 0 {
+			s.advanceEffectsBy(time.Duration(s.waitRemainingMs * float64(time.Millisecond)))
+		}
+		s.transition = screenTransition{}
+		s.waitMs = 0
+		s.waitRemainingMs = 0
+		s.step = core.StepContinue
+		s.dirty = true
+		return s.Run(4096)
 	}
 	if s.step == core.StepAwaitChoice {
 		return s.step, nil
@@ -3738,6 +4428,32 @@ func (s *Session) hitHoverKey(px, py int) string {
 
 func (s *Session) Pointer(op uint32, x int32, y int32) (core.Step, error) {
 	px, py := int(x), int(y)
+	// Handle mobile touch drag (KzPointer.drag = 6): config sliders, CG BGM bar, zoomed CG pan.
+	if op == ptrDrag {
+		s.hoverX, s.hoverY, s.hoverValid = px, py, true
+		switch s.ui {
+		case uiConfig:
+			s.handleConfigDrag(px, py)
+		case uiCGView:
+			if s.cgBarVisible && cgBGMBarRect.pad(8, 14).contains(px, py) {
+				v := clampInt((px-cgBGMBarRect.x)*100/cgBGMBarRect.w, 0, 100)
+				if v != s.userCfg.Volumes[1] || s.userCfg.Mutes[1] {
+					s.userCfg.Volumes[1] = v
+					s.userCfg.Mutes[1] = false
+					s.applyLiveBGMVolume()
+					s.dirty = true
+				}
+			} else if s.cgZoom > 0 && s.dragActive {
+				s.cgPanX += px - s.dragLastX
+				s.cgPanY += py - s.dragLastY
+				s.dirty = true
+			}
+		}
+		s.dragActive = true
+		s.dragLastX, s.dragLastY = px, py
+		return s.step, nil
+	}
+	s.dragActive = false
 	// Handle both KzPointer.move (0) and KzPointer.press (1) for hover/focus highlights & intersect SE.
 	if op == ptrMove || op == ptrPress {
 		if !s.hoverValid || s.hoverX != px || s.hoverY != py {
@@ -4586,10 +5302,15 @@ func (s *Session) Choices() []core.Choice {
 
 func (s *Session) State() core.State {
 	engineWin := s.ui != uiNone || s.showMessageFrame
+	var wms uint32
+	if s.ui == uiNone && s.step == core.StepWait {
+		wms = s.waitMs
+	}
 	return core.State{
 		Bgm:                  s.bgm,
 		PC:                   uint32(s.scrNodeID),
-		Animating:            s.ui == uiNone && s.hasActiveEffects(),
+		Animating:            s.ui == uiNone && (s.hasActiveEffects() || s.step == core.StepWait),
+		WaitMs:               wms,
 		MessageWindowVisible: s.ui == uiNone && s.msgVisible && !s.hideMsgBox,
 		EngineMessageWindow:  engineWin,
 		ReplayActive:         s.inReplay,
