@@ -253,8 +253,8 @@ func (s *Session) renderGameplayGPU(epochChanged bool, touch func(core.GpuTextur
 
 	// 1. Stage / Transition rendering into GpuPassStage.
 	if s.transition.active && s.transPrevSprites != nil && s.userCfg.EffectOn {
-		s.emitSpriteMapGPU(core.GpuPassTransPrev, s.transPrevSprites, touch)
-		s.emitSpriteMapGPU(core.GpuPassStage, s.activeSprites, touch)
+		s.emitSpriteMapGPU(core.GpuPassTransPrev, s.transPrevSprites, s.transGen, touch)
+		s.emitSpriteMapGPU(core.GpuPassStage, s.activeSprites, 0, touch)
 
 		transType := mapTransitionType(s.transition.kind)
 		var maskTexID uint32
@@ -289,7 +289,7 @@ func (s *Session) renderGameplayGPU(epochChanged bool, touch func(core.GpuTextur
 			Param1:     param1,
 		})
 	} else {
-		s.emitSpriteMapGPU(core.GpuPassStage, s.activeSprites, touch)
+		s.emitSpriteMapGPU(core.GpuPassStage, s.activeSprites, 0, touch)
 	}
 
 	// 2. 1:1 rinjin.exe CMotionBlur3D (0x5bca59..0x5bcb6b): runs on stage before
@@ -382,7 +382,7 @@ func mapTransitionType(kind int) core.GpuTransitionType {
 	}
 }
 
-func (s *Session) emitSpriteMapGPU(target core.GpuPassTarget, sprites map[int]spriteObj, touch func(core.GpuTextureDesc)) {
+func (s *Session) emitSpriteMapGPU(target core.GpuPassTarget, sprites map[int]spriteObj, maxTransGen uint64, touch func(core.GpuTextureDesc)) {
 	slots := make([]int, 0, len(sprites))
 	for k := range sprites {
 		slots = append(slots, k)
@@ -400,7 +400,7 @@ func (s *Session) emitSpriteMapGPU(target core.GpuPassTarget, sprites map[int]sp
 	for _, slot := range slots {
 		sp := sprites[slot]
 		if segs := s.spriteTweens[slot]; len(segs) > 0 {
-			sp = applySpriteTweens(sp, segs)
+			sp = applySpriteTweensBefore(sp, segs, maxTransGen)
 		}
 		if !sp.Visible || sp.Alpha <= 0 || sp.Path == "" {
 			continue

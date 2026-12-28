@@ -272,8 +272,9 @@ type spriteTweenSeg struct {
 	startFrame float64
 	durFrames  float64
 	elapsed    float64
-	easingMode int  // 0=linear, 1=quadratic, 2=bezier
-	easeOut    bool // ints[29] < 0
+	easingMode int    // 0=linear, 1=quadratic, 2=bezier
+	easeOut    bool   // ints[29] < 0
+	transGen   uint64 // session.transGen when this tween was started
 
 	hasPos       bool
 	fromX, fromY float64
@@ -328,11 +329,23 @@ func (seg *spriteTweenSeg) finished() bool {
 }
 
 func applySpriteTweens(sp spriteObj, segs []*spriteTweenSeg) spriteObj {
+	return applySpriteTweensBefore(sp, segs, 0)
+}
+
+// applySpriteTweensBefore applies active tween segments whose transGen < maxGen
+// (or all segments when maxGen == 0). This keeps pre-existing camera/pan tweens
+// moving in lockstep across op=23+op=9 swaps while preventing post-op=9 tweens
+// (e.g. non-blocking op=9 -> immediate op=25 camera pullback) from distorting
+// the outgoing transPrevSprites snapshot.
+func applySpriteTweensBefore(sp spriteObj, segs []*spriteTweenSeg, maxGen uint64) spriteObj {
 	if len(segs) == 0 {
 		return sp
 	}
 	gotPos, gotScale, gotRot, gotAlpha := false, false, false, false
 	for _, seg := range segs {
+		if maxGen > 0 && seg.transGen >= maxGen {
+			continue
+		}
 		u := seg.progress()
 		if seg.hasPos && !gotPos {
 			sp.X = int(math.Round(seg.fromX + (seg.toX-seg.fromX)*u))

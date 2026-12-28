@@ -1035,8 +1035,10 @@ func TestOp9TransitionOp2WaitAndTapToSkip(t *testing.T) {
 	s.scrNodeID = 1
 
 	st, _ := s.Run(32)
-	if st != core.StepWait || !s.transition.active || !s.State().Animating || s.State().WaitMs != 1000 {
-		t.Fatalf("op=9 must enter StepWait crossfade: st=%v trans=%v anim=%v waitMs=%d", st, s.transition.active, s.State().Animating, s.State().WaitMs)
+	// Per rinjin.exe 0x4e32f5, op=9 is non-blocking and proceeds directly into node 3 (op=2 WAIT 800ms)
+	// while the 1000ms crossfade runs concurrently (zero double-wait).
+	if st != core.StepWait || !s.transition.active || !s.State().Animating || s.State().WaitMs != 800 {
+		t.Fatalf("op=9 + op=2(800ms) must enter StepWait(800ms) with active crossfade: st=%v trans=%v anim=%v waitMs=%d", st, s.transition.active, s.State().Animating, s.State().WaitMs)
 	}
 	// Halfway through 1000ms crossfade from black to rgb(200,200,200) -> ~100
 	s.advanceEffectsBy(500 * time.Millisecond)
@@ -1046,15 +1048,10 @@ func TestOp9TransitionOp2WaitAndTapToSkip(t *testing.T) {
 	if buf[0] < 80 || buf[0] > 120 {
 		t.Fatalf("halfway crossfade expected ~100, got %d", buf[0])
 	}
-	// Tap skips transition -> advances to op=2 wait (800ms)
+	// Tap skips op=2 wait -> lands on dialogue node 4 while non-blocking op=9 finishes smoothly
 	st, _ = s.Pointer(ptrTap, 640, 360)
-	if st != core.StepWait || s.transition.active || s.State().WaitMs != 800 {
-		t.Fatalf("tap during op=9 should skip into op=2 wait(800ms): st=%v waitMs=%d", st, s.State().WaitMs)
-	}
-	// Tap again skips op=2 wait -> lands on dialogue node 4
-	st, _ = s.Pointer(ptrTap, 640, 360)
-	if st != core.StepAwaitInput || s.curScrNodeID != 4 {
-		t.Fatalf("tap during op=2 wait should advance to dialogue node 4: st=%v node=%d", st, s.curScrNodeID)
+	if st != core.StepAwaitInput || s.curScrNodeID != 4 || !s.transition.active {
+		t.Fatalf("tap during op=2 wait should advance to dialogue node 4 without killing active transition: st=%v node=%d trans=%v", st, s.curScrNodeID, s.transition.active)
 	}
 }
 

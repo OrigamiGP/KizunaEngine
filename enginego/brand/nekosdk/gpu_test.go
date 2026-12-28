@@ -35,27 +35,55 @@ func TestNekoGpuZoom3WithoutPendingDirtyAndBlurPass(t *testing.T) {
 		t.Fatalf("pendingDirty should be false right after commitPendingSprites")
 	}
 
-	// 2. Trigger op=9 type=53 (CTrans3DZoom3) with pendingDirty==false (matches Replay #1 [449]/[458]/[460]).
-	var ints [53]int32
-	ints[0] = 10
-	ints[3] = 9
-	ints[4] = 53
-	ints[5] = 1000
-	ints[36] = 11
-	nodeZoom3 := AdvNode{ID: 10, Op: 9, Ints: ints}
+	// 2. Trigger op=9 type=53 (CTrans3DZoom3) with pendingDirty==false (matches Replay #1 [449]/[458]/[460]),
+	// immediately followed by op=25 camera pullback + op=5 dialogue to verify non-blocking overlap!
+	var ints9 [53]int32
+	ints9[0] = 10
+	ints9[3] = 9
+	ints9[4] = 53
+	ints9[5] = 1000
+	ints9[36] = 11
+	var ints25 [53]int32
+	ints25[0] = 11
+	ints25[3] = 25
+	ints25[7] = 102
+	ints25[8] = 1500
+	ints25[9] = 1500
+	ints25[21] = 1
+	ints25[29] = 60
+	ints25[32] = 1
+	ints25[36] = 12
+	var ints5 [53]int32
+	ints5[0] = 12
+	ints5[3] = 5
+	ints5[36] = 0
+	var strs5 [32][]byte
+	strs5[0] = []byte("桃華")
+	strs5[1] = []byte("测试 GPU 管线演出")
 	s.scriptCache["scr/zoom3.txt"] = &AdvScript{
 		StartID: 10,
-		ByID:    map[int32]int{10: 0},
-		Nodes:   []AdvNode{nodeZoom3},
+		ByID:    map[int32]int{10: 0, 11: 1, 12: 2},
+		Nodes: []AdvNode{
+			{ID: 10, Op: 9, Ints: ints9},
+			{ID: 11, Op: 25, Ints: ints25},
+			{ID: 12, Op: 5, Ints: ints5, Strs: strs5},
+		},
 	}
 	s.scrScript = "scr/zoom3.txt"
 	s.scrNodeID = 10
-	st, err := s.Run(8)
-	if err != nil || st != core.StepWait {
-		t.Fatalf("op=9 type=53 must yield StepWait even when !pendingDirty: st=%v err=%v", st, err)
+	st, err := s.Run(16)
+	if err != nil || st != core.StepAwaitInput {
+		t.Fatalf("non-blocking op=9 type=53 must continue through op=25 into op=5 StepAwaitInput: st=%v err=%v", st, err)
 	}
 	if !s.transition.active || s.transition.kind != 53 {
-		t.Fatalf("Zoom3 transition must be active: %+v", s.transition)
+		t.Fatalf("Zoom3 transition must remain active concurrently with op=25 & op=5: %+v", s.transition)
+	}
+	if len(s.spriteTweens[102]) == 0 {
+		t.Fatalf("post-op=9 op=25 tween must run concurrently with Zoom3")
+	}
+	// Verify transGen isolation: pre-transition snapshot must NOT be altered by post-op=9 tween.
+	if spPrev := applySpriteTweensBefore(s.transPrevSprites[102], s.spriteTweens[102], s.transGen); spPrev.ScaleX != 1100 {
+		t.Fatalf("transPrevSprites must keep pre-transition scale 1100, got %d", spPrev.ScaleX)
 	}
 
 	// Enable MotionBlur (param=200) and op=50 Flash + op=51 Noise simultaneously.
@@ -63,9 +91,6 @@ func TestNekoGpuZoom3WithoutPendingDirtyAndBlurPass(t *testing.T) {
 	s.motionBlurParam = 200
 	s.flash.start(255, 240, 220, 0, 500, 500)
 	s.noiseActive = true
-	s.curSpeaker = "桃華"
-	s.curText = "测试 GPU 管线演出"
-	s.msgVisible = true
 
 	// 3. ComposeGPU on epoch 1 -> verifies DisplayList, uploads, BlurPass, Zoom3, MotionBlur, Flash, Noise, TextRuns.
 	res, err := s.ComposeGPU(1, 1280, 720)
@@ -153,6 +178,53 @@ func TestNekoGpuZoom3WithoutPendingDirtyAndBlurPass(t *testing.T) {
 	}
 	if !res3.Dirty || len(res3.Uploads) < 2 {
 		t.Fatalf("epoch bump must force re-upload of active textures, got dirty=%v uploads=%d", res3.Dirty, len(res3.Uploads))
+	}
+}
+
+func TestOp50FlashWaitModeAndOp74GpuContinuity(t *testing.T) {
+	s := New()
+	s.ui = uiNone
+	s.imgCache["cg/a.bmp"] = makeSolidRGBA(1280, 720, color.RGBA{100, 120, 140, 255})
+	s.activeSprites[102] = spriteObj{Path: "cg/a.bmp", ScaleX: 1000, ScaleY: 1000, Alpha: 256, Visible: true}
+
+	// Verify op=50 Ints[12]=1 (wait fadeInMs=200ms) yields StepWait with WaitMs=200
+	// before executing the subsequent op=5 dialogue, and re-issuing op=74 while
+	// gpuMotionValid==true does NOT wipe gpuNeedResetMB.
+	s.scriptCache["scr/flash_mb.txt"] = &AdvScript{
+		StartID: 1,
+		ByID:    map[int32]int{1: 0, 2: 1, 3: 2, 4: 3},
+		Nodes: []AdvNode{
+			mkNode(1, 74, map[int]int32{4: 200, 36: 2}, ""),
+			mkNode(2, 50, map[int]int32{4: 100, 5: 255, 6: 255, 7: 255, 9: 200, 11: 200, 12: 1, 36: 3}, ""),
+			mkNode(3, 74, map[int]int32{4: 300, 36: 4}, ""),
+			mkNode(4, 5, map[int]int32{36: 0}, ""),
+		},
+	}
+	s.scrScript = "scr/flash_mb.txt"
+	s.scrNodeID = 1
+
+	st, err := s.Run(16)
+	if err != nil || st != core.StepWait || s.State().WaitMs != 200 || !s.flash.active {
+		t.Fatalf("op=50 Ints[12]=1 must wait fadeInMs=200ms: st=%v waitMs=%d flash=%v err=%v", st, s.State().WaitMs, s.flash.active, err)
+	}
+	// Render one GPU frame to seed gpuMotionValid=true.
+	if _, err := s.ComposeGPU(1, 1280, 720); err != nil {
+		t.Fatalf("ComposeGPU failed: %v", err)
+	}
+	if !s.gpuMotionValid || s.gpuNeedResetMB {
+		t.Fatalf("expected gpuMotionValid=true gpuNeedResetMB=false after first GPU motion blur frame")
+	}
+
+	// Finish op=50 wait -> runs node 3 (op=74 param=300) and stops on node 4 (op=5).
+	st, err = s.Advance()
+	if err != nil || st != core.StepAwaitInput {
+		t.Fatalf("expected StepAwaitInput after op=50 wait, got st=%v err=%v", st, err)
+	}
+	if s.gpuNeedResetMB {
+		t.Fatalf("re-issuing op=74 while gpuMotionValid==true must preserve GPU motion blur trail")
+	}
+	if s.motionBlurParam != 300 {
+		t.Fatalf("expected motionBlurParam=300, got %v", s.motionBlurParam)
 	}
 }
 

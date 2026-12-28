@@ -186,6 +186,7 @@ type Session struct {
 	flash                 screenFlash
 	transition            screenTransition
 	transPrevSprites      map[int]spriteObj
+	transGen              uint64
 	waitMs                uint32
 	waitRemainingMs       float64
 	motionBlur            bool
@@ -866,8 +867,10 @@ func (s *Session) stepScr() bool {
 		if s.pendingDirty {
 			s.commitPendingSprites()
 		}
-		// Preserve small phase-offset waits (e.g. 25ms) between multi-layer op=19 starts.
-		if n.Ints[4] > 0 && n.Ints[4] <= 200 && len(s.spriteAnims) > 0 {
+		// Preserve tiny phase-offset waits (e.g. 25ms) between multi-layer op=19 starts,
+		// EXCEPT when an op=9 transition or op=50 flash is actively running (in which case
+		// an op=2 wait like 150ms explicitly waits for the transition/flash to play out).
+		if n.Ints[4] > 0 && n.Ints[4] <= 200 && len(s.spriteAnims) > 0 && !s.transition.active && !s.flash.active {
 			dtFrames := float64(n.Ints[4]) * effectFPS / 1000.0
 			for _, a := range s.spriteAnims {
 				if a != nil && !a.done {
@@ -941,20 +944,28 @@ func (s *Session) stepScr() bool {
 			(s.pendingDirty || selfAnimatingTrans) &&
 			(len(s.activeSprites) > 0 || len(s.pendingSprites) > 0) {
 			s.ensureStageBuffers()
-			// Snapshot active sprite descriptors (not frozen pixels) so live op=19 bounce,
-			// op=25 camera zoom, and shake keep moving smoothly in lockstep during op=9 transitions!
+			// Snapshot active sprite descriptors so pre-existing op=19 bounce / pre-op=9
+			// op=25 camera pans keep moving smoothly in lockstep during op=9 transitions,
+			// while new post-op=9 op=25 tweens (tagged with the bumped transGen) only
+			// animate the incoming activeSprites!
 			s.transPrevSprites = make(map[int]spriteObj, len(s.activeSprites))
 			for k, v := range s.activeSprites {
 				s.transPrevSprites[k] = v
 			}
+			s.transGen++
+			if s.transGen == 0 {
+				s.transGen = 1
+			}
 			s.commitPendingSprites()
 			s.transition.start(kind, ms, maskPath)
-			s.waitMs = uint32(ms)
-			s.waitRemainingMs = float64(ms)
-			s.step = core.StepWait
 			s.dirty = true
+			// Verified from rinjin.exe 0x4e32f5 (CTransUpdateCg) & 282-script audit:
+			// op=9 is NON-BLOCKING so immediate op=25 camera pullbacks (651x), op=19
+			// bounces (171x), op=35 SEs (843x), op=53 shakes (21x), op=74 motion blur
+			// (14x), and op=5 dialogue (1780x) overlap smoothly with Zoom3/Blur3/Fade;
+			// scripts emit an explicit op=2 WAIT (249x) whenever blocking is desired.
 			s.scrNodeID = n.Ints[36]
-			return true
+			return false
 		}
 		s.transition = screenTransition{}
 		s.transPrevSprites = nil
@@ -1099,6 +1110,7 @@ func (s *Session) stepScr() bool {
 				durFrames:       float64(dur),
 				easingMode:      int(n.Ints[30]),
 				easeOut:         easeOut,
+				transGen:        s.transGen,
 				hasPos:          hasPos,
 				fromX:           float64(prev.X),
 				fromY:           float64(prev.Y),
@@ -1349,15 +1361,43 @@ func (s *Session) stepScr() bool {
 			Group:   audioNoTarget,
 		})
 		s.scrNodeID = n.Ints[36]
-	case 50: // [フラッシュ] (rinjin.exe 0x466ee4)
+	case 50: // [フラッシュ] (rinjin.exe 0x466ee4..0x4671b2)
+		s.scrNodeID = n.Ints[36]
 		if s.userCfg.EffectOn && !s.skipMode {
-			fadeInMs := int(n.Ints[9])
-			holdMs := int(n.Ints[4])
-			fadeOutMs := int(n.Ints[11])
+			holdMs := maxInt(0, int(n.Ints[4]))
+			fadeInMs := maxInt(0, int(n.Ints[9]))
+			fadeOutMs := maxInt(0, int(n.Ints[11]))
 			s.flash.start(int(n.Ints[5]), int(n.Ints[6]), int(n.Ints[7]), fadeInMs, holdMs, fadeOutMs)
 			s.dirty = true
+			// Verified from rinjin.exe 0x467167..0x4671b2: Ints[12] is waitMode:
+			//   1 = wait fadeInMs (17x in rinjin so CG swaps at peak white!)
+			//   2 = wait fadeInMs + holdMs
+			//   3 = wait fadeInMs + holdMs + fadeOutMs
+			//   4 = wait custom Ints[13] ms
+			var flashWaitMs int
+			switch int(n.Ints[12]) {
+			case 1:
+				flashWaitMs = fadeInMs
+			case 2:
+				flashWaitMs = fadeInMs + holdMs
+			case 3:
+				flashWaitMs = fadeInMs + holdMs + fadeOutMs
+			case 4:
+				flashWaitMs = maxInt(0, int(n.Ints[13]))
+			}
+			if flashWaitMs > 0 && s.userCfg.WaitOn {
+				ms := flashWaitMs * clampInt(s.userCfg.WaitScale, 0, 200) / 100
+				if ms > 8000 {
+					ms = 8000
+				}
+				if ms >= 16 {
+					s.waitMs = uint32(ms)
+					s.waitRemainingMs = float64(ms)
+					s.step = core.StepWait
+					return true
+				}
+			}
 		}
-		s.scrNodeID = n.Ints[36]
 	case 51: // [ノイズ開始]
 		if s.userCfg.EffectOn && !s.skipMode {
 			s.noiseActive = true
@@ -1409,7 +1449,7 @@ func (s *Session) stepScr() bool {
 	case 74: // [モーションブラー開始] (rinjin.exe 0x4e5766 -> 0x50059c)
 		if s.userCfg.EffectOn {
 			p := float64(clampInt(int(n.Ints[4]), 1, 320))
-			wasActive := s.motionBlur && s.motionBlurValid
+			wasActive := s.motionBlur && (s.motionBlurValid || s.gpuMotionValid)
 			s.motionBlur = true
 			s.motionBlurParam = p
 			s.motionBlurFading = false
@@ -3817,6 +3857,10 @@ func (s *Session) renderStageTo(dst *image.RGBA) {
 }
 
 func (s *Session) renderSpriteMapTo(dst *image.RGBA, sprites map[int]spriteObj) {
+	s.renderSpriteMapWithGenTo(dst, sprites, 0)
+}
+
+func (s *Session) renderSpriteMapWithGenTo(dst *image.RGBA, sprites map[int]spriteObj, maxTransGen uint64) {
 	slots := make([]int, 0, len(sprites))
 	for k := range sprites {
 		slots = append(slots, k)
@@ -3846,7 +3890,7 @@ func (s *Session) renderSpriteMapTo(dst *image.RGBA, sprites map[int]spriteObj) 
 	for _, slot := range slots {
 		sp := sprites[slot]
 		if segs := s.spriteTweens[slot]; len(segs) > 0 {
-			sp = applySpriteTweens(sp, segs)
+			sp = applySpriteTweensBefore(sp, segs, maxTransGen)
 		}
 		if !sp.Visible || sp.Alpha <= 0 || sp.Path == "" {
 			continue
@@ -3977,8 +4021,8 @@ func (s *Session) renderSpriteMapTo(dst *image.RGBA, sprites map[int]spriteObj) 
 func (s *Session) renderGameplay() {
 	if s.transition.active && s.transPrevSprites != nil && s.userCfg.EffectOn {
 		s.ensureStageBuffers()
-		s.renderSpriteMapTo(s.transPrev, s.transPrevSprites)
-		s.renderSpriteMapTo(s.stageBuf, s.activeSprites)
+		s.renderSpriteMapWithGenTo(s.transPrev, s.transPrevSprites, s.transGen)
+		s.renderSpriteMapWithGenTo(s.stageBuf, s.activeSprites, 0)
 		u := s.transition.progress()
 		if s.transition.kind == 2 && s.transition.maskPath != "" {
 			mask := s.loadImage(s.transition.maskPath)
@@ -4395,10 +4439,13 @@ func (s *Session) Advance() (core.Step, error) {
 		return s.step, nil
 	}
 	if s.step == core.StepWait {
-		// Finish the waited transition/timer cleanly without fast-forwarding unrelated
-		// live bounce (op=19), zoom (op=25), shake, or motion blur effects.
-		s.transition = screenTransition{}
-		s.transPrevSprites = nil
+		// Finish the waited op=2 / op=50 timer cleanly without killing active
+		// non-blocking op=9 transitions, op=19 bounces, op=25 zooms, shake, or motion blur.
+		// (When skipMode is active, snap any running transition so fast-skip stays instant.)
+		if s.skipMode {
+			s.transition = screenTransition{}
+			s.transPrevSprites = nil
+		}
 		s.waitMs = 0
 		s.waitRemainingMs = 0
 		s.step = core.StepContinue

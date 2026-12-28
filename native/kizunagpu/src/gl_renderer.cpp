@@ -1004,14 +1004,20 @@ void GlRenderer::ExecuteTransition(const TransitionCmd& cmd, uint32_t canvas_w, 
     GLuint cur_tex = cur_fbo->tex;
     int shader_type = static_cast<int>(cmd.type);
 
-    // Blur3 (op=9 type=40): pre-blur outgoing & incoming into ScratchA/ScratchB, then crossfade.
+    // Blur3 (op=9 type=40, rinjin.exe CTransTexture3DBlur3 @ 0x5dce5b..0x5dceaf):
+    //   prev blurs OUT with radius = max_r * u (0 -> 24)
+    //   cur  blurs IN  with radius = max_r * (1 - u) (24 -> 0)
+    // producing the exact native rack-focus cross-dissolve.
     if (cmd.type == TransitionType::Blur3) {
         const float max_r = (cmd.param0 > 0.01f) ? cmd.param0 : 24.0f;
-        const float r = max_r * std::sin(u * kPi);
-        if (r > 0.1f) {
-            RunSeparableBlur(*prev_fbo, fbo_scratch_a_, r, 0.0f);
-            RunSeparableBlur(*cur_fbo, fbo_scratch_b_, r, 0.0f);
+        const float r_prev = max_r * u;
+        const float r_cur = max_r * (1.0f - u);
+        if (r_prev > 0.1f) {
+            RunSeparableBlur(*prev_fbo, fbo_scratch_a_, r_prev, 0.0f);
             prev_tex = fbo_scratch_a_.tex;
+        }
+        if (r_cur > 0.1f) {
+            RunSeparableBlur(*cur_fbo, fbo_scratch_b_, r_cur, 0.0f);
             cur_tex = fbo_scratch_b_.tex;
         }
         shader_type = static_cast<int>(TransitionType::Fade);
