@@ -46,6 +46,12 @@
               android:theme="@android:style/Theme.NoTitleBar.Fullscreen"
               android:configChanges="orientation|keyboardHidden|keyboard|screenSize|screenLayout|smallestScreenSize|density|uiMode"
               android:hardwareAccelerated="true" />
+    <activity android:name=".VinosActivity"
+              android:exported="false"
+              android:screenOrientation="sensorLandscape"
+              android:theme="@android:style/Theme.NoTitleBar.Fullscreen"
+              android:configChanges="orientation|keyboardHidden|keyboard|screenSize|screenLayout|smallestScreenSize|density|uiMode"
+              android:hardwareAccelerated="true" />
     <activity android:name=".ArtemisHostActivity"
               android:exported="false"
               android:process=":artemis"

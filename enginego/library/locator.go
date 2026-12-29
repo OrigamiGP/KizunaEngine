@@ -204,12 +204,24 @@ func isArtemisRoot(directory string) bool {
 	return core.FileExists(filepath.Join(directory, "root.pfs"))
 }
 
+func isVinosRoot(directory string) bool {
+	return core.FileExists(filepath.Join(directory, "vinosview.html")) &&
+		core.FileExists(filepath.Join(directory, "game", "info.json")) &&
+		core.FileExists(filepath.Join(directory, "js", "vinos-viewer.min.js"))
+}
+
 func isTyranoDirectory(directory string) bool {
 	return isTyranoRoot(directory) || isTyranoRoot(filepath.Dir(directory))
 }
 
+func isVinosDirectory(directory string) bool {
+	p1 := filepath.Dir(directory)
+	p2 := filepath.Dir(p1)
+	return isVinosRoot(directory) || isVinosRoot(p1) || isVinosRoot(p2)
+}
+
 func isKrkrDirectory(directory string) bool {
-	if isTyranoDirectory(directory) {
+	if isTyranoDirectory(directory) || isVinosDirectory(directory) {
 		return false
 	}
 	if hasXP3(directory) {
@@ -254,7 +266,7 @@ func hasKrkrScriptName(name string) bool {
 // hasScenarioScript 检查 scenario/ 子目录里是否有 .ks。目录名按大小写不敏感
 // 匹配：解包出来的移植版常见 "Scenario" 这一层大小写差异。
 func hasScenarioScript(directory string) bool {
-	if isTyranoDirectory(directory) {
+	if isTyranoDirectory(directory) || isVinosDirectory(directory) {
 		return false
 	}
 	entries, err := os.ReadDir(directory)

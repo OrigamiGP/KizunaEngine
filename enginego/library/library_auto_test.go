@@ -94,3 +94,32 @@ func TestScanArtemisDiscovered(t *testing.T) {
 		t.Fatal("expected cover.png to be detected for Artemis")
 	}
 }
+
+func TestScanVinosNotStolenByKiriKiri(t *testing.T) {
+	root := t.TempDir()
+	gameDir := filepath.Join(root, "yukikaze2")
+	for _, d := range []string{
+		filepath.Join(gameDir, "js"),
+		filepath.Join(gameDir, "game", "script"),
+	} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	_ = os.WriteFile(filepath.Join(gameDir, "vinosview.html"), []byte("<html></html>"), 0o644)
+	_ = os.WriteFile(filepath.Join(gameDir, "js", "vinos-viewer.min.js"), []byte("// vinos"), 0o644)
+	_ = os.WriteFile(filepath.Join(gameDir, "game", "info.json"), []byte(`{"ID":"23"}`), 0o644)
+	_ = os.WriteFile(filepath.Join(gameDir, "game", "script", "first.ks"), []byte("*start"), 0o644)
+	_ = os.WriteFile(filepath.Join(gameDir, "cover.png"), []byte("png"), 0o644)
+
+	entries := Scan(root)
+	if len(entries) != 1 {
+		t.Fatalf("expected 1 entry, got %d", len(entries))
+	}
+	if entries[0].BrandID != "vinos" {
+		t.Fatalf("BrandID = %q, want vinos (must not be stolen by krkr)", entries[0].BrandID)
+	}
+	if entries[0].CoverPath == "" {
+		t.Fatal("expected cover.png to be detected for ViNOS")
+	}
+}

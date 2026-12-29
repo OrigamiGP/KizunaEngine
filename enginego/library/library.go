@@ -28,6 +28,7 @@ const (
 	KindKrkr
 	KindTyrano
 	KindArtemis
+	KindVinos
 )
 
 func (k EngineKind) BrandID() string {
@@ -56,6 +57,8 @@ func (k EngineKind) BrandID() string {
 		return "tyrano"
 	case KindArtemis:
 		return "artemis"
+	case KindVinos:
+		return "vinos"
 	default:
 		return "bishop"
 	}
@@ -87,6 +90,8 @@ func (k EngineKind) BrandName() string {
 		return "TyranoScript"
 	case KindArtemis:
 		return "Artemis"
+	case KindVinos:
+		return "ViNOS"
 	default:
 		return "Bishop"
 	}
@@ -204,6 +209,20 @@ func describeDirectory(directory string) (GameEntry, bool) {
 			HasScript:     true,
 			Weight:        max(Measure(directory), minimumWeight+1),
 			Kind:          KindArtemis,
+		}, true
+	}
+	if isVinosRoot(directory) {
+		return GameEntry{
+			BrandID:       KindVinos.BrandID(),
+			BrandName:     KindVinos.BrandName(),
+			Name:          name,
+			Directory:     directory,
+			DataDirectory: directory,
+			CoverPath:     FindCover(directory),
+			ScriptPath:    filepath.Join(directory, "vinosview.html"),
+			HasScript:     true,
+			Weight:        max(Measure(directory), minimumWeight+1),
+			Kind:          KindVinos,
 		}, true
 	}
 	data, ok := FindDataDirectory(directory)
@@ -620,6 +639,8 @@ func scriptPath(kind EngineKind, data string) string {
 		return filepath.Join(data, "index.html")
 	case KindArtemis:
 		return filepath.Join(data, "root.pfs")
+	case KindVinos:
+		return filepath.Join(data, "vinosview.html")
 	case KindKrkr:
 		// 真正的入口在 data.xp3 内部，扫描阶段读不到；这里给 KAG 约定的入口名，
 		// 和 krkr::detect 返回的 storage name 一致（相对数据根，'/' 分隔）。
