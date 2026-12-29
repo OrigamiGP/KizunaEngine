@@ -74,7 +74,7 @@ class VinosActivity : Activity() {
                 "@font-face{font-family:'Noto Sans';src:url('/__kizuna_font.ttf') format('truetype');font-display:swap;}" +
                 "@font-face{font-family:'Noto Serif CJK JP';src:url('/__kizuna_font.ttf') format('truetype');font-display:swap;}" +
                 "html,body{margin:0;padding:0;width:100%;height:100%;background:#000 !important;overflow:hidden;user-select:none;-webkit-user-select:none;}" +
-                ".webview .wv-dialog-text,.webview .wv-dialog-name{line-height:1.28;}" +
+                ".webview .wv-dialog-text,.webview .wv-dialog-name{line-height:1.26;}" +
                 "body,.webview,.webview *,.wv-dialog,.wv-dialog *,.wv-name,.wv-name *,.wv-message,.wv-message *,.history,.history *,.gallery,.gallery *,.popup,.popup *,#slidemenu,#slidemenu *,.modal,.modal *{font-family:'KizunaVN',sans-serif !important;}" +
                 "</style>\n"
 
@@ -247,12 +247,67 @@ class VinosActivity : Activity() {
     };
   }
 
+  function installDialogAutoFit() {
+    var rafPending = false;
+    function fitDialog() {
+      rafPending = false;
+      try {
+        var textEl = document.querySelector("#dialog .wv-dialog-text");
+        var dialogEl = document.getElementById("dialog");
+        if (!textEl || !dialogEl) return;
+        // Reset previous per-block shrink before measuring
+        textEl.style.fontSize = "";
+        textEl.style.lineHeight = "";
+        var textRect = textEl.getBoundingClientRect();
+        if (textRect.height <= 0 || textRect.width <= 0) return;
+
+        // Compute the top of the bottom quickmenu buttons (excluding full-height left menu wedge)
+        var maxBottom = dialogEl.getBoundingClientRect().bottom;
+        var menuItems = document.querySelectorAll("#quickmenu .wv-menu-item");
+        for (var i = 0; i < menuItems.length; i++) {
+          var r = menuItems[i].getBoundingClientRect();
+          if (r.height > 0 && r.top > textRect.top && r.top < maxBottom) {
+            maxBottom = r.top;
+          }
+        }
+        var avail = maxBottom - textRect.top - 2;
+        if (avail <= 20) return;
+
+        var msgEl = textEl.querySelector(".wv-message") || textEl;
+        var needed = msgEl.getBoundingClientRect().bottom - textRect.top;
+        if (needed > avail) {
+          var ratio = avail / needed;
+          if (ratio < 0.72) ratio = 0.72;
+          textEl.style.fontSize = (ratio * 100).toFixed(1) + "%";
+          textEl.style.lineHeight = "1.20";
+        }
+      } catch (_) {}
+    }
+    function scheduleFit() {
+      if (rafPending) return;
+      rafPending = true;
+      window.requestAnimationFrame(fitDialog);
+    }
+    function attach() {
+      var target = document.querySelector("#dialog .wv-dialog-text");
+      if (!target || target.__kzFitAttached) return;
+      target.__kzFitAttached = true;
+      var obs = new MutationObserver(scheduleFit);
+      obs.observe(target, { childList: true, subtree: true, characterData: true });
+      window.addEventListener("resize", scheduleFit);
+      scheduleFit();
+    }
+    document.addEventListener("DOMContentLoaded", attach);
+    window.addEventListener("load", attach);
+    attach();
+  }
+
   // 3. Patch Vinos storage, high-DPI font clamp, base URL rewriting (http://./ -> origin/), and PixiJS font override
   if (window.Vinos) {
     Vinos.storage = diskStorage;
-    // Prevent desktop DEFAULT_MIN_FONTSIZE=14 from inflating text beyond the scaled dialog box on high-DPI phones (e.g. dpr >= 3).
-    if (typeof Vinos.DEFAULT_MIN_FONTSIZE === "number" && Vinos.DEFAULT_MIN_FONTSIZE > 11) {
-      Vinos.DEFAULT_MIN_FONTSIZE = 11;
+    // Remove desktop DEFAULT_MIN_FONTSIZE=14 floor so font scales 1:1 with vRatio on high-DPI phones (dpr >= 3).
+    if (typeof Vinos.DEFAULT_MIN_FONTSIZE === "number" && Vinos.DEFAULT_MIN_FONTSIZE > 8) {
+      Vinos.DEFAULT_MIN_FONTSIZE = 8;
     }
     applyPixiFonts();
     var origInit = Vinos.init;
@@ -262,6 +317,8 @@ class VinosActivity : Activity() {
         fixedUrl = fixedUrl.replace(/^(?:https?|zip|local):\/\/\.\//i, window.location.origin + "/");
         var wrappedReady = function() {
           applyPixiFonts();
+          if (typeof Vinos.resize === "function") Vinos.resize();
+          installDialogAutoFit();
           if (typeof onReadyCb === "function") {
             return onReadyCb.apply(this, arguments);
           }
