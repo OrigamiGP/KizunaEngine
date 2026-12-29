@@ -31,10 +31,11 @@ class ReleaseInfo {
 class UpdateService {
   /// 更新发布仓库（对终端用户公开）。
   ///
-  /// 注意它和 CI 构建仓库不是同一个：`fivewizened7e/urban-tribble`
-  /// 只用来跑 GitHub Actions，仓库本身是私有的，匿名设备读不到 release；
-  /// 应用内的检查/下载必须指向公开的发布仓库，否则所有人都会 403/404。
-  static const String repositorySlug = '1wc10086/KizunaEngine';
+  /// 指向自建公开仓库 `OrigamiGP/KizunaEngine` 的 Releases：
+  /// 平时 push 只构建 Actions Artifact 供真机内测，确认验收通过后再通过
+  /// `workflow_dispatch`（勾选 `publish_release`）或手动发布 GitHub Release
+  /// 并附带 `android.arm64.apk`，手机端即可应用内检测并同签名覆盖更新。
+  static const String repositorySlug = 'OrigamiGP/KizunaEngine';
   static const String repositoryUrl = 'https://github.com/$repositorySlug';
   static const String issuesUrl = '$repositoryUrl/issues';
   static const String latestReleaseUrl = '$repositoryUrl/releases/latest';
