@@ -9,6 +9,8 @@ import 'package:m3e_core/m3e_core.dart';
 
 import '../../../core/bridge/engine_bridge.dart';
 import '../../../core/layout/shell_chrome.dart';
+import '../../../core/settings/settings_models.dart';
+import '../../../core/settings/settings_snapshot.dart';
 import '../../../core/widgets/game_root_dialog.dart';
 import '../../../core/widgets/kizuna_loading.dart';
 import '../../../core/widgets/snowfall_overlay.dart';
@@ -206,6 +208,14 @@ class _LibraryScreenState extends ConsumerState<LibraryScreen> {
       ),
     );
     final bool busy = ref.watch(librarySearchBusyProvider);
+    final LibraryLayoutMode layoutMode = ref.watch(
+      appSettingsProvider.select((s) => s.valueOrDefault.libraryLayout),
+    );
+    final LibraryListSize listSize = ref.watch(
+      appSettingsProvider.select((s) => s.valueOrDefault.libraryListSize),
+    );
+    final double textScale =
+        MediaQuery.textScalerOf(context).scale(1.0).clamp(1.0, 1.6).toDouble();
     // 指示器与结果不能叠：busy 期间 + 指示器退场期间都先把结果藏起来。
     ref.listen<bool>(librarySearchBusyProvider, (previous, next) {
       _handleSearchBusyChanged(next);
@@ -230,12 +240,70 @@ class _LibraryScreenState extends ConsumerState<LibraryScreen> {
             tooltip: l10n.librarySearch,
             onPressed: () => unawaited(_revealSearch()),
           ),
+          if (layoutMode == LibraryLayoutMode.list)
+            PopupMenuButton<LibraryListSize>(
+              tooltip: l10n.libraryListSize,
+              icon: const Icon(Icons.tune_rounded),
+              initialValue: listSize,
+              onSelected: (LibraryListSize size) {
+                unawaited(
+                  ref
+                      .read(appSettingsProvider.notifier)
+                      .setLibraryListSize(size),
+                );
+              },
+              itemBuilder: (BuildContext context) =>
+                  <PopupMenuEntry<LibraryListSize>>[
+                _buildSizeMenuItem(
+                  context,
+                  value: LibraryListSize.large,
+                  selected: listSize == LibraryListSize.large,
+                  label: l10n.libraryListSizeLarge,
+                  icon: Icons.crop_16_9_rounded,
+                ),
+                _buildSizeMenuItem(
+                  context,
+                  value: LibraryListSize.medium,
+                  selected: listSize == LibraryListSize.medium,
+                  label: l10n.libraryListSizeMedium,
+                  icon: Icons.view_list_rounded,
+                ),
+                _buildSizeMenuItem(
+                  context,
+                  value: LibraryListSize.compact,
+                  selected: listSize == LibraryListSize.compact,
+                  label: l10n.libraryListSizeCompact,
+                  icon: Icons.density_small_rounded,
+                ),
+              ],
+            ),
+          IconButton(
+            tooltip: layoutMode == LibraryLayoutMode.list
+                ? l10n.libraryLayoutGrid
+                : l10n.libraryLayoutList,
+            icon: Icon(
+              layoutMode == LibraryLayoutMode.list
+                  ? Icons.grid_view_rounded
+                  : Icons.view_agenda_outlined,
+            ),
+            onPressed: () {
+              final LibraryLayoutMode next =
+                  layoutMode == LibraryLayoutMode.list
+                      ? LibraryLayoutMode.grid
+                      : LibraryLayoutMode.list;
+              unawaited(
+                ref.read(appSettingsProvider.notifier).setLibraryLayout(next),
+              );
+            },
+          ),
         ],
       ),
       body: LayoutBuilder(
         builder: (BuildContext context, BoxConstraints constraints) {
           // 大屏上把内容限制在 980dp 以内并居中，平板/桌面不会出现一张
           // 横跨全屏、比例失真的 16:9 卡片。
+          final double contentWidth =
+              constraints.maxWidth > 980 ? 980 : constraints.maxWidth;
           final double horizontal = constraints.maxWidth > 980
               ? (constraints.maxWidth - 980) / 2
               : 0;
@@ -256,6 +324,10 @@ class _LibraryScreenState extends ConsumerState<LibraryScreen> {
               // 搜索进行中（指示器还在播）时先不渲染卡片/“没有匹配”文案：
               // 需求是等指示器播完再出结果，两者不能叠在一起。
               resultsHidden: resultsHidden,
+              layoutMode: layoutMode,
+              listSize: listSize,
+              contentWidth: contentWidth,
+              textScale: textScale,
             ),
             SliverToBoxAdapter(
               child: SizedBox(
@@ -334,12 +406,47 @@ class _LibraryScreenState extends ConsumerState<LibraryScreen> {
     );
   }
 
+  PopupMenuItem<LibraryListSize> _buildSizeMenuItem(
+    BuildContext context, {
+    required LibraryListSize value,
+    required bool selected,
+    required String label,
+    required IconData icon,
+  }) {
+    final ColorScheme colors = Theme.of(context).colorScheme;
+    return PopupMenuItem<LibraryListSize>(
+      value: value,
+      child: Row(
+        children: <Widget>[
+          Icon(icon, size: 20, color: selected ? colors.primary : null),
+          const SizedBox(width: 12),
+          Expanded(
+            child: Text(
+              label,
+              style: selected
+                  ? TextStyle(
+                      color: colors.primary,
+                      fontWeight: FontWeight.w600,
+                    )
+                  : null,
+            ),
+          ),
+          if (selected) Icon(Icons.check, size: 18, color: colors.primary),
+        ],
+      ),
+    );
+  }
+
   List<Widget> _contentSlivers({
     required AppLocalizations l10n,
     required AsyncValue<List<ScanEntry>> games,
     required String root,
     required bool isEmptyLibrary,
     required bool resultsHidden,
+    required LibraryLayoutMode layoutMode,
+    required LibraryListSize listSize,
+    required double contentWidth,
+    required double textScale,
   }) {
     final List<Widget> slivers = _buildContentSlivers(
       l10n: l10n,
@@ -347,6 +454,10 @@ class _LibraryScreenState extends ConsumerState<LibraryScreen> {
       root: root,
       isEmptyLibrary: isEmptyLibrary,
       resultsHidden: resultsHidden,
+      layoutMode: layoutMode,
+      listSize: listSize,
+      contentWidth: contentWidth,
+      textScale: textScale,
     );
     if (!resultsHidden) {
       return slivers;
@@ -369,6 +480,10 @@ class _LibraryScreenState extends ConsumerState<LibraryScreen> {
     required String root,
     required bool isEmptyLibrary,
     required bool resultsHidden,
+    required LibraryLayoutMode layoutMode,
+    required LibraryListSize listSize,
+    required double contentWidth,
+    required double textScale,
   }) {
     if (root.isEmpty) {
       return <Widget>[
@@ -419,6 +534,54 @@ class _LibraryScreenState extends ConsumerState<LibraryScreen> {
             ),
           ];
         }
+        if (layoutMode == LibraryLayoutMode.grid) {
+          final int columns = contentWidth < 520
+              ? 3
+              : (contentWidth < 780 ? 4 : 5);
+          const double horizontalPad = 12;
+          const double spacing = 8;
+          final double tileWidth =
+              (contentWidth - horizontalPad * 2 - spacing * (columns - 1)) /
+                  columns;
+          final double mainAxisExtent =
+              (tileWidth * 0.72 + 58 * textScale).clamp(120.0, 360.0).toDouble();
+          return <Widget>[
+            SliverPadding(
+              padding: const EdgeInsets.fromLTRB(
+                horizontalPad,
+                4,
+                horizontalPad,
+                0,
+              ),
+              sliver: SliverGrid(
+                gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
+                  crossAxisCount: columns,
+                  crossAxisSpacing: spacing,
+                  mainAxisSpacing: spacing,
+                  mainAxisExtent: mainAxisExtent,
+                ),
+                delegate: SliverChildBuilderDelegate(
+                  (BuildContext context, int index) {
+                    final ScanEntry entry = entries[index];
+                    return IgnorePointer(
+                      ignoring: resultsHidden,
+                      child: GameGridCard(
+                        entry: entry,
+                        onTap: () => unawaited(_openGame(entry)),
+                      ),
+                    );
+                  },
+                  childCount: entries.length,
+                ),
+              ),
+            ),
+          ];
+        }
+        final double itemSpacing = switch (listSize) {
+          LibraryListSize.large => 12,
+          LibraryListSize.medium => 10,
+          LibraryListSize.compact => 8,
+        };
         return <Widget>[
           SliverPadding(
             padding: const EdgeInsets.fromLTRB(12, 4, 12, 0),
@@ -429,9 +592,10 @@ class _LibraryScreenState extends ConsumerState<LibraryScreen> {
                   return IgnorePointer(
                     ignoring: resultsHidden,
                     child: Padding(
-                      padding: const EdgeInsets.only(bottom: 12),
+                      padding: EdgeInsets.only(bottom: itemSpacing),
                       child: GameCard(
                         entry: entry,
+                        listSize: listSize,
                         onTap: () => unawaited(_openGame(entry)),
                       ),
                     ),

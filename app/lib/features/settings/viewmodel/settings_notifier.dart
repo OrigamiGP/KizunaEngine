@@ -128,6 +128,16 @@ class SettingsNotifier extends AsyncNotifier<AppSettings> {
     final current = state.valueOrDefault;
     await _store(current.copyWith(language: value));
   }
+
+  Future<void> setLibraryLayout(LibraryLayoutMode value) async {
+    final current = state.valueOrDefault;
+    await _store(current.copyWith(libraryLayout: value));
+  }
+
+  Future<void> setLibraryListSize(LibraryListSize value) async {
+    final current = state.valueOrDefault;
+    await _store(current.copyWith(libraryListSize: value));
+  }
 }
 
 final appSettingsProvider =

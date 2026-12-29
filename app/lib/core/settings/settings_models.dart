@@ -2,6 +2,10 @@ enum AppThemeMode { system, light, dark }
 
 enum AppLanguage { system, zh, en }
 
+enum LibraryLayoutMode { list, grid }
+
+enum LibraryListSize { large, medium, compact }
+
 const String _defaultPaletteId = 'purple';
 
 class AppSettings {
@@ -15,6 +19,8 @@ class AppSettings {
   final bool amoled;
   final double fontScale;
   final AppLanguage language;
+  final LibraryLayoutMode libraryLayout;
+  final LibraryListSize libraryListSize;
 
   const AppSettings({
     this.gameRoot,
@@ -27,6 +33,8 @@ class AppSettings {
     this.amoled = false,
     this.fontScale = 1,
     this.language = AppLanguage.system,
+    this.libraryLayout = LibraryLayoutMode.list,
+    this.libraryListSize = LibraryListSize.large,
   });
 
   AppSettings copyWith({
@@ -41,6 +49,8 @@ class AppSettings {
     bool? amoled,
     double? fontScale,
     AppLanguage? language,
+    LibraryLayoutMode? libraryLayout,
+    LibraryListSize? libraryListSize,
   }) =>
       AppSettings(
         gameRoot: clearGameRoot ? null : (gameRoot ?? this.gameRoot),
@@ -53,6 +63,8 @@ class AppSettings {
         amoled: amoled ?? this.amoled,
         fontScale: _clampFontScale(fontScale ?? this.fontScale),
         language: language ?? this.language,
+        libraryLayout: libraryLayout ?? this.libraryLayout,
+        libraryListSize: libraryListSize ?? this.libraryListSize,
       );
 
   Map<String, Object?> toJson() => <String, Object?>{
@@ -66,6 +78,8 @@ class AppSettings {
         'amoled': amoled,
         'fontScale': fontScale,
         'language': language.name,
+        'libraryLayout': libraryLayout.name,
+        'libraryListSize': libraryListSize.name,
       };
 
   factory AppSettings.fromJson(Map<String, Object?> json) {
@@ -83,6 +97,8 @@ class AppSettings {
       amoled: _asBool(json['amoled'], false),
       fontScale: _clampFontScale(_asDouble(json['fontScale'], 1)),
       language: _asLanguage(json['language']),
+      libraryLayout: _asLibraryLayout(json['libraryLayout']),
+      libraryListSize: _asLibraryListSize(json['libraryListSize']),
     );
   }
 
@@ -113,6 +129,22 @@ class AppSettings {
     return AppLanguage.values.firstWhere(
       (language) => language.name == name,
       orElse: () => AppLanguage.system,
+    );
+  }
+
+  static LibraryLayoutMode _asLibraryLayout(Object? value) {
+    final name = value is String ? value : '';
+    return LibraryLayoutMode.values.firstWhere(
+      (mode) => mode.name == name,
+      orElse: () => LibraryLayoutMode.list,
+    );
+  }
+
+  static LibraryListSize _asLibraryListSize(Object? value) {
+    final name = value is String ? value : '';
+    return LibraryListSize.values.firstWhere(
+      (size) => size.name == name,
+      orElse: () => LibraryListSize.large,
     );
   }
 
