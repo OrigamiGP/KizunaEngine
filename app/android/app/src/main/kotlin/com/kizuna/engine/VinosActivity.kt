@@ -74,6 +74,7 @@ class VinosActivity : Activity() {
                 "@font-face{font-family:'Noto Sans';src:url('/__kizuna_font.ttf') format('truetype');font-display:swap;}" +
                 "@font-face{font-family:'Noto Serif CJK JP';src:url('/__kizuna_font.ttf') format('truetype');font-display:swap;}" +
                 "html,body{margin:0;padding:0;width:100%;height:100%;background:#000 !important;overflow:hidden;user-select:none;-webkit-user-select:none;}" +
+                ".webview .wv-dialog-text,.webview .wv-dialog-name{line-height:1.28;}" +
                 "body,.webview,.webview *,.wv-dialog,.wv-dialog *,.wv-name,.wv-name *,.wv-message,.wv-message *,.history,.history *,.gallery,.gallery *,.popup,.popup *,#slidemenu,#slidemenu *,.modal,.modal *{font-family:'KizunaVN',sans-serif !important;}" +
                 "</style>\n"
 
@@ -246,9 +247,13 @@ class VinosActivity : Activity() {
     };
   }
 
-  // 3. Patch Vinos storage, base URL rewriting (http://./ -> origin/), and PixiJS font override
+  // 3. Patch Vinos storage, high-DPI font clamp, base URL rewriting (http://./ -> origin/), and PixiJS font override
   if (window.Vinos) {
     Vinos.storage = diskStorage;
+    // Prevent desktop DEFAULT_MIN_FONTSIZE=14 from inflating text beyond the scaled dialog box on high-DPI phones (e.g. dpr >= 3).
+    if (typeof Vinos.DEFAULT_MIN_FONTSIZE === "number" && Vinos.DEFAULT_MIN_FONTSIZE > 11) {
+      Vinos.DEFAULT_MIN_FONTSIZE = 11;
+    }
     applyPixiFonts();
     var origInit = Vinos.init;
     if (typeof origInit === "function") {
