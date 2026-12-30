@@ -395,13 +395,54 @@ jobs:
           channel: 'stable'
           cache: true
 
+      - name: Cache krkrwgpu3 native runtime (Android arm64)
+        id: cache-krkrwgpu3
+        uses: actions/cache@v4
+        with:
+          path: /tmp/krkrwgpu3-android-arm64
+          key: krkrwgpu3-native-arm64-bfe8c92-16-v1
+
+      - name: Fetch & verify krkrwgpu3 native runtime (libkrkrwgpu3.so, 16KB ELF)
+        run: |
+          set -e
+          mkdir -p /tmp/krkrwgpu3-android-arm64
+          SO="/tmp/krkrwgpu3-android-arm64/libkrkrwgpu3.so"
+          EXPECTED_SHA="cf303ec12430d32b560196057b51a0ef9e7030157d33215e9c2957484fa86f40"
+          if [ ! -f "$SO" ]; then
+            curl -fL --retry 3 --retry-delay 2 \
+              -o "$SO" \
+              https://github.com/SIRENA-Core/krkrwgpu3-android/releases/download/native-arm64-bfe8c92-16/libkrkrwgpu3.so
+          fi
+          ACTUAL_SHA="$(sha256sum "$SO" | awk '{print $1}')"
+          test "$ACTUAL_SHA" = "$EXPECTED_SHA" || { echo "SHA256 mismatch: $ACTUAL_SHA != $EXPECTED_SHA" >&2; exit 1; }
+          READELF="$ANDROID_NDK_ROOT/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-readelf"
+          "$READELF" -d "$SO" | grep NEEDED
+          if "$READELF" -d "$SO" | grep -qE "libSDL3\.so|libc\+\+_shared\.so"; then
+            echo "ERROR: libkrkrwgpu3.so has forbidden dynamic dependency" >&2
+            exit 1
+          fi
+          python3 - "$READELF" "$SO" <<'PYEOF'
+          import subprocess, sys
+          out = subprocess.check_output([sys.argv[1], "-l", sys.argv[2]], text=True)
+          loads = [line for line in out.splitlines() if line.strip().startswith("LOAD")]
+          assert loads, "No LOAD segments found"
+          for line in loads:
+              align = line.split()[-1]
+              assert int(align, 16) >= 0x4000, f"LOAD alignment < 16KB: {line}"
+          print(f"Verified libkrkrwgpu3.so: {len(loads)} LOAD segments all >= 16KB (0x4000)")
+          PYEOF
+          mkdir -p app/android/app/src/main/jniLibs/arm64-v8a
+          cp "$SO" app/android/app/src/main/jniLibs/arm64-v8a/libkrkrwgpu3.so
+          ls -lh app/android/app/src/main/jniLibs/arm64-v8a/libkrkrwgpu3.so
+
       - name: Download Bundled Chinese VN Font (LXGW WenKai Lite Medium)
         run: |
-          mkdir -p app/assets/fonts
+          mkdir -p app/assets/fonts app/android/app/src/main/assets
           curl -fL --retry 3 --retry-delay 2 \
             -o app/assets/fonts/KizunaVN.ttf \
             https://github.com/lxgw/LxgwWenKai-Lite/releases/download/v1.530/LXGWWenKaiLite-Medium.ttf
-          ls -lh app/assets/fonts/KizunaVN.ttf
+          cp app/assets/fonts/KizunaVN.ttf app/android/app/src/main/assets/DroidSansFallback.ttf
+          ls -lh app/assets/fonts/KizunaVN.ttf app/android/app/src/main/assets/DroidSansFallback.ttf
 
       - name: Build Signed Android arm64 APK
         working-directory: app

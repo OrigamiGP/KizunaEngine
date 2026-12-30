@@ -168,11 +168,13 @@ class _LibraryScreenState extends ConsumerState<LibraryScreen> {
   Future<void> _openGame(ScanEntry entry) async {
     if (entry.brandId == 'tyrano' ||
         entry.brandId == 'artemis' ||
-        entry.brandId == 'vinos') {
+        entry.brandId == 'vinos' ||
+        entry.brandId == 'krkr') {
       final method = switch (entry.brandId) {
         'tyrano' => 'launchTyrano',
         'artemis' => 'launchArtemis',
-        _ => 'launchVinos',
+        'vinos' => 'launchVinos',
+        _ => 'launchKrkr',
       };
       try {
         await _nativePlayerChannel.invokeMethod<void>(

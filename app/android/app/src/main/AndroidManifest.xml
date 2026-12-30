@@ -62,6 +62,14 @@
       <meta-data android:name="android.app.lib_name"
                  android:value="artemis" />
     </activity>
+    <activity android:name="org.tvp.nativehost.NativeEngineActivity"
+              android:exported="false"
+              android:process=":krkr"
+              android:screenOrientation="sensorLandscape"
+              android:theme="@android:style/Theme.NoTitleBar.Fullscreen"
+              android:configChanges="orientation|keyboardHidden|keyboard|screenSize|screenLayout|smallestScreenSize|density|uiMode|fontScale|touchscreen|locale|layoutDirection"
+              android:hardwareAccelerated="true"
+              android:windowSoftInputMode="adjustResize" />
     <provider
         android:name="androidx.core.content.FileProvider"
         android:authorities="${applicationId}.fileProvider"
