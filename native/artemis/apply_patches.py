@@ -82,6 +82,72 @@ def patch_compositor_zcmp(root: pathlib.Path) -> None:
     p.write_text(src[:m.start()] + new_zcmp + src[m.end():], encoding="utf-8")
 
 
+def patch_compositor_tween_lifecycle(root: pathlib.Path) -> None:
+    p = root / "src/render/compositor.cpp"
+    src = p.read_text(encoding="utf-8")
+
+    # 1) [anime id=... mode="init"] starts a fresh CG/BG surface on `id`: cancel any
+    #    stale running lytweens (e.g. a 20s pan/scroll from the previous zoomed CG)
+    #    without snapping them to FinalValue(), so subsequent lyprop left/top takes effect.
+    src = replace_once(
+        src,
+        "    AnimeState &st = anime_[id];\n"
+        "    if (mode == \"init\") {\n"
+        "        st = AnimeState();\n",
+        "    AnimeState &st = anime_[id];\n"
+        "    if (mode == \"init\") {\n"
+        "        tweens_.erase(std::remove_if(tweens_.begin(), tweens_.end(),\n"
+        "                                     [&](const Tween &tw) { return tw.id == id; }),\n"
+        "                      tweens_.end());\n"
+        "        st = AnimeState();\n",
+        "compositor.cpp SetAnimeFrame init clears stale tweens",
+    )
+
+    # 2) DeleteLayer (both GL and host builds) must drop active tweens & anime entries
+    #    for `id` and its subtree `id.*` so deleted layers cannot keep mutating recreated ids.
+    cleanup_snippet = (
+        "    tweens_.erase(std::remove_if(tweens_.begin(), tweens_.end(), [&](const Tween &tw) {\n"
+        "        return tw.id == id || tw.id.compare(0, prefix.size(), prefix) == 0;\n"
+        "    }), tweens_.end());\n"
+        "    for (auto ait = anime_.begin(); ait != anime_.end();) {\n"
+        "        if (ait->first == id || ait->first.compare(0, prefix.size(), prefix) == 0)\n"
+        "            ait = anime_.erase(ait);\n"
+        "        else\n"
+        "            ++ait;\n"
+        "    }\n"
+    )
+    old_del_gl = (
+        "    const std::string prefix = id + \".\";\n"
+        "    for (auto it = layers_.begin(); it != layers_.end();) {\n"
+        "        if (it->id == id ||\n"
+        "            it->id.compare(0, prefix.size(), prefix) == 0) {\n"
+        "            if (it->texture) glDeleteTextures(1, &it->texture);\n"
+        "            InvalidateLayerIndex();\n"
+        "            it = layers_.erase(it);\n"
+        "        } else {\n"
+        "            ++it;\n"
+        "        }\n"
+        "    }\n"
+    )
+    src = replace_once(src, old_del_gl, old_del_gl + cleanup_snippet, "compositor.cpp DeleteLayer GL cleanup")
+
+    old_del_host = (
+        "    const std::string prefix = id + \".\";\n"
+        "    for (auto it = layers_.begin(); it != layers_.end();) {\n"
+        "        if (it->id == id ||\n"
+        "            it->id.compare(0, prefix.size(), prefix) == 0) {\n"
+        "            InvalidateLayerIndex();\n"
+        "            it = layers_.erase(it);\n"
+        "        } else {\n"
+        "            ++it;\n"
+        "        }\n"
+        "    }\n"
+    )
+    src = replace_once(src, old_del_host, old_del_host + cleanup_snippet, "compositor.cpp DeleteLayer host cleanup")
+
+    p.write_text(src, encoding="utf-8")
+
+
 def patch_android_audio_pause(root: pathlib.Path) -> None:
     ap = root / "src/audio/audio.cpp"
     asrc = ap.read_text(encoding="utf-8")
@@ -1086,6 +1152,7 @@ def main() -> None:
 
     root = args.artemis_dir.resolve()
     patch_compositor_zcmp(root)
+    patch_compositor_tween_lifecycle(root)
     patch_android_audio_pause(root)
     patch_iet_parser(root)
     patch_asb_parser(root)

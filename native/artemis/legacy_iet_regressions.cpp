@@ -403,6 +403,45 @@ end
               "nested [font] inherits width=760 and [/font] restores width=760 size=30");
     }
 
+    // 6) [anime mode="init"] and [lydel] cancel stale running lytweens so switching
+    //    from a zoomed/scrolling CG to a normal CG does not drag the new CG off-screen.
+    {
+        auto &comp = ctx.compositor();
+        comp.SetAnimeFrame("1.0.0.0.0", "init", "", 0, -1, {}, 1000.0);
+        comp.AddTween("1.0.0.0.0",
+                      {{"param", "left"}, {"from", "-328"}, {"to", "72"}, {"time", "20000"}},
+                      1000.0);
+        comp.AddTween("1.0.0.0.0",
+                      {{"param", "top"}, {"from", "-326"}, {"to", "-326"}, {"time", "20000"}},
+                      1000.0);
+        comp.SetProps("1.0.0.0.0",
+                      {{"anchorx", "640"}, {"anchory", "480"}, {"xscale", "130"}, {"yscale", "130"}});
+        comp.Update(3000.0);
+        const auto mid = comp.GetLayerInfo("1.0.0.0.0");
+        Check(mid.found && mid.top < -300.f, "panning CG tween moves layer during scroll");
+
+        // Switch to a new normal full-screen CG via anime mode=init + lyprop left=0, top=0
+        comp.SetAnimeFrame("1.0.0.0.0", "init", "", 0, -1, {}, 4000.0);
+        comp.SetProps("1.0.0.0.0", {{"anchorx", "640"}, {"anchory", "360"},
+                                    {"xscale", "100"}, {"yscale", "100"},
+                                    {"left", "0"}, {"top", "0"}});
+        comp.Update(6000.0);
+        const auto after = comp.GetLayerInfo("1.0.0.0.0");
+        Check(after.found && after.left == 0.f && after.top == 0.f,
+              "anime mode=init cancels stale lytweens so new CG stays at (0,0)");
+
+        // DeleteLayer also clears subtree tweens
+        comp.AddTween("1.0.0.0.0",
+                      {{"param", "left"}, {"from", "-200"}, {"to", "200"}, {"time", "10000"}},
+                      6000.0);
+        comp.DeleteLayer("1.0.0");
+        comp.SetProps("1.0.0.0.0", {{"left", "0"}, {"top", "0"}});
+        comp.Update(8000.0);
+        const auto after_del = comp.GetLayerInfo("1.0.0.0.0");
+        Check(after_del.found && after_del.left == 0.f,
+              "DeleteLayer clears subtree tweens before layer id is recreated");
+    }
+
     ctx.Shutdown();
     fs::remove_all(dir);
     return failures ? 1 : 0;
