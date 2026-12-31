@@ -61,6 +61,7 @@ type assetStore struct {
 	scripts  map[string]arcEntry // lower filename (and stem) -> entry
 	graphics map[string]arcEntry // lower filename -> entry
 	audio    map[string]arcEntry // lower filename -> entry
+	luas     map[string]arcEntry // lower filename -> entry
 	videos   map[string]string   // lower stem -> absolute path on disk
 
 	imgCache   map[string]*cachedImg
@@ -75,6 +76,7 @@ func newAssetStore(dir, cacheDir string) (*assetStore, error) {
 		scripts:    make(map[string]arcEntry),
 		graphics:   make(map[string]arcEntry),
 		audio:      make(map[string]arcEntry),
+		luas:       make(map[string]arcEntry),
 		videos:     make(map[string]string),
 		imgCache:   make(map[string]*cachedImg),
 		pnaCache:   make(map[string]*pnaAsset),
@@ -212,6 +214,8 @@ func (st *assetStore) indexArc(path string) error {
 		case ".ogg", ".wav", ".mp3":
 			st.audio[low] = ent
 			st.audio[strings.TrimSuffix(low, ext)] = ent
+		case ".lua":
+			st.luas[low] = ent
 		}
 	}
 	return nil
@@ -293,6 +297,49 @@ func (st *assetStore) resolveVideo(name string) string {
 	stem := strings.TrimSuffix(key, filepath.Ext(key))
 	if p, ok := st.videos[stem]; ok {
 		return p
+	}
+	return ""
+}
+
+// detectTitleBGM extracts the native title BGM filename from LegacyGame.lua's BgmPlay/systembgm
+// bytecode block (e.g. "kizuna18.ogg" in Toriko no Kizuna), supporting sibling AdvHD titles automatically.
+func (st *assetStore) detectTitleBGM() string {
+	if ent, ok := st.luas["legacygame.lua"]; ok {
+		if raw, err := readArcEntry(ent); err == nil {
+			marker := []byte("systembgm")
+			for off := 0; off < len(raw); {
+				rel := bytes.Index(raw[off:], marker)
+				if rel < 0 {
+					break
+				}
+				pos := off + rel
+				end := pos + 160
+				if end > len(raw) {
+					end = len(raw)
+				}
+				win := raw[pos:end]
+				if oggIdx := bytes.Index(bytes.ToLower(win), []byte(".ogg")); oggIdx > 0 {
+					start := oggIdx
+					for start > 0 {
+						c := win[start-1]
+						if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '-' {
+							start--
+						} else {
+							break
+						}
+					}
+					if cand := string(win[start : oggIdx+4]); len(cand) > 4 {
+						if _, exists := st.audio[strings.ToLower(cand)]; exists {
+							return cand
+						}
+					}
+				}
+				off = pos + len(marker)
+			}
+		}
+	}
+	if _, ok := st.audio["kizuna18.ogg"]; ok {
+		return "kizuna18.ogg"
 	}
 	return ""
 }

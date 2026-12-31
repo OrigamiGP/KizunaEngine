@@ -116,6 +116,7 @@ type Session struct {
 	waitSkippable  bool
 
 	// Audio
+	titleBGM   string
 	bgmFile    string
 	lastVoice  string
 	loopSEs    map[string]string
@@ -185,6 +186,7 @@ func (s *Session) OpenExtras(dir string, _ []string, cacheDir string) (core.Info
 		return core.Info{}, err
 	}
 	s.assets = st
+	s.titleBGM = st.detectTitleBGM()
 	s.loadGlobalState()
 	s.buildCatalogs()
 	s.enterTitle()
@@ -255,7 +257,9 @@ func (s *Session) enterTitle() {
 	s.titleHover = -1
 	s.step = core.StepAwaitTitle
 	s.dirty = true
-	s.playBGM("kizuna01.ogg")
+	if s.titleBGM != "" {
+		s.playBGM(s.titleBGM)
+	}
 }
 
 func (s *Session) returnToReplayGallery() {
@@ -278,7 +282,9 @@ func (s *Session) returnToReplayGallery() {
 	s.galleryPage = savedPage
 	s.step = core.StepAwaitInput
 	s.dirty = true
-	s.playBGM("kizuna01.ogg")
+	if s.titleBGM != "" {
+		s.playBGM(s.titleBGM)
+	}
 }
 
 func (s *Session) returnToTitle() {
@@ -309,8 +315,8 @@ func (s *Session) closeUI() {
 	if s.uiReturnToTitle {
 		s.inTitle = true
 		s.step = core.StepAwaitTitle
-		if s.bgmFile == "" {
-			s.playBGM("kizuna01.ogg")
+		if s.titleBGM != "" && !strings.EqualFold(s.bgmFile, s.titleBGM) {
+			s.playBGM(s.titleBGM)
 		}
 	} else {
 		if s.bgMovieName != "" {
