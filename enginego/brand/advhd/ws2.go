@@ -494,8 +494,8 @@ func cleanWS2Message(raw string) string {
 				i += 2
 				continue
 			case 'L', 'l':
-				// %LC or %L<char>
-				if i+2 < len(s) && (s[i+2] == 'C' || s[i+2] == 'c') {
+				// %LC (center) / %LF (left/name) or %L<char>
+				if i+2 < len(s) && (s[i+2] == 'C' || s[i+2] == 'c' || s[i+2] == 'F' || s[i+2] == 'f') {
 					i += 3
 					continue
 				}
@@ -534,7 +534,8 @@ func cleanWS2Message(raw string) string {
 
 func cleanWS2Speaker(raw string) string {
 	s := strings.TrimSpace(raw)
-	if strings.HasPrefix(s, "%LC") || strings.HasPrefix(s, "%lc") {
+	if len(s) >= 3 && (strings.HasPrefix(s, "%LC") || strings.HasPrefix(s, "%lc") ||
+		strings.HasPrefix(s, "%LF") || strings.HasPrefix(s, "%lf")) {
 		s = s[3:]
 	}
 	s = cleanWS2Message(s)
