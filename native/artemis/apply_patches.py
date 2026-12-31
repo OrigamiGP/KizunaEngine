@@ -499,7 +499,7 @@ def patch_lua_engine(root: pathlib.Path) -> None:
     )
     hp.write_text(hsrc, encoding="utf-8")
 
-    # lua_tag_dispatch.cpp: wire macroadd -> TagMacroAdd
+    # lua_tag_dispatch.cpp: wire macroadd -> TagMacroAdd and /font -> TagFontClose
     dp = root / "src/script/lua_tag_dispatch.cpp"
     dsrc = dp.read_text(encoding="utf-8")
     dsrc = replace_once(
@@ -507,6 +507,13 @@ def patch_lua_engine(root: pathlib.Path) -> None:
         '        {"macroadd", &LuaEngine::TagNoOp},        {"macrodel", &LuaEngine::TagNoOp},\n',
         '        {"macroadd", &LuaEngine::TagMacroAdd},    {"macrodel", &LuaEngine::TagNoOp},\n',
         "lua_tag_dispatch.cpp macroadd",
+    )
+    dsrc = replace_once(
+        dsrc,
+        '        {"font_close", &LuaEngine::TagFontClose},\n',
+        '        {"font_close", &LuaEngine::TagFontClose},\n'
+        '        {"/font", &LuaEngine::TagFontClose},\n',
+        "lua_tag_dispatch.cpp /font",
     )
     dp.write_text(dsrc, encoding="utf-8")
 
