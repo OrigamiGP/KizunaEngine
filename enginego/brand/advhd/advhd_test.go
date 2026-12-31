@@ -302,3 +302,52 @@ func TestEndToEndSkinToneBgMovieAndSaveLoad(t *testing.T) {
 		t.Fatalf("Compose in uiConfigSound failed: dirty=%v err=%v", dirty, err)
 	}
 }
+
+func TestWPAPWebPDecodeAndTransitionWaitMs(t *testing.T) {
+	// Real 2x2 lossless VP8L WebP with exact skin-tone #F8C8A8FF.
+	webpBytes := []byte{
+		0x52, 0x49, 0x46, 0x46, 0x1e, 0x00, 0x00, 0x00,
+		0x57, 0x45, 0x42, 0x50, 0x56, 0x50, 0x38, 0x4c,
+		0x11, 0x00, 0x00, 0x00, 0x2f, 0x01, 0x40, 0x00,
+		0x00, 0x07, 0x50, 0xe4, 0xe2, 0x17, 0xb5, 0xff,
+		0x81, 0x88, 0xe8, 0x7f, 0x00, 0x00,
+	}
+	var wpap bytes.Buffer
+	wpap.WriteString("WPAP")
+	_ = binary.Write(&wpap, binary.LittleEndian, uint32(0))
+	_ = binary.Write(&wpap, binary.LittleEndian, uint32(2))
+	_ = binary.Write(&wpap, binary.LittleEndian, uint32(2))
+	_ = binary.Write(&wpap, binary.LittleEndian, uint32(1))
+	_ = binary.Write(&wpap, binary.LittleEndian, int32(0))
+	_ = binary.Write(&wpap, binary.LittleEndian, int32(0))
+	_ = binary.Write(&wpap, binary.LittleEndian, int32(0))
+	_ = binary.Write(&wpap, binary.LittleEndian, int32(0))
+	_ = binary.Write(&wpap, binary.LittleEndian, int32(2))
+	_ = binary.Write(&wpap, binary.LittleEndian, int32(2))
+	_ = binary.Write(&wpap, binary.LittleEndian, int32(0))
+	_ = binary.Write(&wpap, binary.LittleEndian, math.Float64bits(1.0))
+	_ = binary.Write(&wpap, binary.LittleEndian, uint32(len(webpBytes)))
+	wpap.Write(webpBytes)
+
+	pa, err := parsePNA(wpap.Bytes())
+	if err != nil {
+		t.Fatalf("parsePNA(WPAP) failed: %v", err)
+	}
+	ci, _, ok := pa.decodeLayer(0)
+	if !ok || ci == nil || len(ci.img.Pix) < 4 {
+		t.Fatalf("decodeLayer(WPAP WebP) failed")
+	}
+	if ci.img.Pix[0] != 0xF8 || ci.img.Pix[1] != 0xC8 || ci.img.Pix[2] != 0xA8 || ci.img.Pix[3] != 0xFF {
+		t.Fatalf("WPAP WebP pixel = #%02X%02X%02X%02X, want #F8C8A8FF",
+			ci.img.Pix[0], ci.img.Pix[1], ci.img.Pix[2], ci.img.Pix[3])
+	}
+
+	// Verify State().WaitMs reports remaining transition duration (prevents 16ms flicker abort).
+	s := New()
+	s.transActive = true
+	s.transDurMs = 500
+	s.transProg = 0.2
+	if got := s.State().WaitMs; got < 350 || got > 450 {
+		t.Fatalf("State().WaitMs during transition = %d, want ~400", got)
+	}
+}

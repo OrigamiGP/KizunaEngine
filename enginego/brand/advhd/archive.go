@@ -16,6 +16,8 @@ import (
 	"unicode/utf16"
 	"unicode/utf8"
 
+	"golang.org/x/image/webp"
+
 	"kizuna/enginego/core/textcodec"
 )
 
@@ -377,8 +379,12 @@ func (st *assetStore) loadPNA(name string) (*pnaAsset, error) {
 }
 
 func parsePNA(raw []byte) (*pnaAsset, error) {
-	if len(raw) < 20 || string(raw[0:4]) != "PNAP" {
-		return nil, fmt.Errorf("advhd: invalid PNA magic")
+	if len(raw) < 20 {
+		return nil, fmt.Errorf("advhd: truncated PNA header")
+	}
+	magic := string(raw[0:4])
+	if magic != "PNAP" && magic != "WPAP" && magic != "PNAS" {
+		return nil, fmt.Errorf("advhd: invalid PNA magic %q", magic)
 	}
 	w := int(int32(binary.LittleEndian.Uint32(raw[8:12])))
 	h := int(int32(binary.LittleEndian.Uint32(raw[12:16])))
@@ -455,17 +461,29 @@ func (pa *pnaAsset) decodeLayer(index int) (*cachedImg, pnaLayerMeta, bool) {
 }
 
 func decodePNGToRGBA(raw []byte) (*image.RGBA, error) {
-	decoded, err := png.Decode(bytes.NewReader(raw))
+	var (
+		decoded image.Image
+		err     error
+	)
+	if len(raw) >= 12 && string(raw[0:4]) == "RIFF" && string(raw[8:12]) == "WEBP" {
+		decoded, err = webp.Decode(bytes.NewReader(raw))
+	} else {
+		decoded, err = png.Decode(bytes.NewReader(raw))
+	}
 	if err != nil {
 		return nil, err
 	}
-	if rgba, ok := decoded.(*image.RGBA); ok {
+	b := decoded.Bounds()
+	// Preserve straight-alpha RGBA pixel layout expected by blitRGBA without premultiplication darkening.
+	if nrgba, ok := decoded.(*image.NRGBA); ok && b.Min.X == 0 && b.Min.Y == 0 {
+		return &image.RGBA{Pix: nrgba.Pix, Stride: nrgba.Stride, Rect: b}, nil
+	}
+	if rgba, ok := decoded.(*image.RGBA); ok && b.Min.X == 0 && b.Min.Y == 0 {
 		return rgba, nil
 	}
-	b := decoded.Bounds()
-	rgba := image.NewRGBA(image.Rect(0, 0, b.Dx(), b.Dy()))
-	draw.Draw(rgba, rgba.Bounds(), decoded, b.Min, draw.Src)
-	return rgba, nil
+	nrgba := image.NewNRGBA(image.Rect(0, 0, b.Dx(), b.Dy()))
+	draw.Draw(nrgba, nrgba.Bounds(), decoded, b.Min, draw.Src)
+	return &image.RGBA{Pix: nrgba.Pix, Stride: nrgba.Stride, Rect: nrgba.Rect}, nil
 }
 
 func isImageOpaque(img *image.RGBA) bool {

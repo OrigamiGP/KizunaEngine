@@ -364,6 +364,8 @@ class BgMovieLayer extends StatefulWidget {
 class _BgMovieLayerState extends State<BgMovieLayer>
     with WidgetsBindingObserver {
   VideoPlayerController? _controller;
+  VideoPlayerController? _pendingController;
+  int _loadSeq = 0;
   bool _disposed = false;
   bool _appPaused = false;
 
@@ -371,42 +373,64 @@ class _BgMovieLayerState extends State<BgMovieLayer>
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
-    unawaited(_open());
+    unawaited(_open(widget.path));
   }
 
-  Future<void> _open() async {
-    final path = widget.path;
-    VideoPlayerController? controller;
+  @override
+  void didUpdateWidget(covariant BgMovieLayer oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.path != widget.path) {
+      unawaited(_open(widget.path));
+    }
+  }
+
+  Future<void> _open(String path) async {
+    final seq = ++_loadSeq;
+    // Cancel any earlier in-flight controller load without dropping the currently visible frame.
+    final prevPending = _pendingController;
+    _pendingController = null;
+    if (prevPending != null) {
+      unawaited(prevPending.dispose().then<void>((_) {}, onError: (_) {}));
+    }
+    VideoPlayerController? next;
     try {
-      controller = VideoPlayerController.file(
+      next = VideoPlayerController.file(
         File(path),
         videoPlayerOptions: VideoPlayerOptions(mixWithOthers: true),
       );
-      _controller = controller;
-      await controller.initialize();
-      if (_disposed) {
-        if (identical(_controller, controller)) {
-          _controller = null;
-          await controller.dispose();
+      _pendingController = next;
+      await next.initialize();
+      if (_disposed || seq != _loadSeq) {
+        if (identical(_pendingController, next)) {
+          _pendingController = null;
         }
+        await next.dispose();
         return;
       }
-      await controller.setVolume(0.0);
-      await controller.setLooping(true);
+      await next.setVolume(0.0);
+      await next.setLooping(true);
       if (!_appPaused) {
-        await controller.play();
+        await next.play();
+      }
+      final old = _controller;
+      _controller = next;
+      if (identical(_pendingController, next)) {
+        _pendingController = null;
       }
       if (mounted) {
         setState(() {});
       }
+      if (old != null) {
+        unawaited(old.dispose().then<void>((_) {}, onError: (_) {}));
+      }
     } catch (error) {
       debugPrint('bgmovie: failed to play $path: $error');
-      if (identical(_controller, controller)) {
-        _controller = null;
+      if (identical(_pendingController, next)) {
+        _pendingController = null;
       }
-      if (controller != null) {
+      if (next != null) {
         try {
-          await controller.dispose();
+          await next.dispose();
         } catch (_) {}
       }
     }
@@ -433,7 +457,13 @@ class _BgMovieLayerState extends State<BgMovieLayer>
   @override
   void dispose() {
     _disposed = true;
+    _loadSeq++;
     WidgetsBinding.instance.removeObserver(this);
+    final pending = _pendingController;
+    _pendingController = null;
+    if (pending != null) {
+      unawaited(pending.dispose().then<void>((_) {}, onError: (_) {}));
+    }
     final controller = _controller;
     _controller = null;
     if (controller != null) {
@@ -473,10 +503,7 @@ class BgMovieGate extends ConsumerWidget {
       return const SizedBox.shrink();
     }
     return Positioned.fill(
-      child: BgMovieLayer(
-        key: ValueKey<String>(path),
-        path: path,
-      ),
+      child: BgMovieLayer(path: path),
     );
   }
 }

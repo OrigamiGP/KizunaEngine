@@ -211,6 +211,15 @@ func (s *Session) capturePrevScene() {
 	if s.prevScene == nil {
 		s.prevScene = image.NewRGBA(image.Rect(0, 0, screenWidth, screenHeight))
 	}
+	if s.transActive {
+		// Preserve currently displayed blended frame across consecutive transitions so it never jumps back.
+		if s.sceneBuf == nil {
+			s.sceneBuf = image.NewRGBA(image.Rect(0, 0, screenWidth, screenHeight))
+		}
+		s.renderSceneOnly(s.sceneBuf)
+		blendFrames(s.prevScene, s.prevScene, s.sceneBuf, s.transProg)
+		return
+	}
 	s.renderSceneOnly(s.prevScene)
 }
 
@@ -521,18 +530,20 @@ type dlgToolBtn struct {
 	hover  int
 }
 
+// Exact 1:1 Sys_Msw.pna toolbar buttons (base+0 = hover/active, base+1 = enabled normal, base+2 = disabled gray).
 var dialogueToolbar = []dlgToolBtn{
-	{action: "qsave", x: 822, y: 690, w: 26, h: 26, norm: 34, hover: 33},
-	{action: "qload", x: 858, y: 690, w: 26, h: 26, norm: 39, hover: 38},
-	{action: "save", x: 894, y: 690, w: 26, h: 26, norm: 44, hover: 43},
-	{action: "load", x: 930, y: 690, w: 26, h: 26, norm: 49, hover: 48},
-	{action: "auto", x: 979, y: 690, w: 26, h: 26, norm: 54, hover: 53},
-	{action: "skip", x: 1015, y: 690, w: 26, h: 26, norm: 64, hover: 63},
-	{action: "backlog", x: 1051, y: 690, w: 26, h: 26, norm: 69, hover: 68},
-	{action: "voice", x: 1087, y: 690, w: 26, h: 26, norm: 74, hover: 73},
-	{action: "hide", x: 1123, y: 690, w: 26, h: 26, norm: 79, hover: 78},
-	{action: "config", x: 1159, y: 690, w: 26, h: 26, norm: 84, hover: 83},
-	{action: "title", x: 1231, y: 690, w: 26, h: 26, norm: 94, hover: 93},
+	{action: "qsave", x: 822, y: 690, w: 26, h: 26, norm: 33, hover: 32},
+	{action: "save", x: 858, y: 690, w: 26, h: 26, norm: 38, hover: 37},
+	{action: "qload", x: 894, y: 690, w: 26, h: 26, norm: 43, hover: 42},
+	{action: "load", x: 930, y: 690, w: 26, h: 26, norm: 48, hover: 47},
+	{action: "lock", x: 979, y: 690, w: 26, h: 26, norm: 53, hover: 52},
+	{action: "backlog", x: 1015, y: 690, w: 26, h: 26, norm: 63, hover: 62},
+	{action: "prev", x: 1051, y: 690, w: 26, h: 26, norm: 68, hover: 67},
+	{action: "auto", x: 1087, y: 690, w: 26, h: 26, norm: 73, hover: 72},
+	{action: "skip", x: 1123, y: 690, w: 26, h: 26, norm: 78, hover: 77},
+	{action: "voice", x: 1159, y: 690, w: 26, h: 26, norm: 83, hover: 82},
+	{action: "config", x: 1195, y: 690, w: 26, h: 26, norm: 88, hover: 87},
+	{action: "hide", x: 1231, y: 690, w: 26, h: 26, norm: 93, hover: 92},
 }
 
 func (s *Session) renderDialogueBox(dst *image.RGBA) {
@@ -548,7 +559,18 @@ func (s *Session) renderDialogueBox(dst *image.RGBA) {
 			drawPNALayer(dst, pa, 4, 0, mswY)
 		}
 		for i, tb := range dialogueToolbar {
-			if i == s.toolbarHover {
+			active := i == s.toolbarHover ||
+				(tb.action == "auto" && s.autoMode) ||
+				(tb.action == "skip" && s.skipMode)
+			if tb.action == "lock" && s.msgLocked {
+				if active {
+					drawPNALayer(dst, pa, 57, 0, mswY)
+				} else {
+					drawPNALayer(dst, pa, 58, 0, mswY)
+				}
+				continue
+			}
+			if active {
 				drawPNALayer(dst, pa, tb.hover, 0, mswY)
 			} else {
 				drawPNALayer(dst, pa, tb.norm, 0, mswY)
@@ -670,45 +692,123 @@ func (s *Session) renderGalleryBase(dst *image.RGBA, activeTab int) {
 	drawPNALayer(dst, gb, 51, 0, 0)
 }
 
+const (
+	baseCGCount     = 83
+	baseCGPages     = 7
+	baseReplayCount = 44
+	baseReplayPages = 4
+)
+
+func (s *Session) cgPageCount() int {
+	if len(s.cgMetas) <= baseCGCount {
+		p := (len(s.cgMetas) + 11) / 12
+		if p < 1 {
+			return 1
+		}
+		return p
+	}
+	dlc := len(s.cgMetas) - baseCGCount
+	return baseCGPages + (dlc+11)/12
+}
+
+func (s *Session) cgIndexAt(page, slot int) int {
+	if page < baseCGPages {
+		gi := page*12 + slot
+		if gi < baseCGCount && gi < len(s.cgMetas) {
+			return gi
+		}
+		return -1
+	}
+	gi := baseCGCount + (page-baseCGPages)*12 + slot
+	if gi < len(s.cgMetas) {
+		return gi
+	}
+	return -1
+}
+
+func (s *Session) replayPageCount() int {
+	if len(s.replays) <= baseReplayCount {
+		p := (len(s.replays) + 11) / 12
+		if p < 1 {
+			return 1
+		}
+		return p
+	}
+	dlc := len(s.replays) - baseReplayCount
+	return baseReplayPages + (dlc+11)/12
+}
+
+func (s *Session) replayIndexAt(page, slot int) int {
+	if page < baseReplayPages {
+		ri := page*12 + slot
+		if ri < baseReplayCount && ri < len(s.replays) {
+			return ri
+		}
+		return -1
+	}
+	ri := baseReplayCount + (page-baseReplayPages)*12 + slot
+	if ri < len(s.replays) {
+		return ri
+	}
+	return -1
+}
+
+func (s *Session) loadDLCThumb(dlcIdx int, isReplay bool) *cachedImg {
+	suffix := "CG"
+	if isReplay {
+		suffix = "Replay"
+	}
+	var pnaName string
+	var layerIdx int
+	if dlcIdx < 6 {
+		pnaName = fmt.Sprintf("P0SYS_GalleryTH%s.pna", suffix)
+		layerIdx = 9 + dlcIdx // 1..6 sepia, 9..14 full color
+	} else {
+		pNum := dlcIdx - 5 // P1..P9
+		pnaName = fmt.Sprintf("P%dSYS_GalleryTH%s.pna", pNum, suffix)
+		layerIdx = 4 // 1 sepia, 4 full color
+	}
+	pa, err := s.assets.loadPNA(pnaName)
+	if err != nil || pa == nil {
+		return nil
+	}
+	ci, _, ok := pa.decodeLayer(layerIdx)
+	if !ok || ci == nil {
+		return nil
+	}
+	return ci
+}
+
 func (s *Session) renderGalleryCG(dst *image.RGBA) {
 	s.bgMoviePath = ""
 	s.renderGalleryBase(dst, 0)
 	gcg, _ := s.assets.loadPNA("SYS_GalleryCg.pna")
-	totalPages := (len(s.cgMetas) + 11) / 12
-	if totalPages < 1 {
-		totalPages = 1
-	}
+	pcg, _ := s.assets.loadPNA("PSYS_GalleryCG.pna")
+	totalPages := s.cgPageCount()
 	if s.galleryPage >= totalPages {
 		s.galleryPage = totalPages - 1
 	}
-	// 7 original diamond page buttons at x=435+p*59, y=96 (layers 3..35, step 5: base+2 active white, base+1 normal)
-	for p := 0; p < 7 && p < totalPages; p++ {
+	// Use PSYS_GalleryCG.pna (9 original diamonds at x=435+p*59, y=96) when DLC exists, else SYS_GalleryCg.pna (7).
+	pagePna := gcg
+	maxDiamonds := 7
+	if pcg != nil && totalPages > 7 {
+		pagePna = pcg
+		maxDiamonds = 9
+	}
+	for p := 0; p < maxDiamonds && p < totalPages; p++ {
 		base := 3 + p*5
 		if p == s.galleryPage {
-			drawPNALayer(dst, gcg, base+2, 0, 0)
+			drawPNALayer(dst, pagePna, base+2, 0, 0)
 		} else {
-			drawPNALayer(dst, gcg, base+1, 0, 0)
+			drawPNALayer(dst, pagePna, base+1, 0, 0)
 		}
-	}
-	// Extra page chips (page 8..9 for P0~P9 bonus CGs & MEV dynamic CGs)
-	for p := 7; p < totalPages; p++ {
-		px := 435 + p*59
-		bg := color.RGBA{34, 30, 42, 220}
-		col := uint32(0xFFD8D0C4)
-		if p == s.galleryPage {
-			bg = color.RGBA{132, 34, 38, 240}
-			col = 0xFFFFFFFF
-		}
-		fillRectBlend(dst, px+4, 102, 48, 44, bg)
-		s.addCenteredText(fmt.Sprintf("%d", p+1), px+28, 132, 20, col, 0xEB000000, 1, p == s.galleryPage)
 	}
 
 	thPna, _ := s.assets.loadPNA("SYS_GalleryCg_th.pna")
-	start := s.galleryPage * 12
 	for slot := 0; slot < 12; slot++ {
-		gi := start + slot
-		if gi >= len(s.cgMetas) {
-			break
+		gi := s.cgIndexAt(s.galleryPage, slot)
+		if gi < 0 {
+			continue
 		}
 		fx, fy := galleryGridXY[slot][0], galleryGridXY[slot][1]
 		frameBase := 40 + slot*5
@@ -719,27 +819,25 @@ func (s *Session) renderGalleryCG(dst *image.RGBA) {
 				drawPNALayer(dst, gcg, frameBase+1, 0, 0)
 			}
 		}
-		// Draw pre-rendered full-color 190x107 thumbnail (indices 86..168 = full color for base 83 CGs).
 		drawn := false
-		if thPna != nil && gi < 83 {
-			thIdx := 86 + gi
-			if ci, _, ok := thPna.decodeLayer(thIdx); ok && ci != nil {
+		if gi < baseCGCount && thPna != nil {
+			if ci, _, ok := thPna.decodeLayer(86 + gi); ok && ci != nil {
+				blitRGBA(dst, ci.img, ci.opaque, fx+17, fy+16, 255)
+				drawn = true
+			}
+		} else if gi >= baseCGCount {
+			if ci := s.loadDLCThumb(gi-baseCGCount, false); ci != nil {
 				blitRGBA(dst, ci.img, ci.opaque, fx+17, fy+16, 255)
 				drawn = true
 			}
 		}
 		if !drawn {
-			// Bonus P0..P9 CG or MEV dynamic CG thumbnail (cached once per group).
 			if thumb := s.getOrBuildCGThumb(gi); thumb != nil {
 				blitRGBA(dst, thumb, true, fx+17, fy+16, 255)
 			} else {
 				g := s.cgMetas[gi]
 				fillRectBlend(dst, fx+17, fy+16, 190, 107, color.RGBA{26, 22, 34, 235})
-				lbl := g.name
-				if len(g.variants) > 0 && g.variants[0].movie != "" {
-					lbl = "▶ 动态CG " + g.name
-				}
-				s.addCenteredText(lbl, fx+112, fy+78, 18, 0xFFFFE096, 0xEB000000, 1, true)
+				s.addCenteredText(g.name, fx+112, fy+78, 18, 0xFFFFE096, 0xEB000000, 1, true)
 			}
 		}
 	}
@@ -760,7 +858,7 @@ func (s *Session) getOrBuildCGThumb(gi int) *image.RGBA {
 		s.cgThumbCache[gi] = nil
 		return nil
 	}
-	full, ok := s.renderPNAStaticByLayerID(v.pna, v.frames)
+	full, ok := s.renderPNAStatic(v.pna, v.frames)
 	if !ok || full == nil {
 		s.cgThumbCache[gi] = nil
 		return nil
@@ -788,7 +886,7 @@ func (s *Session) renderGalleryCGView(dst *image.RGBA) {
 		}
 	} else {
 		s.bgMoviePath = ""
-		if img, ok := s.renderPNAStaticByLayerID(v.pna, v.frames); ok && img != nil {
+		if img, ok := s.renderPNAStatic(v.pna, v.frames); ok && img != nil {
 			if img.Bounds().Dx() == screenWidth && img.Bounds().Dy() == screenHeight {
 				blitRGBA(dst, img, true, 0, 0, 255)
 			} else {
@@ -805,28 +903,31 @@ func (s *Session) renderGalleryReplay(dst *image.RGBA) {
 	s.bgMoviePath = ""
 	s.renderGalleryBase(dst, 1)
 	grep, _ := s.assets.loadPNA("SYS_GalleryReplay.pna")
-	totalPages := (len(s.replays) + 11) / 12
-	if totalPages < 1 {
-		totalPages = 1
-	}
+	prep, _ := s.assets.loadPNA("PSYS_GalleryReplay.pna")
+	totalPages := s.replayPageCount()
 	if s.galleryPage >= totalPages {
 		s.galleryPage = totalPages - 1
 	}
-	// 5 original diamond page buttons at x=494+p*59, y=96 (layers 3..25, step 5: base+2 active white, base+1 normal)
-	for p := 0; p < 5 && p < totalPages; p++ {
+	// Use PSYS_GalleryReplay.pna (6 original diamonds at x=494+p*59, y=96) when DLC exists, else SYS_GalleryReplay.pna (5).
+	pagePna := grep
+	maxDiamonds := 5
+	if prep != nil && totalPages > 4 {
+		pagePna = prep
+		maxDiamonds = 6
+	}
+	for p := 0; p < maxDiamonds && p < totalPages; p++ {
 		base := 3 + p*5
 		if p == s.galleryPage {
-			drawPNALayer(dst, grep, base+2, 0, 0)
+			drawPNALayer(dst, pagePna, base+2, 0, 0)
 		} else {
-			drawPNALayer(dst, grep, base+1, 0, 0)
+			drawPNALayer(dst, pagePna, base+1, 0, 0)
 		}
 	}
 	thPna, _ := s.assets.loadPNA("SYS_GalleryReplay_th.pna")
-	start := s.galleryPage * 12
 	for slot := 0; slot < 12; slot++ {
-		ri := start + slot
-		if ri >= len(s.replays) {
-			break
+		ri := s.replayIndexAt(s.galleryPage, slot)
+		if ri < 0 {
+			continue
 		}
 		fx, fy := galleryGridXY[slot][0], galleryGridXY[slot][1]
 		frameBase := 30 + slot*5
@@ -837,10 +938,14 @@ func (s *Session) renderGalleryReplay(dst *image.RGBA) {
 				drawPNALayer(dst, grep, frameBase+1, 0, 0)
 			}
 		}
-		// SYS_GalleryReplay_th: 1..44 sepia, 47..90 full color!
 		drawn := false
-		if thPna != nil && ri < 44 {
+		if ri < baseReplayCount && thPna != nil {
 			if ci, _, ok := thPna.decodeLayer(47 + ri); ok && ci != nil {
+				blitRGBA(dst, ci.img, ci.opaque, fx+17, fy+16, 255)
+				drawn = true
+			}
+		} else if ri >= baseReplayCount {
+			if ci := s.loadDLCThumb(ri-baseReplayCount, true); ci != nil {
 				blitRGBA(dst, ci.img, ci.opaque, fx+17, fy+16, 255)
 				drawn = true
 			}
@@ -1073,11 +1178,11 @@ func (s *Session) renderConfigSaveLoad(dst *image.RGBA) {
 	}
 }
 
-// --- GalleryComposer (with InitPnaCgBrowser layer_id -> idx conversion & R/B pre-swap) ---
+// --- GalleryComposer (direct 0-based PNA/WPAP index compositing & R/B pre-swap) ---
 
-// renderPNAStaticByLayerID maps AdvHD's reverse layer_id (used by InitPnaCgBrowser in CG_PAGE.ws2)
-// to 0-based PNA table index `idx = count - 1 - lid`, then composites back-to-front (descending idx).
-func (s *Session) renderPNAStaticByLayerID(pnaName string, lids []uint16) (*image.RGBA, bool) {
+// renderPNAStatic composites 0-based PNA/WPAP sublayers back-to-front (descending index),
+// matching both opcode 0x39 and CG_PAGE.ws2 InitPnaCgBrowser verbatim.
+func (s *Session) renderPNAStatic(pnaName string, frames []uint16) (*image.RGBA, bool) {
 	pa, err := s.assets.loadPNA(pnaName)
 	if err != nil || pa == nil {
 		return nil, false
@@ -1090,18 +1195,15 @@ func (s *Session) renderPNAStaticByLayerID(pnaName string, lids []uint16) (*imag
 	fillRGBA(out, color.RGBA{0, 0, 0, 255})
 	cnt := len(pa.Layers)
 	var idxs []int
-	if len(lids) == 0 {
+	if len(frames) == 0 {
 		for _, m := range pa.Layers {
 			if m.DataLen > 0 && m.Kind == 0 {
 				idxs = append(idxs, m.Index)
 			}
 		}
 	} else {
-		for _, lid := range lids {
-			idx := cnt - 1 - int(lid)
-			if idx < 0 || idx >= cnt {
-				idx = int(lid)
-			}
+		for _, f := range frames {
+			idx := int(f)
 			if idx >= 0 && idx < cnt {
 				idxs = append(idxs, idx)
 			}
@@ -1126,20 +1228,20 @@ func (s *Session) ComposeImages(names []string) (core.Frame, bool) {
 	key := names[0]
 	var img *image.RGBA
 	if pna, rest, hasHash := strings.Cut(key, "#"); hasHash {
-		var lids []uint16
+		var frames []uint16
 		for _, tok := range strings.Split(rest, ",") {
 			if v, err := strconv.Atoi(strings.TrimSpace(tok)); err == nil && v >= 0 {
-				lids = append(lids, uint16(v))
+				frames = append(frames, uint16(v))
 			}
 		}
 		var ok bool
-		img, ok = s.renderPNAStaticByLayerID(pna, lids)
+		img, ok = s.renderPNAStatic(pna, frames)
 		if !ok {
 			return core.Frame{}, false
 		}
 	} else if strings.HasSuffix(strings.ToLower(key), ".pna") {
 		var ok bool
-		img, ok = s.renderPNAStaticByLayerID(key, nil)
+		img, ok = s.renderPNAStatic(key, nil)
 		if !ok {
 			return core.Frame{}, false
 		}

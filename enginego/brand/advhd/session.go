@@ -70,6 +70,7 @@ type Session struct {
 	curText          string
 	msgVisible       bool
 	hideMsgBox       bool
+	msgLocked        bool
 	showMessageFrame bool
 	skipMode         bool
 	autoMode         bool
@@ -310,6 +311,8 @@ func (s *Session) startNewGame() (core.Step, error) {
 	s.uiMode = uiNone
 	s.msgVisible = false
 	s.hideMsgBox = false
+	s.frontValid = false
+	s.captured = false
 	s.stack = nil
 	for i := 0; i <= 9; i++ {
 		if s.assets.hasScript(fmt.Sprintf("P%d", i)) {
@@ -343,6 +346,8 @@ func (s *Session) startReplay(idx int) (core.Step, error) {
 	s.uiMode = uiNone
 	s.msgVisible = false
 	s.hideMsgBox = false
+	s.frontValid = false
+	s.captured = false
 	s.stack = nil
 	s.setFlag(127, true)
 	s.vars[110] = float32(rep.id)
@@ -384,6 +389,10 @@ func (s *Session) Advance() (core.Step, error) {
 	}
 	if s.waitTimerMs > 0 && s.waitSkippable {
 		s.waitTimerMs = 0
+		s.step = core.StepContinue
+		return s.stepVM(4096)
+	}
+	if s.step == core.StepWait && !s.transActive && s.waitTimerMs <= 0 {
 		s.step = core.StepContinue
 		return s.stepVM(4096)
 	}
@@ -621,19 +630,24 @@ func (s *Session) handleToolbarAction(act string) (core.Step, error) {
 		s.openUI(uiSave, false)
 	case "load":
 		s.openUI(uiLoad, false)
+	case "lock":
+		s.msgLocked = !s.msgLocked
+		s.dirty = true
 	case "auto":
 		s.requestHost("auto")
 	case "skip":
 		s.requestHost("skip")
-	case "backlog":
+	case "backlog", "prev":
 		s.requestHost("backlog")
 	case "voice":
 		if s.lastVoice != "" {
 			s.playVoice(s.lastVoice)
 		}
 	case "hide":
-		s.hideMsgBox = true
-		s.dirty = true
+		if !s.msgLocked {
+			s.hideMsgBox = true
+			s.dirty = true
+		}
 	case "config":
 		s.openUI(uiConfigSound, false)
 	case "title":
@@ -755,7 +769,7 @@ func (s *Session) handleUIClick(px, py int) (core.Step, error) {
 		switch s.uiMode {
 		case uiGalleryCG:
 			// Page diamonds at y=92..156, x=435+p*59
-			totalPages := (len(s.cgMetas) + 11) / 12
+			totalPages := s.cgPageCount()
 			if py >= 92 && py <= 156 {
 				for p := 0; p < totalPages; p++ {
 					bx := 435 + p*59
@@ -770,8 +784,8 @@ func (s *Session) handleUIClick(px, py int) (core.Step, error) {
 			for slot := 0; slot < 12; slot++ {
 				fx, fy := galleryGridXY[slot][0], galleryGridXY[slot][1]
 				if px >= fx && px < fx+224 && py >= fy && py < fy+139 {
-					gi := s.galleryPage*12 + slot
-					if gi < len(s.cgMetas) {
+					gi := s.cgIndexAt(s.galleryPage, slot)
+					if gi >= 0 {
 						s.galleryGroupIdx = gi
 						s.galleryVarIdx = 0
 						s.uiMode = uiGalleryCGView
@@ -781,7 +795,7 @@ func (s *Session) handleUIClick(px, py int) (core.Step, error) {
 				}
 			}
 		case uiGalleryReplay:
-			totalPages := (len(s.replays) + 11) / 12
+			totalPages := s.replayPageCount()
 			if py >= 92 && py <= 156 {
 				for p := 0; p < totalPages; p++ {
 					bx := 494 + p*59
@@ -795,8 +809,8 @@ func (s *Session) handleUIClick(px, py int) (core.Step, error) {
 			for slot := 0; slot < 12; slot++ {
 				fx, fy := galleryGridXY[slot][0], galleryGridXY[slot][1]
 				if px >= fx && px < fx+224 && py >= fy && py < fy+139 {
-					ri := s.galleryPage*12 + slot
-					if ri < len(s.replays) {
+					ri := s.replayIndexAt(s.galleryPage, slot)
+					if ri >= 0 {
 						return s.startReplay(ri)
 					}
 					return s.step, nil
@@ -1190,11 +1204,18 @@ func (s *Session) State() core.State {
 	if len(s.stack) > 0 {
 		pc = uint32(s.stack[len(s.stack)-1].pc)
 	}
+	waitMs := s.waitTimerMs
+	if s.transActive && s.transDurMs > 0 {
+		rem := s.transDurMs * (1.0 - clamp01(s.transProg))
+		if rem > waitMs {
+			waitMs = rem
+		}
+	}
 	return core.State{
 		Bgm:                  s.bgmFile,
 		PC:                   pc,
 		Animating:            s.animating(),
-		WaitMs:               uint32(s.waitTimerMs),
+		WaitMs:               uint32(waitMs),
 		MessageWindowVisible: s.msgVisible && !s.hideMsgBox && s.uiMode == uiNone,
 		EngineMessageWindow:  true,
 		ReplayActive:         s.inReplay,

@@ -633,7 +633,7 @@ func (s *Session) execInstr(in ws2Instr) (bool, error) {
 	// ---- Transitions & Screen Shake ----
 	case 0x64: // Capture screen before batch
 		s.msgVisible = false
-		if s.frontValid && !s.skipMode {
+		if s.frontValid && !s.skipMode && s.bgMoviePath == "" {
 			s.capturePrevScene()
 			s.captured = true
 		}
@@ -646,7 +646,7 @@ func (s *Session) execInstr(in ws2Instr) (bool, error) {
 	case 0x65: // Commit transition
 		durMs := float64(in.F[0]) * 1000.0
 		waitMode := in.B[1]
-		if durMs > 16 && !s.skipMode && s.captured {
+		if durMs > 16 && !s.skipMode && s.captured && s.bgMoviePath == "" {
 			s.transActive = true
 			s.transProg = 0
 			s.transDurMs = durMs
@@ -857,8 +857,13 @@ func (s *Session) buildCatalogs() {
 					continue
 				}
 				seen[curID] = true
+				repID := curID
+				// P9.ws2 checks var[110]==59 under flag[127], while REPLAY_EXE assigns 69.
+				if tgt == "P9" && repID == 69 {
+					repID = 59
+				}
 				s.replays = append(s.replays, replayMeta{
-					id:     curID,
+					id:     repID,
 					script: tgt,
 					title:  fmt.Sprintf("回想 %02d (%s)", curID, tgt),
 				})
