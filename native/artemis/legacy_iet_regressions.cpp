@@ -168,11 +168,14 @@ int main() {
         artc::AsbScript bcu_script;
         Check(artc::ParseIetScript(bc_and_unclosed, &bcu_script),
               "ParseIetScript handles trailing tag after */ and unclosed [ev typo");
-        bool saw_endif = false, saw_ev = false, saw_name = false, saw_dialogue = false, saw_bcu_last = false;
+        bool saw_if_closed = false, saw_ev = false, saw_name = false, saw_dialogue = false, saw_bcu_last = false;
         for (const auto &kv : bcu_script.labels)
             if (kv.first == "last") saw_bcu_last = true;
         for (const auto &ln : bcu_script.lines) {
-            if (ln.command == "/if") saw_endif = true;
+            if (ln.command == "if") {
+                for (const auto &kv : ln.attrs)
+                    if (kv.first == "\x0bindex" && kv.second == "1") saw_if_closed = true;
+            }
             if (ln.command == "ev") saw_ev = true;
             if (ln.command == "name") saw_name = true;
             if (ln.command == "\x01TEXT") {
@@ -180,8 +183,8 @@ int main() {
                     if (kv.first == "text" && kv.second == "Dialogue survived!") saw_dialogue = true;
             }
         }
-        Check(saw_endif && saw_ev && saw_name && saw_dialogue && saw_bcu_last,
-              "trailing */[/if] and unclosed [ev typo preserve /if, ev, name, dialogue, and *last");
+        Check(saw_if_closed && saw_ev && saw_name && saw_dialogue && saw_bcu_last,
+              "trailing */[/if] and unclosed [ev typo preserve /if target, ev, name, dialogue, and *last");
     }
 
     // 2) ParseIetScript trims indented comments, ; comments, indented [lua]/[/lua],
