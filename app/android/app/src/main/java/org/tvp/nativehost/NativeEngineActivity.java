@@ -146,7 +146,6 @@ public final class NativeEngineActivity extends Activity {
                             finish();
                     });
         }
-        applyImmersive();
         hostGen = nativeHostAttach(getAssets());
         if (hostGen <= 0) {
             Log.e(TAG, "nativeHostAttach failed");
@@ -204,6 +203,7 @@ public final class NativeEngineActivity extends Activity {
         if (surfaceDelayMs > 0) {
             // Start the engine first; the Surface arrives later.
             setContentView(root);
+            applyImmersive();
             inputEdit.requestFocus();
             nativeHostStart(hostGen, argv);
             ui.postDelayed(() -> {
@@ -214,6 +214,7 @@ public final class NativeEngineActivity extends Activity {
         } else {
             addSurfaceView();
             setContentView(root);
+            applyImmersive();
             inputEdit.requestFocus();
             if (wgpuOutput)
                 bindWgpuOutput();
@@ -284,9 +285,12 @@ public final class NativeEngineActivity extends Activity {
         if (window == null)
             return;
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+        View decor = window.getDecorView();
+        if (decor == null)
+            return;
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
             window.setDecorFitsSystemWindows(false);
-            android.view.WindowInsetsController controller = window.getInsetsController();
+            android.view.WindowInsetsController controller = decor.getWindowInsetsController();
             if (controller != null) {
                 controller.hide(android.view.WindowInsets.Type.statusBars()
                         | android.view.WindowInsets.Type.navigationBars());
@@ -294,7 +298,6 @@ public final class NativeEngineActivity extends Activity {
                         android.view.WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE);
             }
         } else {
-            View decor = window.getDecorView();
             decor.setSystemUiVisibility(View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY
                     | View.SYSTEM_UI_FLAG_FULLSCREEN
                     | View.SYSTEM_UI_FLAG_HIDE_NAVIGATION
