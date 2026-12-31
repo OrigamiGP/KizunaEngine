@@ -378,3 +378,164 @@ func TestWPAPWebPDecodeAndTransitionWaitMs(t *testing.T) {
 			s.uiMode, s.inTitle, s.galleryPage, s.inReplay)
 	}
 }
+
+func TestClassic1024V13ChigiriProfile(t *testing.T) {
+	dir := t.TempDir()
+
+	skin := color.RGBA{0xF8, 0xC8, 0xA8, 0xFF}
+	skinPNG := encodeTestPNG(1024, 768, skin)
+	titlePNA := buildTestPNA(1024, 768, skinPNG)
+
+	// Build v1.3 A001.ws2 (0x11="685", 0x14="46868", 0x15="68" - NO trailing u8!).
+	var ws bytes.Buffer
+	ws.WriteByte(0x33)
+	ws.WriteString("bg01\x00BG00A.PNG\x00")
+	ws.Write([]byte{1, 1})
+
+	ws.WriteByte(0x11)
+	ws.WriteString("Wait01\x00")
+	_ = binary.Write(&ws, binary.LittleEndian, float32(0.01))
+
+	ws.WriteByte(0x15)
+	ws.WriteString("%LC里緒\x00")
+
+	ws.WriteByte(0x14)
+	_ = binary.Write(&ws, binary.LittleEndian, uint32(1))
+	ws.WriteString("char\x00「嗯……」%K%P\x00")
+
+	ws.WriteByte(0xFF)
+	ws.Write(make([]byte, 8))
+
+	// Build cg_page01.ws2 with PNG CG + movie variant.
+	var cg bytes.Buffer
+	cg.WriteByte(0x01)
+	cg.WriteByte(0x82)
+	_ = binary.Write(&cg, binary.LittleEndian, uint16(105))
+	_ = binary.Write(&cg, binary.LittleEndian, float32(1.0))
+	_ = binary.Write(&cg, binary.LittleEndian, uint32(0))
+	_ = binary.Write(&cg, binary.LittleEndian, uint32(0))
+	cg.WriteByte(0x1C)
+	cg.WriteString("openCgBrowser\x00ev1001a.png\x00")
+	_ = binary.Write(&cg, binary.LittleEndian, uint16(0))
+	cg.WriteByte(0)
+	cg.WriteByte(0xFF)
+	cg.Write(make([]byte, 8))
+
+	// Build replay_exe.ws2 with var[101] page=4, var[110] slot=1 -> var[110]=16 -> C007.
+	var rep bytes.Buffer
+	rep.WriteByte(0x01)
+	rep.WriteByte(0x82)
+	_ = binary.Write(&rep, binary.LittleEndian, uint16(101))
+	_ = binary.Write(&rep, binary.LittleEndian, float32(4.0))
+	_ = binary.Write(&rep, binary.LittleEndian, uint32(0))
+	_ = binary.Write(&rep, binary.LittleEndian, uint32(0))
+	rep.WriteByte(0x01)
+	rep.WriteByte(0x82)
+	_ = binary.Write(&rep, binary.LittleEndian, uint16(110))
+	_ = binary.Write(&rep, binary.LittleEndian, float32(1.0))
+	_ = binary.Write(&rep, binary.LittleEndian, uint32(0))
+	_ = binary.Write(&rep, binary.LittleEndian, uint32(0))
+	rep.WriteByte(0x09)
+	rep.WriteByte(0x00)
+	_ = binary.Write(&rep, binary.LittleEndian, uint16(110))
+	_ = binary.Write(&rep, binary.LittleEndian, float32(16.0))
+	rep.WriteByte(0x07)
+	rep.WriteString("C007\x00")
+	rep.WriteByte(0xFF)
+	rep.Write(make([]byte, 8))
+
+	// VersionInfo.lua containing Lua 5.1 double 1.3; LegacyGame.lua with ".ogg" preceding "BGM18.ogg".
+	verLua := []byte{0x1b, 'L', 'u', 'a', 'Q', 0x03, 0xcd, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xf4, 0x3f}
+	legLua := []byte("BgmPlay\x00systembgm\x00getSoundArcFileName\x00BGM\x00.ogg\x00BGM18.ogg\x00")
+	infoLua := []byte("TorikoTheMotion\x00")
+
+	if err := os.WriteFile(filepath.Join(dir, "Rio.arc"), buildTestArc(map[string][]byte{
+		"cg_page01.ws2":  rol2Bytes(cg.Bytes()),
+		"replay_exe.ws2": rol2Bytes(rep.Bytes()),
+		"c007.ws2":       rol2Bytes(ws.Bytes()),
+	}), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "advhd.arc"), buildTestArc(map[string][]byte{
+		"a001.ws2": rol2Bytes(ws.Bytes()),
+	}), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "Script.arc"), buildTestArc(map[string][]byte{
+		"VersionInfo.lua": verLua,
+		"LegacyGame.lua":  legLua,
+		"GameInfo.lua":    infoLua,
+	}), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "SysGraphic.arc"), buildTestArc(map[string][]byte{
+		"Sys_title.pna": titlePNA,
+	}), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "Graphic.arc"), buildTestArc(map[string][]byte{
+		"BG00A.PNG":   skinPNG,
+		"ev1001a.png": skinPNG,
+	}), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "Bgm.arc"), buildTestArc(map[string][]byte{
+		"BGM18.ogg": []byte("OggS"),
+	}), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	s := New()
+	defer s.Close()
+	info, err := s.Open(dir)
+	if err != nil {
+		t.Fatalf("Open 1024x768 v1.3 failed: %v", err)
+	}
+	if info.Width != 1024 || info.Height != 768 || info.Title != "虜ノ契 The Motion" {
+		t.Fatalf("unexpected 1024 info: %+v", info)
+	}
+	if !s.ws2V13 || !s.classic1024 {
+		t.Fatalf("expected ws2V13=true classic1024=true, got %v %v", s.ws2V13, s.classic1024)
+	}
+	if s.titleBGM != "BGM18.ogg" {
+		t.Fatalf("titleBGM = %q, want BGM18.ogg", s.titleBGM)
+	}
+	if len(s.cgMetas) != 1 || len(s.replays) != 1 || s.replays[0].id != 16 || s.replays[0].page != 4 {
+		t.Fatalf("catalogs mismatch: cg=%d replays=%+v", len(s.cgMetas), s.replays)
+	}
+
+	// Start A001.ws2 (v1.3 opcodes) and verify UTF-8 dialogue + skin-tone RGBA #F8C8A8.
+	step, err := s.SelectTitleItem("start")
+	if err != nil || step != core.StepAwaitInput {
+		t.Fatalf("SelectTitleItem(start) = (%v, %v)", step, err)
+	}
+	if s.Text().Speaker != "里緒" || s.Text().Text != "「嗯……」" {
+		t.Fatalf("v1.3 Text() = %+v", s.Text())
+	}
+	buf := make([]byte, 1024*768*4)
+	dirty, err := s.Compose(unsafe.Pointer(&buf[0]), len(buf))
+	if err != nil || !dirty {
+		t.Fatalf("Compose 1024x768 failed: dirty=%v err=%v", dirty, err)
+	}
+	if buf[0] != 0xF8 || buf[1] != 0xC8 || buf[2] != 0xA8 || buf[3] != 0xFF {
+		t.Fatalf("1024x768 Compose skin pixel = #%02X%02X%02X%02X, want #F8C8A8FF", buf[0], buf[1], buf[2], buf[3])
+	}
+	// Verify ComposeImages pre-swaps R/B for PNG CG as well.
+	cgFrame, ok := s.ComposeImages([]string{"EV1001A.PNG"})
+	if !ok || cgFrame.Pixels[0] != 0xA8 || cgFrame.Pixels[1] != 0xC8 || cgFrame.Pixels[2] != 0xF8 {
+		t.Fatalf("ComposeImages PNG R/B pre-swap failed")
+	}
+
+	// Exercise 1024x768 Title -> Gallery -> Config -> Save/Load UI paths cleanly.
+	s.enterTitle()
+	_, _ = s.SelectTitleItem("museum")
+	_, _ = s.SelectTitleItem("gallery_cg")
+	_, _ = s.Compose(unsafe.Pointer(&buf[0]), len(buf))
+	_, _ = s.Pointer(ptrTap, 890, 36) // 戻る
+	_, _ = s.SelectTitleItem("config")
+	if s.uiMode != uiConfigSystem {
+		t.Fatalf("expected uiConfigSystem in 1024 profile, got %d", s.uiMode)
+	}
+	_, _ = s.Pointer(ptrDrag, 704, 463) // BGM slider ~ 50%
+	_, _ = s.Compose(unsafe.Pointer(&buf[0]), len(buf))
+}

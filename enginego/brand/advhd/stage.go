@@ -209,13 +209,13 @@ func (s *Session) advanceAnimations() {
 }
 
 func (s *Session) capturePrevScene() {
-	if s.prevScene == nil {
-		s.prevScene = image.NewRGBA(image.Rect(0, 0, screenWidth, screenHeight))
+	if s.prevScene == nil || s.prevScene.Bounds().Dx() != s.screenW || s.prevScene.Bounds().Dy() != s.screenH {
+		s.prevScene = image.NewRGBA(image.Rect(0, 0, s.screenW, s.screenH))
 	}
 	if s.transActive {
 		// Preserve currently displayed blended frame across consecutive transitions so it never jumps back.
-		if s.sceneBuf == nil {
-			s.sceneBuf = image.NewRGBA(image.Rect(0, 0, screenWidth, screenHeight))
+		if s.sceneBuf == nil || s.sceneBuf.Bounds().Dx() != s.screenW || s.sceneBuf.Bounds().Dy() != s.screenH {
+			s.sceneBuf = image.NewRGBA(image.Rect(0, 0, s.screenW, s.screenH))
 		}
 		s.renderSceneOnly(s.sceneBuf)
 		blendFrames(s.prevScene, s.prevScene, s.sceneBuf, s.transProg)
@@ -383,7 +383,7 @@ func (s *Session) Compose(dst unsafe.Pointer, n int) (bool, error) {
 	if !s.dirty {
 		return false, nil
 	}
-	need := screenWidth * screenHeight * 4
+	need := s.screenW * s.screenH * 4
 	if dst == nil || n < need {
 		return false, fmt.Errorf("advhd: compose buffer too small (%d < %d)", n, need)
 	}
@@ -391,28 +391,60 @@ func (s *Session) Compose(dst unsafe.Pointer, n int) (bool, error) {
 
 	switch s.uiMode {
 	case uiGalleryCG:
-		s.renderGalleryCG(s.frame)
+		if s.classic1024 {
+			s.renderGalleryCG1024(s.frame)
+		} else {
+			s.renderGalleryCG(s.frame)
+		}
 	case uiGalleryCGView:
 		s.renderGalleryCGView(s.frame)
 	case uiGalleryReplay:
-		s.renderGalleryReplay(s.frame)
+		if s.classic1024 {
+			s.renderGalleryReplay1024(s.frame)
+		} else {
+			s.renderGalleryReplay(s.frame)
+		}
 	case uiGalleryBGM:
-		s.renderGalleryBGM(s.frame)
+		if s.classic1024 {
+			s.renderGalleryBGM1024(s.frame)
+		} else {
+			s.renderGalleryBGM(s.frame)
+		}
 	case uiConfigSystem:
-		s.renderConfigSystem(s.frame)
+		if s.classic1024 {
+			s.renderConfig1024(s.frame)
+		} else {
+			s.renderConfigSystem(s.frame)
+		}
 	case uiConfigText:
-		s.renderConfigText(s.frame)
+		if s.classic1024 {
+			s.renderConfig1024(s.frame)
+		} else {
+			s.renderConfigText(s.frame)
+		}
 	case uiConfigSound:
-		s.renderConfigSound(s.frame)
+		if s.classic1024 {
+			s.renderConfig1024(s.frame)
+		} else {
+			s.renderConfigSound(s.frame)
+		}
 	case uiSave, uiLoad:
-		s.renderConfigSaveLoad(s.frame)
+		if s.classic1024 {
+			s.renderConfigSaveLoad1024(s.frame)
+		} else {
+			s.renderConfigSaveLoad(s.frame)
+		}
 	default:
 		if s.inTitle {
-			s.renderTitleScreen(s.frame)
+			if s.classic1024 {
+				s.renderTitleScreen1024(s.frame)
+			} else {
+				s.renderTitleScreen(s.frame)
+			}
 		} else {
 			if s.transActive && s.prevScene != nil {
-				if s.sceneBuf == nil {
-					s.sceneBuf = image.NewRGBA(image.Rect(0, 0, screenWidth, screenHeight))
+				if s.sceneBuf == nil || s.sceneBuf.Bounds().Dx() != s.screenW || s.sceneBuf.Bounds().Dy() != s.screenH {
+					s.sceneBuf = image.NewRGBA(image.Rect(0, 0, s.screenW, s.screenH))
 				}
 				s.renderSceneOnly(s.sceneBuf)
 				blendFrames(s.frame, s.prevScene, s.sceneBuf, s.transProg)
@@ -420,9 +452,17 @@ func (s *Session) Compose(dst unsafe.Pointer, n int) (bool, error) {
 				s.renderSceneOnly(s.frame)
 			}
 			if s.step == core.StepAwaitChoice && len(s.choices) > 0 {
-				s.renderChoices(s.frame)
+				if s.classic1024 {
+					s.renderChoices1024(s.frame)
+				} else {
+					s.renderChoices(s.frame)
+				}
 			} else if s.msgVisible && !s.hideMsgBox && s.showMessageFrame {
-				s.renderDialogueBox(s.frame)
+				if s.classic1024 {
+					s.renderDialogueBox1024(s.frame)
+				} else {
+					s.renderDialogueBox(s.frame)
+				}
 			}
 		}
 	}
@@ -484,6 +524,9 @@ var gallerySubTitleButtons = []titleBtnSpec{
 }
 
 func (s *Session) activeTitleButtons() []titleBtnSpec {
+	if s.classic1024 {
+		return s.activeTitleButtons1024()
+	}
 	if s.titleSubmenu {
 		return gallerySubTitleButtons
 	}
@@ -619,6 +662,9 @@ func (s *Session) renderDialogueBox(dst *image.RGBA) {
 }
 
 func (s *Session) choiceRect(idx, total int) (int, int, int, int) {
+	if s.classic1024 {
+		return s.choiceRect1024(idx, total)
+	}
 	const btnW, btnH, gap = 1130, 70, 26
 	totalH := total*btnH + (total-1)*gap
 	startY := (screenHeight - totalH) / 2
@@ -864,10 +910,21 @@ func (s *Session) getOrBuildCGThumb(gi int) *image.RGBA {
 		s.cgThumbCache[gi] = nil
 		return nil
 	}
-	full, ok := s.renderPNAStatic(v.pna, v.frames)
-	if !ok || full == nil {
-		s.cgThumbCache[gi] = nil
-		return nil
+	var full *image.RGBA
+	if strings.HasSuffix(strings.ToLower(v.pna), ".pna") {
+		var ok bool
+		full, ok = s.renderPNAStatic(v.pna, v.frames)
+		if !ok || full == nil {
+			s.cgThumbCache[gi] = nil
+			return nil
+		}
+	} else {
+		ci, err := s.assets.loadPNG(v.pna)
+		if err != nil || ci == nil {
+			s.cgThumbCache[gi] = nil
+			return nil
+		}
+		full = ci.img
 	}
 	thumb := image.NewRGBA(image.Rect(0, 0, 190, 107))
 	blitScaledRGBA(thumb, full, 0, 0, 190, 107, 255)
@@ -892,17 +949,25 @@ func (s *Session) renderGalleryCGView(dst *image.RGBA) {
 		}
 	} else {
 		s.bgMoviePath = ""
-		if img, ok := s.renderPNAStatic(v.pna, v.frames); ok && img != nil {
-			if img.Bounds().Dx() == screenWidth && img.Bounds().Dy() == screenHeight {
+		var img *image.RGBA
+		if strings.HasSuffix(strings.ToLower(v.pna), ".pna") {
+			if im, ok := s.renderPNAStatic(v.pna, v.frames); ok {
+				img = im
+			}
+		} else if ci, err := s.assets.loadPNG(v.pna); err == nil && ci != nil {
+			img = ci.img
+		}
+		if img != nil {
+			if img.Bounds().Dx() == s.screenW && img.Bounds().Dy() == s.screenH {
 				blitRGBA(dst, img, true, 0, 0, 255)
 			} else {
-				blitScaledRGBA(dst, img, 0, 0, screenWidth, screenHeight, 255)
+				blitScaledRGBA(dst, img, 0, 0, s.screenW, s.screenH, 255)
 			}
 		}
 	}
 	hint := fmt.Sprintf("%s  (%d / %d)  轻点下一差分 · 右键/返回键退出", g.name, s.galleryVarIdx+1, len(g.variants))
-	fillRectBlend(dst, 0, 682, screenWidth, 38, color.RGBA{0, 0, 0, 145})
-	s.addCenteredText(hint, 640, 709, 20, 0xFFF2EAD8, 0xEB000000, 1, false)
+	fillRectBlend(dst, 0, s.screenH-38, s.screenW, 38, color.RGBA{0, 0, 0, 145})
+	s.addCenteredText(hint, s.screenW/2, s.screenH-11, 20, 0xFFF2EAD8, 0xEB000000, 1, false)
 }
 
 func (s *Session) renderGalleryReplay(dst *image.RGBA) {
@@ -1287,7 +1352,7 @@ func (s *Session) renderPNAStatic(pnaName string, frames []uint16) (*image.RGBA,
 	}
 	w, h := pa.Width, pa.Height
 	if w <= 0 || h <= 0 {
-		w, h = screenWidth, screenHeight
+		w, h = s.screenW, s.screenH
 	}
 	out := image.NewRGBA(image.Rect(0, 0, w, h))
 	fillRGBA(out, color.RGBA{0, 0, 0, 255})

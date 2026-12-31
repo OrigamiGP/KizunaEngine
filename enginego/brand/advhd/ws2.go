@@ -252,6 +252,19 @@ var ws2Sigs = map[byte]string{
 	0xfe: "",
 }
 
+var ws2SigsV13 map[byte]string
+
+func init() {
+	ws2SigsV13 = make(map[byte]string, len(ws2Sigs))
+	for k, v := range ws2Sigs {
+		ws2SigsV13[k] = v
+	}
+	// AdvHD v1.3 (e.g. Toriko no Chigiri The Motion) omits the trailing u8 byte on 0x11, 0x14, 0x15.
+	ws2SigsV13[0x11] = "685"
+	ws2SigsV13[0x14] = "46868"
+	ws2SigsV13[0x15] = "68"
+}
+
 func ror2Bytes(src []byte) []byte {
 	out := make([]byte, len(src))
 	for i, b := range src {
@@ -261,6 +274,25 @@ func ror2Bytes(src []byte) []byte {
 }
 
 func parseWS2(name string, raw []byte) (*ws2Script, error) {
+	return parseWS2Version(name, raw, false)
+}
+
+func parseWS2Version(name string, raw []byte, preferV13 bool) (*ws2Script, error) {
+	primary, fallback := ws2Sigs, ws2SigsV13
+	if preferV13 {
+		primary, fallback = ws2SigsV13, ws2Sigs
+	}
+	sc, err := parseWS2WithSigs(name, raw, primary)
+	if err == nil {
+		return sc, nil
+	}
+	if sc2, err2 := parseWS2WithSigs(name, raw, fallback); err2 == nil {
+		return sc2, nil
+	}
+	return nil, err
+}
+
+func parseWS2WithSigs(name string, raw []byte, sigTable map[byte]string) (*ws2Script, error) {
 	dec := ror2Bytes(raw)
 	n := len(dec)
 	endLimit := n
@@ -346,7 +378,7 @@ func parseWS2(name string, raw []byte) (*ws2Script, error) {
 			continue
 		}
 
-		sig, ok := ws2Sigs[op]
+		sig, ok := sigTable[op]
 		if !ok {
 			return nil, fmt.Errorf("advhd: unknown opcode 0x%02x in %s at 0x%x", op, name, off)
 		}

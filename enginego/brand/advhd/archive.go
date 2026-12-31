@@ -275,6 +275,18 @@ func (st *assetStore) readScript(name string) ([]byte, error) {
 	return readArcEntry(ent)
 }
 
+func (st *assetStore) hasGraphic(name string) bool {
+	key := normalizeAssetKey(name)
+	if _, ok := st.graphics[key]; ok {
+		return true
+	}
+	if _, ok := st.graphics[key+".png"]; ok {
+		return true
+	}
+	_, ok := st.graphics[key+".pna"]
+	return ok
+}
+
 func (st *assetStore) readGraphic(name string) ([]byte, error) {
 	key := normalizeAssetKey(name)
 	ent, ok := st.graphics[key]
@@ -301,8 +313,45 @@ func (st *assetStore) resolveVideo(name string) string {
 	return ""
 }
 
+// detectScreenSize inspects Sys_title.pna dimensions (e.g. 1024x768 vs 1280x720).
+func (st *assetStore) detectScreenSize() (int, int) {
+	if pa, err := st.loadPNA("SYS_Title.pna"); err == nil && pa != nil {
+		if pa.Width >= 640 && pa.Width <= 1920 && pa.Height >= 480 && pa.Height <= 1080 {
+			return pa.Width, pa.Height
+		}
+	}
+	return screenWidth, screenHeight
+}
+
+// detectWS2V13 checks whether this title uses AdvHD v1.3 narrow WS2 opcodes
+// (where 0x11, 0x14, 0x15 omit the trailing v2 u8 byte).
+func (st *assetStore) detectWS2V13() bool {
+	if ent, ok := st.luas["versioninfo.lua"]; ok {
+		if raw, err := readArcEntry(ent); err == nil {
+			// Lua 5.1 number constant (type 0x03) for 1.3 (0x3ff4cccccccccccc LE).
+			v13Const := []byte{0x03, 0xcd, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xf4, 0x3f}
+			if bytes.Contains(raw, v13Const) {
+				return true
+			}
+		}
+	}
+	return st.hasScript("cg_page01") && !st.hasScript("cg_page")
+}
+
+// detectGameTitle inspects GameInfo.lua for known AdvHD titles.
+func (st *assetStore) detectGameTitle() string {
+	if ent, ok := st.luas["gameinfo.lua"]; ok {
+		if raw, err := readArcEntry(ent); err == nil {
+			if bytes.Contains(raw, []byte("TorikoTheMotion")) {
+				return "虜ノ契 The Motion"
+			}
+		}
+	}
+	return ""
+}
+
 // detectTitleBGM extracts the native title BGM filename from LegacyGame.lua's BgmPlay/systembgm
-// bytecode block (e.g. "kizuna18.ogg" in Toriko no Kizuna), supporting sibling AdvHD titles automatically.
+// bytecode block (e.g. "kizuna18.ogg" or "BGM18.ogg"), supporting sibling AdvHD titles automatically.
 func (st *assetStore) detectTitleBGM() string {
 	if ent, ok := st.luas["legacygame.lua"]; ok {
 		if raw, err := readArcEntry(ent); err == nil {
@@ -318,7 +367,13 @@ func (st *assetStore) detectTitleBGM() string {
 					end = len(raw)
 				}
 				win := raw[pos:end]
-				if oggIdx := bytes.Index(bytes.ToLower(win), []byte(".ogg")); oggIdx > 0 {
+				lowWin := bytes.ToLower(win)
+				for search := 0; search < len(lowWin); {
+					oggRel := bytes.Index(lowWin[search:], []byte(".ogg"))
+					if oggRel < 0 {
+						break
+					}
+					oggIdx := search + oggRel
 					start := oggIdx
 					for start > 0 {
 						c := win[start-1]
@@ -333,6 +388,7 @@ func (st *assetStore) detectTitleBGM() string {
 							return cand
 						}
 					}
+					search = oggIdx + 4
 				}
 				off = pos + len(marker)
 			}

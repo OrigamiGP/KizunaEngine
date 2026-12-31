@@ -44,9 +44,15 @@ const (
 )
 
 type Session struct {
-	dir      string
-	cacheDir string
-	assets   *assetStore
+	dir         string
+	cacheDir    string
+	assets      *assetStore
+	screenW     int
+	screenH     int
+	ws2V13      bool
+	classic1024 bool
+	gameTitle   string
+	castoffMode bool
 
 	// Script & VM state
 	scriptCache map[string]*ws2Script
@@ -153,6 +159,8 @@ type Session struct {
 
 func New() *Session {
 	return &Session{
+		screenW:          screenWidth,
+		screenH:          screenHeight,
 		scriptCache:      make(map[string]*ws2Script),
 		vars:             make(map[int]float32),
 		flags:            make(map[uint16]bool),
@@ -200,6 +208,13 @@ func (s *Session) OpenExtras(dir string, _ []string, cacheDir string) (core.Info
 		return core.Info{}, err
 	}
 	s.assets = st
+	s.screenW, s.screenH = st.detectScreenSize()
+	if s.frame.Bounds().Dx() != s.screenW || s.frame.Bounds().Dy() != s.screenH {
+		s.frame = image.NewRGBA(image.Rect(0, 0, s.screenW, s.screenH))
+	}
+	s.ws2V13 = st.detectWS2V13()
+	s.classic1024 = s.screenW == 1024 && s.screenH == 768
+	s.gameTitle = st.detectGameTitle()
 	s.titleBGM = st.detectTitleBGM()
 	s.loadGlobalState()
 	s.loadConfig()
@@ -219,14 +234,17 @@ func (s *Session) Close() error {
 }
 
 func (s *Session) Info() core.Info {
-	title := "虜ノ絆 ～奪われた学園に響く処女の喘ぎ～"
-	base := filepath.Base(s.dir)
-	if base != "" && base != "." && !strings.EqualFold(base, "kizuna") {
-		title = base
+	title := s.gameTitle
+	if title == "" {
+		title = "虜ノ絆 ～奪われた学園に響く処女の喘ぎ～"
+		base := filepath.Base(s.dir)
+		if base != "" && base != "." && !strings.EqualFold(base, "kizuna") {
+			title = base
+		}
 	}
 	return core.Info{
-		Width:      screenWidth,
-		Height:     screenHeight,
+		Width:      s.screenW,
+		Height:     s.screenH,
 		Title:      title,
 		Version:    "WillPlus AdvHD v2",
 		SceneCount: len(s.replays),
@@ -373,7 +391,11 @@ func (s *Session) startNewGame() (core.Step, error) {
 	}
 	entry := "S00_001"
 	if !s.assets.hasScript(entry) {
-		entry = "start"
+		if s.assets.hasScript("A001") {
+			entry = "A001"
+		} else {
+			entry = "start"
+		}
 	}
 	if err := s.switchScript(entry); err != nil {
 		return s.fault(err)
@@ -522,7 +544,11 @@ func (s *Session) SelectTitleItem(key string) (core.Step, error) {
 		}
 		return s.startNewGame()
 	case "config":
-		s.openUI(uiConfigSound, true)
+		if s.classic1024 {
+			s.openUI(uiConfigSystem, true)
+		} else {
+			s.openUI(uiConfigSound, true)
+		}
 		return s.step, nil
 	case "museum":
 		// 1:1 original Title -> GALLERY 5-button submenu in place!
@@ -584,13 +610,20 @@ func (s *Session) Pointer(op uint32, x, y int32) (core.Step, error) {
 
 	// Drag on Sound / Text Config sliders
 	if op == ptrDrag {
-		if s.uiMode == uiConfigSound {
-			s.handleSoundSliderAt(px, py)
-			return s.step, nil
-		}
-		if s.uiMode == uiConfigText {
-			s.handleTextSliderAt(px, py)
-			return s.step, nil
+		if s.classic1024 {
+			if s.uiMode == uiConfigSystem || s.uiMode == uiConfigSound || s.uiMode == uiConfigText {
+				s.handleConfig1024SliderAt(px, py)
+				return s.step, nil
+			}
+		} else {
+			if s.uiMode == uiConfigSound {
+				s.handleSoundSliderAt(px, py)
+				return s.step, nil
+			}
+			if s.uiMode == uiConfigText {
+				s.handleTextSliderAt(px, py)
+				return s.step, nil
+			}
 		}
 	}
 
@@ -614,7 +647,11 @@ func (s *Session) Pointer(op uint32, x, y int32) (core.Step, error) {
 		if s.uiMode != uiNone {
 			s.updateUIHover(px, py)
 			if op == ptrPress {
-				if s.uiMode == uiConfigSound {
+				if s.classic1024 {
+					if s.uiMode == uiConfigSystem || s.uiMode == uiConfigSound || s.uiMode == uiConfigText {
+						s.handleConfig1024SliderAt(px, py)
+					}
+				} else if s.uiMode == uiConfigSound {
 					s.handleSoundSliderAt(px, py)
 				} else if s.uiMode == uiConfigText {
 					s.handleTextSliderAt(px, py)
@@ -639,10 +676,19 @@ func (s *Session) Pointer(op uint32, x, y int32) (core.Step, error) {
 		}
 		if s.msgVisible && !s.hideMsgBox {
 			hov := -1
-			for i, tb := range dialogueToolbar {
-				if px >= tb.x-4 && px < tb.x+tb.w+4 && py >= tb.y-4 && py < tb.y+tb.h+4 {
-					hov = i
-					break
+			if s.classic1024 {
+				for i, tb := range dialogueToolbar1024 {
+					if px >= tb.x-4 && px < tb.x+tb.w+4 && py >= tb.y-4 && py < tb.y+tb.h+4 {
+						hov = i
+						break
+					}
+				}
+			} else {
+				for i, tb := range dialogueToolbar {
+					if px >= tb.x-4 && px < tb.x+tb.w+4 && py >= tb.y-4 && py < tb.y+tb.h+4 {
+						hov = i
+						break
+					}
 				}
 			}
 			if hov != s.toolbarHover {
@@ -673,9 +719,17 @@ func (s *Session) Pointer(op uint32, x, y int32) (core.Step, error) {
 	}
 	// Dialogue toolbar clicks
 	if s.msgVisible && !s.hideMsgBox {
-		for _, tb := range dialogueToolbar {
-			if px >= tb.x-6 && px < tb.x+tb.w+6 && py >= tb.y-6 && py < tb.y+tb.h+6 {
-				return s.handleToolbarAction(tb.action)
+		if s.classic1024 {
+			for _, tb := range dialogueToolbar1024 {
+				if px >= tb.x-6 && px < tb.x+tb.w+6 && py >= tb.y-6 && py < tb.y+tb.h+6 {
+					return s.handleToolbarAction(tb.action)
+				}
+			}
+		} else {
+			for _, tb := range dialogueToolbar {
+				if px >= tb.x-6 && px < tb.x+tb.w+6 && py >= tb.y-6 && py < tb.y+tb.h+6 {
+					return s.handleToolbarAction(tb.action)
+				}
 			}
 		}
 	}
@@ -711,7 +765,11 @@ func (s *Session) handleToolbarAction(act string) (core.Step, error) {
 			s.dirty = true
 		}
 	case "config":
-		s.openUI(uiConfigSound, false)
+		if s.classic1024 {
+			s.openUI(uiConfigSystem, false)
+		} else {
+			s.openUI(uiConfigSound, false)
+		}
 	case "title":
 		s.enterTitle()
 	}
@@ -719,6 +777,10 @@ func (s *Session) handleToolbarAction(act string) (core.Step, error) {
 }
 
 func (s *Session) updateUIHover(px, py int) {
+	if s.classic1024 {
+		s.updateUIHover1024(px, py)
+		return
+	}
 	hov := -1
 	switch s.uiMode {
 	case uiGalleryCG, uiGalleryReplay:
@@ -781,6 +843,9 @@ func (s *Session) handleTextSliderAt(px, py int) bool {
 }
 
 func (s *Session) handleUIClick(px, py int) (core.Step, error) {
+	if s.classic1024 {
+		return s.handleUIClick1024(px, py)
+	}
 	// 1. Fullscreen CG viewer
 	if s.uiMode == uiGalleryCGView {
 		if s.galleryGroupIdx >= 0 && s.galleryGroupIdx < len(s.cgMetas) {

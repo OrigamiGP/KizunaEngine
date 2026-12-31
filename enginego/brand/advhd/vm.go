@@ -63,6 +63,8 @@ type cgGroupMeta struct {
 
 type replayMeta struct {
 	id     int
+	page   int
+	slot   int
 	script string
 	title  string
 }
@@ -76,7 +78,7 @@ func (s *Session) getScript(name string) (*ws2Script, error) {
 	if err != nil {
 		return nil, err
 	}
-	sc, err := parseWS2(key, raw)
+	sc, err := parseWS2Version(key, raw, s.ws2V13)
 	if err != nil {
 		return nil, err
 	}
@@ -136,7 +138,7 @@ func (s *Session) getFlag(id uint16) bool {
 		if s.globalFlags[id] {
 			return true
 		}
-		if s.fullUnlock && id >= 1500 {
+		if s.fullUnlock && id >= 1200 {
 			return true
 		}
 	}
@@ -763,57 +765,78 @@ func (s *Session) execInstr(in ws2Instr) (bool, error) {
 	return false, nil
 }
 
-// buildCatalogs dynamically parses CG_PAGE.ws2 and REPLAY_EXE.ws2 at Open() time.
+// buildCatalogs dynamically parses CG_PAGE.ws2 (or cg_page01..09.ws2) and REPLAY_EXE.ws2 at Open() time.
 func (s *Session) buildCatalogs() {
-	// 1. Parse CG_PAGE.ws2 for CG groups & variants.
-	if sc, err := s.getScript("CG_PAGE"); err == nil {
-		var curGroup *cgGroupMeta
-		var curFlag uint16
-		var pendingFrames []uint16
+	// 1. Parse CG_PAGE.ws2 (single-file) or cg_page01..09.ws2 (multi-page) for CG groups & variants.
+	var cgScripts []string
+	if s.assets.hasScript("CG_PAGE") {
+		cgScripts = []string{"CG_PAGE"}
+	} else {
+		for p := 1; p <= 9; p++ {
+			name := fmt.Sprintf("cg_page%02d", p)
+			if s.assets.hasScript(name) {
+				cgScripts = append(cgScripts, name)
+			}
+		}
+	}
+
+	if len(cgScripts) > 0 {
 		groupMap := make(map[int]*cgGroupMeta)
 		var groupOrder []int
+		seqNum := 0
 
-		for _, ins := range sc.Code {
-			switch ins.Op {
-			case 0x01:
-				gid := int(int16(ins.U16[0]))
-				if (ins.Mode&0x80) != 0 && gid == 105 {
-					grID := int(ins.F[0])
-					g, ok := groupMap[grID]
-					if !ok {
-						g = &cgGroupMeta{groupID: grID, name: fmt.Sprintf("CG %02d", grID)}
-						groupMap[grID] = g
-						groupOrder = append(groupOrder, grID)
+		for pageIdx, scName := range cgScripts {
+			sc, err := s.getScript(scName)
+			if err != nil {
+				continue
+			}
+			var curGroup *cgGroupMeta
+			var curFlag uint16
+			var pendingFrames []uint16
+
+			for _, ins := range sc.Code {
+				switch ins.Op {
+				case 0x01:
+					gid := int(int16(ins.U16[0]))
+					if (ins.Mode&0x80) != 0 && gid == 105 {
+						grID := pageIdx*100 + int(ins.F[0])
+						g, ok := groupMap[grID]
+						if !ok {
+							seqNum++
+							g = &cgGroupMeta{groupID: grID, name: fmt.Sprintf("CG %02d", seqNum)}
+							groupMap[grID] = g
+							groupOrder = append(groupOrder, grID)
+						}
+						curGroup = g
+					} else if (ins.Mode&0x80) == 0 && gid >= 1000 {
+						curFlag = uint16(gid)
 					}
-					curGroup = g
-				} else if (ins.Mode&0x80) == 0 && gid >= 1000 {
-					curFlag = uint16(gid)
-				}
-			case 0x1C:
-				switch ins.S[0] {
-				case "InitPnaCgBrowser":
-					if ins.U16[0] == 65535 {
+				case 0x1C:
+					switch ins.S[0] {
+					case "InitPnaCgBrowser":
+						if ins.U16[0] == 65535 {
+							pendingFrames = nil
+						} else {
+							pendingFrames = append(pendingFrames, ins.U16[0])
+						}
+					case "openCgBrowser":
+						if curGroup != nil && ins.S[1] != "" {
+							curGroup.variants = append(curGroup.variants, cgVariantMeta{
+								pna:    strings.ToUpper(ins.S[1]),
+								frames: append([]uint16(nil), pendingFrames...),
+								flagID: curFlag,
+							})
+						}
 						pendingFrames = nil
-					} else {
-						pendingFrames = append(pendingFrames, ins.U16[0])
+					case "openMoveBrowser":
+						if curGroup != nil && ins.S[1] != "" {
+							curGroup.variants = append(curGroup.variants, cgVariantMeta{
+								movie:  strings.ToUpper(ins.S[1]),
+								flagID: curFlag,
+							})
+						}
+						pendingFrames = nil
 					}
-				case "openCgBrowser":
-					if curGroup != nil && ins.S[1] != "" {
-						curGroup.variants = append(curGroup.variants, cgVariantMeta{
-							pna:    strings.ToUpper(ins.S[1]),
-							frames: append([]uint16(nil), pendingFrames...),
-							flagID: curFlag,
-						})
-					}
-					pendingFrames = nil
-				case "openMoveBrowser":
-					if curGroup != nil && ins.S[1] != "" {
-						curGroup.variants = append(curGroup.variants, cgVariantMeta{
-							movie:  strings.ToUpper(ins.S[1]),
-							flagID: curFlag,
-						})
-					}
-					pendingFrames = nil
 				}
 			}
 		}
@@ -827,7 +850,6 @@ func (s *Session) buildCatalogs() {
 			var variants [][]string
 			for _, v := range g.variants {
 				if v.pna != "" {
-					// Encode PNA + frames as single string key for ComposeImages.
 					variants = append(variants, []string{encodeCGKey(v.pna, v.frames)})
 				}
 			}
@@ -840,28 +862,49 @@ func (s *Session) buildCatalogs() {
 		}
 	}
 
-	// 2. Parse REPLAY_EXE.ws2 for scene replays.
+	// 2. Parse REPLAY_EXE.ws2 for scene replays (handles both flat var[110] and paged var[101]+var[110]).
 	if sc, err := s.getScript("REPLAY_EXE"); err == nil {
-		curID := 0
+		curPage := 0
+		curSlot := 0
+		assignedID := 0
 		seen := make(map[int]bool)
 		for _, ins := range sc.Code {
-			if ins.Op == 0x01 && (ins.Mode&0x80) != 0 && int(int16(ins.U16[0])) == 110 {
-				curID = int(ins.F[0])
-			} else if ins.Op == 0x07 && curID > 0 && !seen[curID] {
+			if ins.Op == 0x01 && (ins.Mode&0x80) != 0 {
+				vid := int(int16(ins.U16[0]))
+				if vid == 101 {
+					curPage = int(ins.F[0])
+					curSlot = 0
+					assignedID = 0
+				} else if vid == 110 {
+					curSlot = int(ins.F[0])
+					assignedID = 0
+				}
+			} else if ins.Op == 0x09 && int(int16(ins.U16[0])) == 110 {
+				assignedID = int(ins.F[0])
+			} else if ins.Op == 0x07 {
+				repID := assignedID
+				if repID <= 0 {
+					repID = curSlot
+				}
+				if repID <= 0 || seen[repID] {
+					continue
+				}
 				tgt := strings.ToUpper(strings.TrimSpace(ins.S[0]))
 				if tgt == "TITLE" || tgt == "MAINMENU" {
 					continue
 				}
-				seen[curID] = true
-				repID := curID
-				// P9.ws2 checks var[110]==59 under flag[127], while REPLAY_EXE assigns 69.
+				seen[repID] = true
+				dispID := repID
+				// P9.ws2 in Toriko no Kizuna checks var[110]==59 under flag[127], while REPLAY_EXE assigns 69.
 				if tgt == "P9" && repID == 69 {
 					repID = 59
 				}
 				s.replays = append(s.replays, replayMeta{
 					id:     repID,
+					page:   curPage,
+					slot:   curSlot,
 					script: tgt,
-					title:  fmt.Sprintf("回想 %02d (%s)", curID, tgt),
+					title:  fmt.Sprintf("回想 %02d (%s)", dispID, tgt),
 				})
 			}
 		}
