@@ -58,6 +58,78 @@ type globalSaveData struct {
 	UnlockedFlags []uint16 `json:"unlocked_flags"`
 }
 
+type configSaveData struct {
+	MasterVol         float64 `json:"master_vol"`
+	BgmVol            float64 `json:"bgm_vol"`
+	SeVol             float64 `json:"se_vol"`
+	VoiceVol          float64 `json:"voice_vol"`
+	MsgSpeed          float64 `json:"msg_speed"`
+	MsgOpacity        float64 `json:"msg_opacity"`
+	AutoSpeed         float64 `json:"auto_speed"`
+	ReadMsgColor      bool    `json:"read_msg_color"`
+	SkipAll           bool    `json:"skip_all"`
+	CeaseSkipOnChoice bool    `json:"cease_skip_on_choice"`
+	CeaseAutoOnChoice bool    `json:"cease_auto_on_choice"`
+}
+
+func (s *Session) loadConfig() {
+	if s.dir == "" {
+		return
+	}
+	raw, err := os.ReadFile(filepath.Join(s.saveDir(), "config.json"))
+	if err != nil {
+		return
+	}
+	var cfg configSaveData
+	if json.Unmarshal(raw, &cfg) != nil {
+		return
+	}
+	s.masterVol = clamp01(cfg.MasterVol)
+	s.bgmVol = clamp01(cfg.BgmVol)
+	s.seVol = clamp01(cfg.SeVol)
+	s.voiceVol = clamp01(cfg.VoiceVol)
+	s.msgSpeed = clamp01(cfg.MsgSpeed)
+	s.msgOpacity = clamp01(cfg.MsgOpacity)
+	s.autoSpeed = clamp01(cfg.AutoSpeed)
+	s.readMsgColor = cfg.ReadMsgColor
+	s.skipAll = cfg.SkipAll
+	s.ceaseSkipOnChoice = cfg.CeaseSkipOnChoice
+	s.ceaseAutoOnChoice = cfg.CeaseAutoOnChoice
+}
+
+func (s *Session) saveConfig() {
+	if s.dir == "" {
+		return
+	}
+	if err := os.MkdirAll(s.saveDir(), 0o755); err != nil {
+		return
+	}
+	raw, err := json.Marshal(configSaveData{
+		MasterVol:         s.masterVol,
+		BgmVol:            s.bgmVol,
+		SeVol:             s.seVol,
+		VoiceVol:          s.voiceVol,
+		MsgSpeed:          s.msgSpeed,
+		MsgOpacity:        s.msgOpacity,
+		AutoSpeed:         s.autoSpeed,
+		ReadMsgColor:      s.readMsgColor,
+		SkipAll:           s.skipAll,
+		CeaseSkipOnChoice: s.ceaseSkipOnChoice,
+		CeaseAutoOnChoice: s.ceaseAutoOnChoice,
+	})
+	if err != nil {
+		return
+	}
+	path := filepath.Join(s.saveDir(), "config.json")
+	tmp := path + ".tmp"
+	if err := os.WriteFile(tmp, raw, 0o644); err == nil {
+		if err := os.Rename(tmp, path); err != nil {
+			_ = os.WriteFile(path, raw, 0o644)
+			_ = os.Remove(tmp)
+		}
+	}
+}
+
 func (s *Session) saveDir() string {
 	return filepath.Join(s.dir, "savedata")
 }

@@ -30,6 +30,7 @@ const (
 	uiConfigSound   = 6
 	uiSave          = 7
 	uiLoad          = 8
+	uiConfigText    = 9
 )
 
 // ComposeWritesBGRA declares that Compose writes RGBA8888 directly for Flutter,
@@ -399,6 +400,8 @@ func (s *Session) Compose(dst unsafe.Pointer, n int) (bool, error) {
 		s.renderGalleryBGM(s.frame)
 	case uiConfigSystem:
 		s.renderConfigSystem(s.frame)
+	case uiConfigText:
+		s.renderConfigText(s.frame)
 	case uiConfigSound:
 		s.renderConfigSound(s.frame)
 	case uiSave, uiLoad:
@@ -433,14 +436,18 @@ func (s *Session) Compose(dst unsafe.Pointer, n int) (bool, error) {
 // --- PNA Drawing Helper (Auto-Skips #00FF00 & #FF0000 Hitbox Masks) ---
 
 func drawPNALayer(dst *image.RGBA, pa *pnaAsset, idx int, ox, oy int) {
-	if pa == nil {
+	drawPNALayerAlpha(dst, pa, idx, ox, oy, 1.0)
+}
+
+func drawPNALayerAlpha(dst *image.RGBA, pa *pnaAsset, idx int, ox, oy int, alphaMul float64) {
+	if pa == nil || alphaMul <= 0.001 {
 		return
 	}
 	ci, meta, ok := pa.decodeLayer(idx)
 	if !ok || ci == nil || isHitboxMask(ci.img) {
 		return
 	}
-	a := uint8(math.Round(meta.Opacity * 255.0))
+	a := uint8(math.Round(meta.Opacity * clamp01(alphaMul) * 255.0))
 	if a == 0 {
 		return
 	}
@@ -550,8 +557,8 @@ func (s *Session) renderDialogueBox(dst *image.RGBA) {
 	const mswY = 560
 	pa, err := s.assets.loadPNA("Sys_Msw.pna")
 	if err == nil && pa != nil {
-		drawPNALayer(dst, pa, 99, 0, mswY)
-		drawPNALayer(dst, pa, 97, 0, mswY)
+		drawPNALayerAlpha(dst, pa, 99, 0, mswY, s.msgOpacity)
+		drawPNALayerAlpha(dst, pa, 97, 0, mswY, s.msgOpacity)
 		if s.autoMode {
 			drawPNALayer(dst, pa, 3, 0, mswY)
 		}
@@ -676,12 +683,11 @@ func (s *Session) renderGalleryBase(dst *image.RGBA, activeTab int) {
 	if bannerIdx >= 1 && bannerIdx <= 4 {
 		drawPNALayer(dst, gb, bannerIdx, 0, 0)
 	}
-	// Top 4 tabs: base+2/+3 = active (crimson + bright icon), base+1 = normal icon (base+0 is hover bg).
+	// Top 4 tabs: base+2 = active (crimson with white icon/text baked in), base+1 = normal icon.
 	for tab := 0; tab < 4; tab++ {
 		base := 8 + tab*6
 		if tab == activeTab {
 			drawPNALayer(dst, gb, base+2, 0, 0)
-			drawPNALayer(dst, gb, base+3, 0, 0)
 		} else {
 			drawPNALayer(dst, gb, base+1, 0, 0)
 		}
@@ -999,12 +1005,11 @@ func (s *Session) renderConfigBase(dst *image.RGBA, activeTab int) {
 	if activeTab >= 0 && activeTab < 8 {
 		drawPNALayer(dst, cb, 1+activeTab, 0, 0)
 	}
-	// Top 8 tabs: x=136 + tab*126, y=3 (layers 12..57, step 6: base+2/+3 crimson active, base+1 normal icon)
+	// Top 8 tabs: x=136 + tab*126, y=3 (base+2 = crimson active with crisp white icon/text, base+1 = normal icon).
 	for tab := 0; tab < 8; tab++ {
 		base := 12 + tab*6
 		if tab == activeTab {
 			drawPNALayer(dst, cb, base+2, 0, 0)
-			drawPNALayer(dst, cb, base+3, 0, 0)
 		} else {
 			drawPNALayer(dst, cb, base+1, 0, 0)
 		}
@@ -1103,6 +1108,99 @@ func (s *Session) renderConfigSystem(dst *image.RGBA) {
 	}
 	fillRectBlend(dst, 520, 455, 280, 46, color.RGBA{64, 48, 72, 235})
 	s.addCenteredText("打开 KizunaEngine 引擎设置", 660, 486, 21, 0xFFFFF0D0, 0xEB000000, 1, true)
+}
+
+type textSliderSpec struct {
+	x, y int
+	get  func(*Session) float64
+	set  func(*Session, float64)
+}
+
+var textSliders = []textSliderSpec{
+	{x: 354, y: 120, get: func(s *Session) float64 { return s.msgSpeed }, set: func(s *Session, v float64) { s.msgSpeed = v }},
+	{x: 354, y: 180, get: func(s *Session) float64 { return s.msgOpacity }, set: func(s *Session, v float64) { s.msgOpacity = v }},
+	{x: 834, y: 120, get: func(s *Session) float64 { return s.autoSpeed }, set: func(s *Session, v float64) { s.autoSpeed = v }},
+}
+
+func (s *Session) renderConfigText(dst *image.RGBA) {
+	s.bgMoviePath = ""
+	s.renderConfigBase(dst, 1) // TEXT tab
+	cp2, err := s.assets.loadPNA("sys_config_P2.pna")
+	if err == nil && cp2 != nil {
+		drawPNALayer(dst, cp2, 174, 0, 0) // Inner panel frame
+		drawPNALayer(dst, cp2, 172, 0, 0) // Bottom help bar
+		// Original Japanese labels & slider min/max annotations
+		for _, idx := range []int{1, 2, 3, 4, 5, 6, 10, 11, 32, 33, 66, 67, 86, 105} {
+			drawPNALayer(dst, cp2, idx, 0, 0)
+		}
+		// Toggle: 既読メッセージ色 (変える: 55 active / 56 inactive; 変えない: 60 active / 61 inactive)
+		if s.readMsgColor {
+			drawPNALayer(dst, cp2, 55, 0, 0)
+			drawPNALayer(dst, cp2, 61, 0, 0)
+		} else {
+			drawPNALayer(dst, cp2, 56, 0, 0)
+			drawPNALayer(dst, cp2, 60, 0, 0)
+		}
+		// Checkbox: 選択肢でオートプレイを解除する (91 checked / 89 unchecked)
+		if s.ceaseAutoOnChoice {
+			drawPNALayer(dst, cp2, 91, 0, 0)
+		} else {
+			drawPNALayer(dst, cp2, 89, 0, 0)
+		}
+		// Toggle: スキップ (既読のみ: 96 active / 97 inactive; すべて: 101 active / 102 inactive)
+		if !s.skipAll {
+			drawPNALayer(dst, cp2, 96, 0, 0)
+			drawPNALayer(dst, cp2, 102, 0, 0)
+		} else {
+			drawPNALayer(dst, cp2, 97, 0, 0)
+			drawPNALayer(dst, cp2, 101, 0, 0)
+		}
+		// Checkbox: 選択肢でスキップを解除する (110 checked / 108 unchecked)
+		if s.ceaseSkipOnChoice {
+			drawPNALayer(dst, cp2, 110, 0, 0)
+		} else {
+			drawPNALayer(dst, cp2, 108, 0, 0)
+		}
+		// Message sample preview box (158 background + 151 translucent window scaled by msgOpacity)
+		drawPNALayer(dst, cp2, 158, 0, 0)
+		drawPNALayerAlpha(dst, cp2, 151, 0, 0, s.msgOpacity)
+	}
+	// Draw the 3 live interactive sliders (w=266)
+	for _, sl := range textSliders {
+		val := clamp01(sl.get(s))
+		fillW := int(math.Round(val * 266.0))
+		fillRectBlend(dst, sl.x, sl.y-1, 266, 10, color.RGBA{45, 40, 52, 220})
+		if fillW > 0 {
+			fillRectBlend(dst, sl.x, sl.y-1, fillW, 10, color.RGBA{204, 72, 64, 245})
+		}
+		kx := sl.x + fillW - 7
+		fillRectBlend(dst, kx, sl.y-7, 14, 22, color.RGBA{245, 232, 205, 255})
+		s.textRuns = append(s.textRuns, core.TextRun{
+			Text:    fmt.Sprintf("%d%%", int(math.Round(val*100))),
+			X:       int32(sl.x + 274),
+			Y:       int32(sl.y + 10),
+			Size:    18,
+			Color:   0xFFFFE096,
+			Outline: 0xEB000000,
+			Shadow:  1,
+		})
+	}
+	// Live sample dialogue inside the preview frame (117, 441..528)
+	sampleCol := uint32(0xFFFFFFFF)
+	if s.readMsgColor {
+		sampleCol = 0xFFFFF2C8
+	}
+	s.textRuns = append(s.textRuns, core.TextRun{
+		Text:    "【文本预览】拖动上方滑条实时调节对话框不透明度、自动播放与跳过选项。",
+		X:       150,
+		Y:       485,
+		Size:    24,
+		Color:   sampleCol,
+		Outline: 0xEB000000,
+		Shadow:  2,
+		Width:   980,
+	})
+	s.addCenteredText("点击或拖动滑条/开关实时生效 · 点击右下角 BACK 返回", 640, 591, 20, 0xFFE6DCC8, 0xEB000000, 1, false)
 }
 
 var saveSlotGridXY = [10][2]int{

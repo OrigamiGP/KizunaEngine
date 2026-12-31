@@ -115,19 +115,26 @@ type Session struct {
 	waitTimerMs    float64
 	waitSkippable  bool
 
-	// Audio
-	titleBGM   string
-	bgmFile    string
-	lastVoice  string
-	loopSEs    map[string]string
-	loopSEChs  map[string]uint32
-	nextLoopCh uint32
-	seSlot     uint32
-	audioQueue []core.AudioEvent
-	masterVol  float64
-	bgmVol     float64
-	seVol      float64
-	voiceVol   float64
+	// Audio & Text Config
+	titleBGM          string
+	bgmFile           string
+	lastVoice         string
+	loopSEs           map[string]string
+	loopSEChs         map[string]uint32
+	nextLoopCh        uint32
+	seSlot            uint32
+	audioQueue        []core.AudioEvent
+	masterVol         float64
+	bgmVol            float64
+	seVol             float64
+	voiceVol          float64
+	msgSpeed          float64
+	msgOpacity        float64
+	autoSpeed         float64
+	readMsgColor      bool
+	skipAll           bool
+	ceaseSkipOnChoice bool
+	ceaseAutoOnChoice bool
 
 	// Movies: fullscreen cutscene (currentMovie) vs looping background CG (bgMoviePath)
 	currentMovie string
@@ -162,10 +169,17 @@ func New() *Session {
 		titleHover:       -1,
 		toolbarHover:     -1,
 		uiHover:          -1,
-		masterVol:        1.0,
-		bgmVol:           0.85,
-		seVol:            0.90,
-		voiceVol:         0.95,
+		masterVol:         1.0,
+		bgmVol:            0.85,
+		seVol:             0.90,
+		voiceVol:          0.95,
+		msgSpeed:          0.85,
+		msgOpacity:        0.92,
+		autoSpeed:         0.50,
+		readMsgColor:      true,
+		skipAll:           true,
+		ceaseSkipOnChoice: true,
+		ceaseAutoOnChoice: false,
 	}
 }
 
@@ -188,6 +202,7 @@ func (s *Session) OpenExtras(dir string, _ []string, cacheDir string) (core.Info
 	s.assets = st
 	s.titleBGM = st.detectTitleBGM()
 	s.loadGlobalState()
+	s.loadConfig()
 	s.buildCatalogs()
 	s.enterTitle()
 	return s.Info(), nil
@@ -199,6 +214,7 @@ func (s *Session) Close() error {
 	s.bgMovieName = ""
 	s.bgMovieSlot = ""
 	s.saveGlobalState()
+	s.saveConfig()
 	return nil
 }
 
@@ -309,6 +325,9 @@ func (s *Session) openUI(mode int, returnToTitle bool) {
 }
 
 func (s *Session) closeUI() {
+	if s.uiMode == uiConfigSystem || s.uiMode == uiConfigText || s.uiMode == uiConfigSound {
+		s.saveConfig()
+	}
 	s.uiMode = uiNone
 	s.uiHover = -1
 	s.bgMoviePath = ""
@@ -563,10 +582,16 @@ func (s *Session) Pointer(op uint32, x, y int32) (core.Step, error) {
 		return s.step, nil
 	}
 
-	// Drag on Sound Config sliders
-	if op == ptrDrag && s.uiMode == uiConfigSound {
-		s.handleSoundSliderAt(px, py)
-		return s.step, nil
+	// Drag on Sound / Text Config sliders
+	if op == ptrDrag {
+		if s.uiMode == uiConfigSound {
+			s.handleSoundSliderAt(px, py)
+			return s.step, nil
+		}
+		if s.uiMode == uiConfigText {
+			s.handleTextSliderAt(px, py)
+			return s.step, nil
+		}
 	}
 
 	// Hover tracking
@@ -588,8 +613,12 @@ func (s *Session) Pointer(op uint32, x, y int32) (core.Step, error) {
 		}
 		if s.uiMode != uiNone {
 			s.updateUIHover(px, py)
-			if op == ptrPress && s.uiMode == uiConfigSound {
-				s.handleSoundSliderAt(px, py)
+			if op == ptrPress {
+				if s.uiMode == uiConfigSound {
+					s.handleSoundSliderAt(px, py)
+				} else if s.uiMode == uiConfigText {
+					s.handleTextSliderAt(px, py)
+				}
 			}
 			return s.step, nil
 		}
@@ -739,6 +768,18 @@ func (s *Session) handleSoundSliderAt(px, py int) bool {
 	return false
 }
 
+func (s *Session) handleTextSliderAt(px, py int) bool {
+	for _, sl := range textSliders {
+		if px >= sl.x-20 && px <= sl.x+286 && py >= sl.y-20 && py <= sl.y+24 {
+			v := clamp01(float64(px-sl.x) / 266.0)
+			sl.set(s, v)
+			s.dirty = true
+			return true
+		}
+	}
+	return false
+}
+
 func (s *Session) handleUIClick(px, py int) (core.Step, error) {
 	// 1. Fullscreen CG viewer
 	if s.uiMode == uiGalleryCGView {
@@ -876,7 +917,7 @@ func (s *Session) handleUIClick(px, py int) (core.Step, error) {
 			return s.step, nil
 		}
 		if px >= 262 && px < 388 {
-			s.uiMode = uiConfigSystem
+			s.uiMode = uiConfigText
 			s.dirty = true
 			return s.step, nil
 		}
@@ -904,16 +945,27 @@ func (s *Session) handleUIClick(px, py int) (core.Step, error) {
 			return s.step, nil
 		}
 		if px >= 766 && px < 892 {
+			s.saveConfig()
 			s.enterTitle()
 			return s.step, nil
 		}
 		if px >= 892 && px < 1018 {
-			// Reset audio defaults
-			s.masterVol = 1.0
-			s.bgmVol = 0.85
-			s.seVol = 0.90
-			s.voiceVol = 0.95
-			s.applyAudioVolumes()
+			if s.uiMode == uiConfigText {
+				s.msgSpeed = 0.85
+				s.msgOpacity = 0.92
+				s.autoSpeed = 0.50
+				s.readMsgColor = true
+				s.skipAll = true
+				s.ceaseSkipOnChoice = true
+				s.ceaseAutoOnChoice = false
+			} else {
+				s.masterVol = 1.0
+				s.bgmVol = 0.85
+				s.seVol = 0.90
+				s.voiceVol = 0.95
+				s.applyAudioVolumes()
+			}
+			s.saveConfig()
 			s.dirty = true
 			return s.step, nil
 		}
@@ -924,6 +976,48 @@ func (s *Session) handleUIClick(px, py int) (core.Step, error) {
 	}
 
 	switch s.uiMode {
+	case uiConfigText:
+		if s.handleTextSliderAt(px, py) {
+			return s.step, nil
+		}
+		// 既読メッセージ色: 変える(354..482, 227..259) / 変えない(492..620, 227..259)
+		if py >= 220 && py <= 266 {
+			if px >= 354 && px <= 482 {
+				s.readMsgColor = true
+				s.dirty = true
+				return s.step, nil
+			}
+			if px >= 492 && px <= 620 {
+				s.readMsgColor = false
+				s.dirty = true
+				return s.step, nil
+			}
+		}
+		// 選択肢でオートプレイを解除する (830..1090, 145..175)
+		if px >= 830 && px <= 1090 && py >= 145 && py <= 175 {
+			s.ceaseAutoOnChoice = !s.ceaseAutoOnChoice
+			s.dirty = true
+			return s.step, nil
+		}
+		// スキップ: 既読のみ(834..962, 197..229) / すべて(972..1100, 197..229)
+		if py >= 192 && py <= 234 {
+			if px >= 834 && px <= 962 {
+				s.skipAll = false
+				s.dirty = true
+				return s.step, nil
+			}
+			if px >= 972 && px <= 1100 {
+				s.skipAll = true
+				s.dirty = true
+				return s.step, nil
+			}
+		}
+		// 選択肢でスキップを解除する (830..1090, 236..266)
+		if px >= 830 && px <= 1090 && py >= 236 && py <= 266 {
+			s.ceaseSkipOnChoice = !s.ceaseSkipOnChoice
+			s.dirty = true
+			return s.step, nil
+		}
 	case uiConfigSound:
 		if s.handleSoundSliderAt(px, py) {
 			return s.step, nil
@@ -1253,6 +1347,11 @@ func (s *Session) State() core.State {
 			waitMs = rem
 		}
 	}
+	// Map autoSpeed (0.0 slow .. 1.0 fast) -> AutoWait (100 .. 5).
+	autoWait := uint32(100 - int(clamp01(s.autoSpeed)*95))
+	if autoWait < 5 {
+		autoWait = 5
+	}
 	return core.State{
 		Bgm:                  s.bgmFile,
 		PC:                   pc,
@@ -1263,8 +1362,9 @@ func (s *Session) State() core.State {
 		ReplayActive:         s.inReplay,
 		HostRequest:          s.hostReq,
 		HostRequestSerial:    s.hostReqSerial,
-		SkipUnread:           true,
-		AutoWait:             50,
+		CeaseSkip:            s.ceaseSkipOnChoice,
+		SkipUnread:           s.skipAll,
+		AutoWait:             autoWait,
 		BgMovie:              s.bgMoviePath,
 	}
 }

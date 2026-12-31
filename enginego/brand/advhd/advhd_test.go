@@ -301,6 +301,24 @@ func TestEndToEndSkinToneBgMovieAndSaveLoad(t *testing.T) {
 	if err != nil || !dirty {
 		t.Fatalf("Compose in uiConfigSound failed: dirty=%v err=%v", dirty, err)
 	}
+	// Switch to TEXT tab (x=262..388, y=0..72) and verify sliders/toggles take effect live!
+	_, _ = s.Pointer(ptrTap, 320, 36)
+	if s.uiMode != uiConfigText {
+		t.Fatalf("expected uiConfigText after tapping TEXT tab, got %d", s.uiMode)
+	}
+	_, _ = s.Pointer(ptrDrag, 967, 120) // autoSpeed ~ 50%
+	_, _ = s.Pointer(ptrTap, 890, 210)  // スキップ -> 既読のみ (skipAll=false)
+	if s.State().SkipUnread {
+		t.Fatalf("expected SkipUnread=false after selecting 既読のみ")
+	}
+	_, _ = s.Pointer(ptrTap, 860, 250) // toggle ceaseSkipOnChoice -> false
+	if s.State().CeaseSkip {
+		t.Fatalf("expected CeaseSkip=false after toggling checkbox")
+	}
+	dirty, err = s.Compose(unsafe.Pointer(&buf[0]), len(buf))
+	if err != nil || !dirty {
+		t.Fatalf("Compose in uiConfigText failed: dirty=%v err=%v", dirty, err)
+	}
 }
 
 func TestWPAPWebPDecodeAndTransitionWaitMs(t *testing.T) {
