@@ -176,7 +176,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: /tmp/ffmpeg-android-arm64
-          key: ffmpeg-6.1.2-android-arm64-ndk27-v1
+          key: ffmpeg-6.1.2-android-arm64-ndk27-v2
 
       - name: Build static FFmpeg for Android arm64 (ogv/mp4 decode)
         if: steps.cache-ffmpeg.outputs.cache-hit != 'true'
@@ -212,7 +212,7 @@ jobs:
             --enable-zlib \
             --enable-protocol=file \
             --enable-demuxer=ogg,mov,matroska,avi,mpegps,mpegvideo \
-            --enable-decoder=theora,h264,mpeg4,mpeg1video,mpeg2video,vp8,vp9,vorbis,aac,mp3,pcm_s16le,pcm_f32le \
+            --enable-decoder=theora,h264,mpeg4,mpeg1video,mpeg2video,vp8,vp9,vorbis,aac,mp2,mp3,pcm_s16le,pcm_f32le \
             --enable-parser=h264,mpeg4video,mpegvideo,vp8,vp9,vorbis,aac,mpegaudio \
             --enable-swscale \
             --enable-swresample

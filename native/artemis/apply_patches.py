@@ -394,18 +394,35 @@ def patch_asb_parser(root: pathlib.Path) -> None:
 
     new_loop_body = """        const size_t lead = line.find_first_not_of(" \\t");
         std::string tline = (lead == std::string::npos) ? std::string() : line.substr(lead);
+        bool closed_multiline = false;
         if (in_multiline_tag) {
-            const std::string piece = strip_inline_slash_comment(tline);
-            if (!piece.empty() && piece[0] != ';') {
-                if (!tag_buf.empty()) tag_buf += ' ';
-                tag_buf += piece;
-                update_bracket_depth(piece, tag_in_quote, tag_depth);
+            if (!tline.empty() && (tline.front() == '[' || tline.front() == '*')) {
+                // Previous unclosed single-line tag typo (e.g. shipped `[ev ev_com_30a`
+                // missing trailing `]`): flush as tag so subsequent dialogue/labels are preserved.
+                if (tag_buf.size() >= 2 && tag_buf.front() == '[') {
+                    AsbLine recovered;
+                    ParseIetBracket(tag_buf.substr(1), &recovered);
+                    emit(std::move(recovered));
+                }
+                in_multiline_tag = false;
+                tag_in_quote = false;
+                tag_depth = 0;
+                tag_buf.clear();
+            } else {
+                const std::string piece = strip_inline_slash_comment(tline);
+                if (!piece.empty() && piece[0] != ';') {
+                    if (!tag_buf.empty()) tag_buf += ' ';
+                    tag_buf += piece;
+                    update_bracket_depth(piece, tag_in_quote, tag_depth);
+                }
+                if (tag_depth > 0) continue;
+                in_multiline_tag = false;
+                closed_multiline = true;
+                tline = std::move(tag_buf);
+                tag_buf.clear();
             }
-            if (tag_depth > 0) continue;
-            in_multiline_tag = false;
-            tline = std::move(tag_buf);
-            tag_buf.clear();
-        } else {
+        }
+        if (!closed_multiline) {
             if (in_lua) {
                 if (tline == "[/lua]") {
                     AsbLine l;
@@ -421,14 +438,28 @@ def patch_asb_parser(root: pathlib.Path) -> None:
             }
             // /* */ block comment (macro.iet comments out its deprecated macros
             // this way — including a second, dead *終端 definition).
+            // Preserve any trailing tag on the same line after `*/` (e.g. `*/[/if]`).
             if (in_block_comment) {
-                if (line.find("*/") != std::string::npos) in_block_comment = false;
-                continue;
+                const size_t end_bc = line.find("*/");
+                if (end_bc == std::string::npos) continue;
+                in_block_comment = false;
+                const std::string after = line.substr(end_bc + 2);
+                const size_t a0 = after.find_first_not_of(" \\t");
+                if (a0 == std::string::npos) continue;
+                tline = after.substr(a0);
             }
-            if (tline.rfind("/*", 0) == 0) {
-                if (tline.find("*/") == std::string::npos) in_block_comment = true;
-                continue;
+            while (tline.rfind("/*", 0) == 0) {
+                const size_t end_bc = tline.find("*/", 2);
+                if (end_bc == std::string::npos) {
+                    in_block_comment = true;
+                    tline.clear();
+                    break;
+                }
+                const std::string after = tline.substr(end_bc + 2);
+                const size_t a0 = after.find_first_not_of(" \\t");
+                tline = (a0 == std::string::npos) ? std::string() : after.substr(a0);
             }
+            if (in_block_comment) continue;
             // comment / blank (handle indented // and ; comments as well as column-0)
             if (tline.empty() || tline.rfind("//", 0) == 0 || tline[0] == ';') continue;
             if (tline.size() > 1 && tline[0] == '*') {
