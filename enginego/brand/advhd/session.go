@@ -1348,7 +1348,7 @@ func (s *Session) State() core.State {
 		}
 	}
 	// Map autoSpeed (0.0 slow .. 1.0 fast) -> AutoWait (100 .. 5).
-	autoWait := uint32(100 - int(clamp01(s.autoSpeed)*95))
+	autoWait := 100 - int(clamp01(s.autoSpeed)*95)
 	if autoWait < 5 {
 		autoWait = 5
 	}
