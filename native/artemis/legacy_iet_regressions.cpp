@@ -1,0 +1,310 @@
+// legacy_iet_regressions.cpp — verifies KizunaEngine's 9 artemis-compat engine fixes
+// for legacy iMel plain-text .iet/.txt titles using 100% synthetic fixtures.
+#include "core/engine_context.h"
+#include "log/logger.h"
+#include "pack/sha1.h"
+#include "render/compositor.h"
+#include "script/asb_parser.h"
+#include "script/iet_parser.h"
+#include "script/lua_engine.h"
+#include "script/preprocess.h"
+
+#include <chrono>
+#include <filesystem>
+#include <fstream>
+#include <iostream>
+#include <string>
+#include <vector>
+
+namespace fs = std::filesystem;
+
+namespace {
+
+int failures = 0;
+
+void Check(bool ok, const char *what) {
+    if (!ok) {
+        ++failures;
+        std::cerr << "FAIL: " << what << "\n";
+    }
+}
+
+void Put32(std::vector<uint8_t> &out, uint32_t v) {
+    out.push_back(v & 0xFF);
+    out.push_back((v >> 8) & 0xFF);
+    out.push_back((v >> 16) & 0xFF);
+    out.push_back((v >> 24) & 0xFF);
+}
+
+struct FileSpec {
+    std::string name;
+    std::string data;
+};
+
+std::vector<uint8_t> BuildPack(const std::vector<FileSpec> &files) {
+    std::vector<uint8_t> records;
+    for (const auto &f : files) {
+        Put32(records, static_cast<uint32_t>(f.name.size()));
+        records.insert(records.end(), f.name.begin(), f.name.end());
+        Put32(records, 0);
+        Put32(records, 0);
+        Put32(records, static_cast<uint32_t>(f.data.size()));
+    }
+    const uint32_t index_size = static_cast<uint32_t>(records.size()) + 4;
+    const uint32_t data_start = 7 + index_size;
+    std::vector<uint8_t> data;
+    size_t record_pos = 0;
+    for (const auto &f : files) {
+        const uint32_t off = data_start + static_cast<uint32_t>(data.size());
+        const size_t field = record_pos + 4 + f.name.size() + 4;
+        records[field + 0] = off & 0xFF;
+        records[field + 1] = (off >> 8) & 0xFF;
+        records[field + 2] = (off >> 16) & 0xFF;
+        records[field + 3] = (off >> 24) & 0xFF;
+        data.insert(data.end(), f.data.begin(), f.data.end());
+        record_pos += 4 + f.name.size() + 12;
+    }
+    std::vector<uint8_t> hashed;
+    Put32(hashed, static_cast<uint32_t>(files.size()));
+    hashed.insert(hashed.end(), records.begin(), records.end());
+    std::vector<uint8_t> key(20);
+    artc::Sha1(hashed.data(), hashed.size(), key.data());
+    size_t offset = 0;
+    for (const auto &f : files) {
+        for (size_t i = 0; i < f.data.size(); ++i)
+            data[offset + i] ^= key[i % key.size()];
+        offset += f.data.size();
+    }
+    std::vector<uint8_t> out;
+    out.push_back('p');
+    out.push_back('f');
+    out.push_back('8');
+    Put32(out, index_size);
+    Put32(out, static_cast<uint32_t>(files.size()));
+    out.insert(out.end(), records.begin(), records.end());
+    out.insert(out.end(), data.begin(), data.end());
+    return out;
+}
+
+} // namespace
+
+int main() {
+    // 1) ParseIetInstruction tolerates whitespace after '=' (e.g. x= -400)
+    {
+        std::string tag;
+        std::vector<std::pair<std::string, std::string>> attrs;
+        artc::ParseIetInstruction("ev ev01 x= -400 y=-100", tag, attrs);
+        std::string xv, yv;
+        for (const auto &kv : attrs) {
+            if (kv.first == "x") xv = kv.second;
+            if (kv.first == "y") yv = kv.second;
+        }
+        Check(tag == "ev" && xv == "-400" && yv == "-100",
+              "ParseIetInstruction parses whitespace after '='");
+    }
+
+    // 2) ParseIetScript trims indented comments, ; comments, indented [lua]/[/lua],
+    //    indented [tag], and splits inline tags on plain-text scenario lines.
+    {
+        const std::string raw =
+            "\t// indented slash comment\n"
+            "\t; indented semicolon comment\n"
+            "; leading semicolon comment\n"
+            "\t[lua]\n"
+            "\tfunction helper_ok() return 42 end\n"
+            "\t[/lua]\n"
+            "[if estimate=\"$t.flag == 1\"]\n"
+            "\t[var name=\"t.taken\" data=\"1\"]\n"
+            "[/if]\n"
+            "Hello [ruby text=\"hi\"]world[/ruby]![eol]\n";
+        artc::AsbScript script;
+        Check(artc::ParseIetScript(raw, &script), "ParseIetScript parses indented/inline fixture");
+        bool saw_lua = false, saw_comment_text = false, saw_var = false;
+        std::vector<std::string> cmds;
+        for (const auto &ln : script.lines) {
+            cmds.push_back(ln.command);
+            if (ln.command == "\x02LUA") saw_lua = true;
+            if (ln.command == "var") saw_var = true;
+            if (ln.command == "\x01TEXT") {
+                for (const auto &kv : ln.attrs) {
+                    if (kv.first == "text" &&
+                        (kv.second.find("comment") != std::string::npos))
+                        saw_comment_text = true;
+                }
+            }
+        }
+        Check(saw_lua, "indented [lua]/[/lua] closes cleanly");
+        Check(saw_var, "indented [var] inside [if] parses as tag, not TEXT");
+        Check(!saw_comment_text, "indented // and ; comments never leak as TEXT");
+        // Expect inline sequence: \x01TEXT("Hello "), ruby, \x01TEXT("world"), /ruby, \x01TEXT("!"), eol
+        bool found_eol = false, found_ruby = false;
+        for (const auto &c : cmds) {
+            if (c == "eol") found_eol = true;
+            if (c == "ruby") found_ruby = true;
+        }
+        Check(found_ruby && found_eol, "inline [ruby] and trailing [eol] split off plain-text line");
+    }
+
+    // 3) Full BootFramework + macroadd + g.system_init=="0" + dynamic calllua +
+    //    FilterTag $var + 16-bit random + get_layer_info + standalone rollover + font stack
+    const auto dir = fs::temp_directory_path() /
+                     ("artc_legacy_iet_" +
+                      std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    fs::create_directories(dir);
+    const std::string pack_path = (dir / "root.pfs").string();
+
+    const std::string first_iet = R"([lua]
+function initLua(e)
+    assert(e:var("g.system_init") == "0", "g.system_init must default to '0'")
+    e:tag{"var", name="g.system_init", data="1"}
+    -- 16-bit random check
+    for i = 1, 64 do
+        local r = e:random()
+        assert(r >= 0 and r <= 32767, "e:random() must be 16-bit 0..32767")
+    end
+    -- Missing layer get_layer_info returns "0" on first query
+    e:tag{"var", name="t.missing_ly", system="get_layer_info", id="nonexistent.1"}
+    assert(tonumber(e:var("t.missing_ly.width")) == 0, "missing layer width must be numeric 0")
+
+    -- Tag filter $var expansion + \x01TEXT -> print dispatch
+    printed_lines = {}
+    eol_count = 0
+    bgm_seen = ""
+    tags = {
+        bgm = function(e, p) bgm_seen = p.file; return 1 end,
+        print = function(e, p) printed_lines[#printed_lines + 1] = p.data; return 1 end,
+        eol = function(e, p) eol_count = eol_count + 1; return 1 end,
+    }
+    e:setTagFilter(tags)
+
+    -- Register macros from macro.iet
+    e:tag{"macroadd", file="system/macro.iet"}
+end
+function dyn_cb(e, p)
+    dyn_called = true
+end
+function on_over(e, p)
+    touch_cursor = p.com
+end
+function on_click(e, p)
+    clicked_cursor = touch_cursor
+end
+[/lua]
+[calllua function="initLua"]
+[call file="system/msg.iet"]
+[if estimate="$g.reset == 0"]
+	[jump file="system/logo.iet"]
+[elseif estimate="$g.reset == 1"]
+	[var name="t.wrong_branch" data="1"]
+[/if]
+[stop]
+)";
+
+    const std::string macro_iet =
+        "*my_macro\n"
+        "[var name=\"t.macro_ran\" data=\"1\"]\n"
+        "[return]\n"
+        "*last\n"
+        "[return]\n";
+
+    const std::string msg_iet =
+        "[var name=\"t.msg_ran\" data=\"1\"]\n"
+        "[return]\n";
+
+    const std::string logo_iet =
+        "[var name=\"t.tmp.bgm\" data=\"bgm17\"]\n"
+        "[bgm file=\"$t.tmp.bgm\"]\n"
+        "[var name=\"t.dyn\" data=\"dyn_cb\"]\n"
+        "[calllua function=\"$t.dyn\"]\n"
+        "[my_macro]\n"
+        "First line[eol]\n"
+        "[stop]\n";
+
+    {
+        const auto bytes = BuildPack({
+            {"system.ini", "[ANDROID]\nWIDTH=1280\nHEIGHT=720\n"},
+            {"system/first.iet", first_iet},
+            {"system/macro.iet", macro_iet},
+            {"system/msg.iet", msg_iet},
+            {"system/logo.iet", logo_iet},
+        });
+        std::ofstream out(pack_path, std::ios::binary | std::ios::trunc);
+        out.write(reinterpret_cast<const char *>(bytes.data()),
+                  static_cast<std::streamsize>(bytes.size()));
+    }
+
+    artc::EngineContext ctx;
+    Check(ctx.Open(pack_path, "android") && ctx.Start(false), "open & start synthetic legacy pack");
+    Check(ctx.BootFramework(true), "BootFramework runs first.iet via AsbRunner");
+    Check(ctx.runner().CurrentFile() == "system/logo.iet",
+          "BootFramework jumped to system/logo.iet via [if estimate='$g.reset == 0']");
+
+    // Step logo.iet to [stop]
+    for (int i = 0; i < 64 && ctx.runner().Loaded() && !ctx.runner().Halted(); ++i) {
+        ctx.runner().ExecuteLine(ctx.lua());
+    }
+
+    Check(ctx.lua().DoString(R"(
+        assert(e:var("t.msg_ran") == "1", "msg.iet ran during boot")
+        assert(e:var("t.wrong_branch") == "", "elseif branch in first.iet was NOT taken")
+        assert(bgm_seen == "bgm17", "FilterTag resolved $t.tmp.bgm -> bgm17")
+        assert(dyn_called == true, "calllua resolved $t.dyn -> dyn_cb")
+        assert(e:var("t.macro_ran") == "1", "macroadd registered *my_macro")
+        assert(#printed_lines == 1 and printed_lines[1] == "First line", "plain text dispatched print")
+        assert(eol_count == 1, "inline [eol] dispatched after print")
+    )", "verify legacy boot/text/macro/filter"),
+          "all legacy boot/text/macro/filter assertions passed");
+
+    // 4) Standalone rollover event fires before click on touch
+    Check(ctx.lua().DoString(R"(
+        e:tag{"lyc", id="500.1.0", width=100, height=50, color="FFFFFFFF"}
+        e:tag{"lyprop", id="500.1.0", left=10, top=10}
+        e:tag{"lyevent", id="500.1.0", type="click", mode="init", handler="calllua", ["function"]="on_click", lua="on_click", com="btn_page2"}
+        e:tag{"lyevent", id="500.1.0", type="rollover", mode="init", handler="calllua", ["function"]="on_over", com="btn_page2"}
+    )", "register standalone rollover+click"),
+          "registered standalone rollover+click button");
+    for (auto &l : const_cast<std::vector<artc::Layer> &>(ctx.compositor().Layers())) {
+        if (l.id == "500.1.0") {
+            l.texture = 1;
+            if (l.w <= 0) l.w = 100;
+            if (l.h <= 0) l.h = 50;
+        }
+    }
+    ctx.lua().ClickAt(50.f, 30.f);
+    ctx.lua().RunEnterFrame();
+    Check(ctx.lua().DoString(R"(
+        assert(touch_cursor == "btn_page2", "standalone rollover fired on touch click")
+        assert(clicked_cursor == "btn_page2", "click handler observed cursor set by rollover")
+    )", "verify touch rollover"),
+          "standalone rollover fires before click on touch");
+
+    // 5) Font stack: [font size=32 color=...] ... [/font] preserves base layer geometry
+    {
+        std::vector<std::string> print_logs;
+        artc::SetLogSink([&](int, const std::string &m) {
+            if (m.find("print: layer=adv ") != std::string::npos) print_logs.push_back(m);
+        });
+        Check(ctx.lua().DoString(R"(
+            e:setTagFilter(nil)
+            e:tag{"fontdefault", left=590, top=310, width=1180, height=620, size=24}
+            e:tag{"chgmsg", id="adv", layered="0"}
+            e:tag{"fontinit"}
+            e:tag{"font", left=294, top=568, width=760, height=152, size=30}
+            e:tag{"font", size=32, color="FFCC00"}
+            e:tag{"print", data="A"}
+            e:tag{"/font"}
+            e:tag{"print", data="B"}
+            e:tag{"/chgmsg"}
+        )", "font stack push/pop"),
+              "font stack push/pop executes without error");
+        artc::SetLogSink(nullptr);
+        Check(print_logs.size() == 2 &&
+                  print_logs[0].find("wrap=760(rect) size=32") != std::string::npos &&
+                  print_logs[1].find("wrap=760(rect) size=30") != std::string::npos,
+              "nested [font] inherits width=760 and [/font] restores width=760 size=30");
+    }
+
+    ctx.Shutdown();
+    fs::remove_all(dir);
+    return failures ? 1 : 0;
+}
