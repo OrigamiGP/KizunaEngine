@@ -200,10 +200,6 @@ func (s *Session) stepVM(budget int) (core.Step, error) {
 	}
 	for steps := 0; steps < budget; steps++ {
 		if len(s.stack) == 0 {
-			if s.inReplay {
-				s.openUI(uiGalleryReplay, true)
-				return s.step, nil
-			}
 			s.returnToTitle()
 			return s.step, nil
 		}
@@ -730,7 +726,7 @@ func (s *Session) execInstr(in ws2Instr) (bool, error) {
 
 	// ---- Title & System Functions ----
 	case 0x1A: // OpenTitle
-		s.enterTitle()
+		s.returnToTitle()
 		return true, nil
 
 	case 0x1B: // System menu

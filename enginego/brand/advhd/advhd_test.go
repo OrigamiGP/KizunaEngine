@@ -350,4 +350,13 @@ func TestWPAPWebPDecodeAndTransitionWaitMs(t *testing.T) {
 	if got := s.State().WaitMs; got < 350 || got > 450 {
 		t.Fatalf("State().WaitMs during transition = %d, want ~400", got)
 	}
+
+	// Verify finishing a replay (0x07 MAINMENU / EVRET) returns to uiGalleryReplay preserving galleryPage.
+	s.inReplay = true
+	s.galleryPage = 4
+	s.returnToTitle()
+	if s.uiMode != uiGalleryReplay || s.inTitle || s.galleryPage != 4 || s.inReplay {
+		t.Fatalf("replay return state wrong: uiMode=%d inTitle=%v page=%d inReplay=%v",
+			s.uiMode, s.inTitle, s.galleryPage, s.inReplay)
+	}
 }

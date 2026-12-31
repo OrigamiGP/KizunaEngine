@@ -258,7 +258,34 @@ func (s *Session) enterTitle() {
 	s.playBGM("kizuna01.ogg")
 }
 
+func (s *Session) returnToReplayGallery() {
+	savedPage := s.galleryPage
+	s.stopAudioAll()
+	s.clearAnimations()
+	s.clearLayers()
+	s.stack = nil
+	s.choices = nil
+	s.inTitle = false
+	s.titleSubmenu = true
+	s.inReplay = false
+	s.msgVisible = false
+	s.hideMsgBox = false
+	s.frontValid = false
+	s.captured = false
+	s.uiReturnToTitle = true
+	s.uiMode = uiGalleryReplay
+	s.uiHover = -1
+	s.galleryPage = savedPage
+	s.step = core.StepAwaitInput
+	s.dirty = true
+	s.playBGM("kizuna01.ogg")
+}
+
 func (s *Session) returnToTitle() {
+	if s.inReplay {
+		s.returnToReplayGallery()
+		return
+	}
 	s.enterTitle()
 }
 
@@ -973,6 +1000,9 @@ func (s *Session) applyAudioVolumes() {
 }
 
 func (s *Session) playBGM(name string) {
+	if s.assets == nil {
+		return
+	}
 	p, err := s.assets.materializeAudio(name)
 	if err != nil {
 		return
@@ -1000,6 +1030,9 @@ func (s *Session) stopBGM(slot string) {
 }
 
 func (s *Session) playVoice(name string) {
+	if s.assets == nil {
+		return
+	}
 	p, err := s.assets.materializeAudio(name)
 	if err != nil {
 		return
@@ -1024,6 +1057,9 @@ func (s *Session) stopVoice() {
 }
 
 func (s *Session) playSE(slot, name string, loop bool) {
+	if s.assets == nil {
+		return
+	}
 	p, err := s.assets.materializeAudio(name)
 	if err != nil {
 		return
