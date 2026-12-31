@@ -181,6 +181,7 @@ jobs:
             -DANDROID_STL=c++_static \
             -DANDROID_ARM_NEON=TRUE \
             -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_POLICY_VERSION_MINIMUM=3.5 \
             -DCMAKE_SHARED_LINKER_FLAGS="-Wl,-z,max-page-size=16384" \
             -Wno-dev
           cmake --build /tmp/onsyuri-android-arm64 -j"$(nproc)"
@@ -309,6 +310,7 @@ jobs:
             -DANDROID_PLATFORM=android-21 \
             -DANDROID_STL=c++_static \
             -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_POLICY_VERSION_MINIMUM=3.5 \
             -DCMAKE_SHARED_LINKER_FLAGS="-Wl,-z,max-page-size=16384" \
             -DARTC_BUILD_JNI=ON \
             -DARTC_BUILD_CLI=OFF \
@@ -362,6 +364,7 @@ jobs:
             -DANDROID_STL=c++_static \
             -DANDROID_ARM_NEON=TRUE \
             -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_POLICY_VERSION_MINIMUM=3.5 \
             -DCMAKE_SHARED_LINKER_FLAGS="-Wl,-z,max-page-size=16384" \
             -Wno-dev
           cmake --build /tmp/onsyuri-apk-build -j"$(nproc)"
