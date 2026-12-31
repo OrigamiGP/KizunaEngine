@@ -440,13 +440,16 @@ def patch_asb_parser(root: pathlib.Path) -> None:
                 continue;
             }
             if (tline == "[lua]") { in_lua = true; lua_code.clear(); continue; }
-            // Start of a multi-line bracket tag (e.g. [font\\n  face = "..."\\n])
+            if (tline == "@") { AsbLine l; l.command = "@"; emit(std::move(l)); continue; }
+            // Start of a multi-line bracket tag (e.g. [font\\n  face = "..."\\n]).
+            // Never enter multi-line mode when the line ends with ']' or has an
+            // unclosed quote typo (e.g. shipped `[var name="t.menu data="0"]`).
             if (tline.front() == '[') {
                 const std::string first_piece = strip_inline_slash_comment(tline);
                 bool iq = false;
                 size_t d = 0;
                 update_bracket_depth(first_piece, iq, d);
-                if (d > 0) {
+                if (d > 0 && !iq && !first_piece.empty() && first_piece.back() != ']') {
                     in_multiline_tag = true;
                     tag_in_quote = iq;
                     tag_depth = d;
@@ -489,6 +492,18 @@ def patch_asb_parser(root: pathlib.Path) -> None:
                     emit(std::move(l));
                 }
                 continue;
+            }
+            // Fallback for a single-line tag with an unbalanced quote typo
+            // (e.g. `[var name="t.menu data="0"]`): parse as a tag instead of
+            // leaking it as scenario TEXT.
+            if (!balanced) {
+                const std::string stripped = strip_inline_slash_comment(tline);
+                if (stripped.size() >= 3 && stripped.back() == ']') {
+                    AsbLine l;
+                    ParseIetBracket(stripped.substr(1, stripped.size() - 2), &l);
+                    emit(std::move(l));
+                    continue;
+                }
             }
         }
         // Scenario text line: split inline [tag ...] groups (e.g. [ruby], [行末])

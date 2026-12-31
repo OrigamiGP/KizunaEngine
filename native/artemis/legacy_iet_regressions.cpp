@@ -134,6 +134,24 @@ int main() {
         Check(saw_font && !saw_text && fface == "image/font/KizunaVN.ttf" &&
                   fleft == "352" && fwidth == "320" && fsize == "20",
               "multi-line [font] parses attrs cleanly with zero TEXT leakage");
+
+        // 1c) Malformed quote on a single-line tag (e.g. [var name="t.menu data="0"])
+        //     must never enter multi-line mode and swallow subsequent labels like *last.
+        const std::string broken_quote =
+            "[var name=\"t.menu data=\"0\"]\n"
+            "[return]\n"
+            "*last\n"
+            "[return]\n";
+        artc::AsbScript bq_script;
+        Check(artc::ParseIetScript(broken_quote, &bq_script),
+              "ParseIetScript survives broken quote in single-line tag");
+        bool saw_last_label = false, bq_text = false;
+        for (const auto &kv : bq_script.labels)
+            if (kv.first == "last") saw_last_label = true;
+        for (const auto &ln : bq_script.lines)
+            if (ln.command == "\x01TEXT") bq_text = true;
+        Check(saw_last_label && !bq_text,
+              "broken-quote single-line tag preserves *last label and leaks zero TEXT");
     }
 
     // 2) ParseIetScript trims indented comments, ; comments, indented [lua]/[/lua],
