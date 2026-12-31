@@ -12,7 +12,7 @@ import (
 )
 
 const (
-	maxSaveSlots   = 40
+	maxSaveSlots   = 100
 	globalFlagBase = 1000
 )
 
@@ -282,9 +282,9 @@ func (s *Session) Load(slot uint32) (core.Step, error) {
 	s.choices = nil
 	s.choiceHover = -1
 	s.inTitle = false
+	s.titleSubmenu = false
 	s.inReplay = false
-	s.galleryMode = galleryNone
-	s.saveOverlay = saveOverlayNone
+	s.uiMode = uiNone
 	s.hideMsgBox = false
 	s.bgMovieName = ""
 	s.bgMoviePath = ""

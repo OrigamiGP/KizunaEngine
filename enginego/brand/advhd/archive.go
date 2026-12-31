@@ -478,7 +478,7 @@ func isImageOpaque(img *image.RGBA) bool {
 	return true
 }
 
-// isGreenMask checks if a UI PNA layer is a pure #00FF00 collision mask layer.
+// isGreenMask checks if a UI PNA layer is a pure #00FF00 button hitbox mask layer.
 func isGreenMask(img *image.RGBA) bool {
 	pix := img.Pix
 	if len(pix) < 4 {
@@ -493,12 +493,39 @@ func isGreenMask(img *image.RGBA) bool {
 	for i := 0; i+3 < len(pix); i += step * 4 {
 		if pix[i+3] > 200 {
 			checked++
-			if pix[i] < 10 && pix[i+1] > 245 && pix[i+2] < 10 {
+			if pix[i] < 15 && pix[i+1] > 240 && pix[i+2] < 15 {
 				green++
 			}
 		}
 	}
-	return checked > 0 && green*100/checked >= 90
+	return checked > 0 && green*100/checked >= 85
+}
+
+// isRedMask checks if a UI PNA layer is a pure #FF0000 slider hitbox mask layer.
+func isRedMask(img *image.RGBA) bool {
+	pix := img.Pix
+	if len(pix) < 4 {
+		return false
+	}
+	checked := 0
+	red := 0
+	step := len(pix) / 4 / 64
+	if step < 1 {
+		step = 1
+	}
+	for i := 0; i+3 < len(pix); i += step * 4 {
+		if pix[i+3] > 200 {
+			checked++
+			if pix[i] > 240 && pix[i+1] < 15 && pix[i+2] < 15 {
+				red++
+			}
+		}
+	}
+	return checked > 0 && red*100/checked >= 85
+}
+
+func isHitboxMask(img *image.RGBA) bool {
+	return isGreenMask(img) || isRedMask(img)
 }
 
 func decodeAdvString(b []byte) string {

@@ -503,7 +503,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
         }
         switch (request) {
           case 'settings':
-            context.push('/settings');
+            context.push('/game-settings');
           case 'exit':
             _exit();
           case 'auto':

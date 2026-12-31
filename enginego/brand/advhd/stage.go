@@ -20,6 +20,18 @@ const (
 	screenHeight = 720
 )
 
+const (
+	uiNone          = 0
+	uiGalleryCG     = 1
+	uiGalleryCGView = 2
+	uiGalleryReplay = 3
+	uiGalleryBGM    = 4
+	uiConfigSystem  = 5
+	uiConfigSound   = 6
+	uiSave          = 7
+	uiLoad          = 8
+)
+
 // ComposeWritesBGRA declares that Compose writes RGBA8888 directly for Flutter,
 // preventing capi.go from swapping R and B channels (which would turn skin tones blue).
 func (s *Session) ComposeWritesBGRA() bool { return true }
@@ -148,15 +160,15 @@ func (s *Session) advanceAnimations() {
 				dt := t - ch.lastT
 				ch.lastT = t
 				switch ch.prop {
-				case 0: // RGBA / alpha
+				case 0:
 					for k := 0; k < 4; k++ {
 						L.RGBA[k] = clamp01(L.RGBA[k] + ch.delta[k]*dt)
 					}
 					L.Alpha = L.RGBA[3]
-				case 1: // Position delta
+				case 1:
 					L.X += ch.delta[0] * dt
 					L.Y += ch.delta[1] * dt
-				case 2: // Scale delta
+				case 2:
 					L.SX += ch.delta[0] * dt
 					L.SY += ch.delta[1] * dt
 				}
@@ -272,7 +284,6 @@ func (s *Session) renderSceneOnly(dst *image.RGBA) {
 				continue
 			}
 			frames := resolveLayerFrames(L, pa)
-			// Draw back-to-front: higher PNA index is backmost, index 0 is frontmost.
 			sort.Slice(frames, func(i, j int) bool { return frames[i] > frames[j] })
 			for _, fidx := range frames {
 				ci, meta, ok := pa.decodeLayer(int(fidx))
@@ -311,7 +322,6 @@ func (s *Session) renderSceneOnly(dst *image.RGBA) {
 
 func resolveLayerFrames(L *layerState, pa *pnaAsset) []uint16 {
 	if len(L.Frames) == 0 {
-		// Default: draw all non-empty non-mask layers.
 		out := make([]uint16, 0, len(pa.Layers))
 		for _, m := range pa.Layers {
 			if m.DataLen > 0 && m.Kind == 0 {
@@ -369,27 +379,39 @@ func (s *Session) Compose(dst unsafe.Pointer, n int) (bool, error) {
 	}
 	s.textRuns = s.textRuns[:0]
 
-	switch {
-	case s.galleryMode != galleryNone:
-		s.renderGalleryOverlay(s.frame)
-	case s.saveOverlay != saveOverlayNone:
-		s.renderSaveOverlay(s.frame)
-	case s.inTitle:
-		s.renderTitleScreen(s.frame)
+	switch s.uiMode {
+	case uiGalleryCG:
+		s.renderGalleryCG(s.frame)
+	case uiGalleryCGView:
+		s.renderGalleryCGView(s.frame)
+	case uiGalleryReplay:
+		s.renderGalleryReplay(s.frame)
+	case uiGalleryBGM:
+		s.renderGalleryBGM(s.frame)
+	case uiConfigSystem:
+		s.renderConfigSystem(s.frame)
+	case uiConfigSound:
+		s.renderConfigSound(s.frame)
+	case uiSave, uiLoad:
+		s.renderConfigSaveLoad(s.frame)
 	default:
-		if s.transActive && s.prevScene != nil {
-			if s.sceneBuf == nil {
-				s.sceneBuf = image.NewRGBA(image.Rect(0, 0, screenWidth, screenHeight))
-			}
-			s.renderSceneOnly(s.sceneBuf)
-			blendFrames(s.frame, s.prevScene, s.sceneBuf, s.transProg)
+		if s.inTitle {
+			s.renderTitleScreen(s.frame)
 		} else {
-			s.renderSceneOnly(s.frame)
-		}
-		if s.step == core.StepAwaitChoice && len(s.choices) > 0 {
-			s.renderChoices(s.frame)
-		} else if s.msgVisible && !s.hideMsgBox && s.showMessageFrame {
-			s.renderDialogueBox(s.frame)
+			if s.transActive && s.prevScene != nil {
+				if s.sceneBuf == nil {
+					s.sceneBuf = image.NewRGBA(image.Rect(0, 0, screenWidth, screenHeight))
+				}
+				s.renderSceneOnly(s.sceneBuf)
+				blendFrames(s.frame, s.prevScene, s.sceneBuf, s.transProg)
+			} else {
+				s.renderSceneOnly(s.frame)
+			}
+			if s.step == core.StepAwaitChoice && len(s.choices) > 0 {
+				s.renderChoices(s.frame)
+			} else if s.msgVisible && !s.hideMsgBox && s.showMessageFrame {
+				s.renderDialogueBox(s.frame)
+			}
 		}
 	}
 
@@ -399,7 +421,24 @@ func (s *Session) Compose(dst unsafe.Pointer, n int) (bool, error) {
 	return true, nil
 }
 
-// --- Native UI Renderers (1:1 Original PNA Atlases, Skipping Green #00FF00 Hitbox Masks) ---
+// --- PNA Drawing Helper (Auto-Skips #00FF00 & #FF0000 Hitbox Masks) ---
+
+func drawPNALayer(dst *image.RGBA, pa *pnaAsset, idx int, ox, oy int) {
+	if pa == nil {
+		return
+	}
+	ci, meta, ok := pa.decodeLayer(idx)
+	if !ok || ci == nil || isHitboxMask(ci.img) {
+		return
+	}
+	a := uint8(math.Round(meta.Opacity * 255.0))
+	if a == 0 {
+		return
+	}
+	blitRGBA(dst, ci.img, ci.opaque, ox+int(meta.X), oy+int(meta.Y), a)
+}
+
+// --- 1:1 Title Screen (Main 6 Buttons + In-Place 5-Button Gallery Submenu) ---
 
 type titleBtnSpec struct {
 	key        string
@@ -411,21 +450,37 @@ type titleBtnSpec struct {
 }
 
 var mainTitleButtons = []titleBtnSpec{
-	{key: "start", label: "开始游戏", x: 272, y: 655, w: 126, h: 65, hoverBar: 49, hoverIcon: 50, normalIcon: 51},
-	{key: "load", label: "读取进度", x: 398, y: 655, w: 126, h: 65, hoverBar: 55, hoverIcon: 56, normalIcon: 57},
-	{key: "continue", label: "继续游戏", x: 524, y: 655, w: 126, h: 65, hoverBar: 61, hoverIcon: 62, normalIcon: 63},
-	{key: "config", label: "环境设定", x: 650, y: 655, w: 126, h: 65, hoverBar: 67, hoverIcon: 68, normalIcon: 69},
-	{key: "museum", label: "鉴赏模式", x: 776, y: 655, w: 126, h: 65, hoverBar: 73, hoverIcon: 74, normalIcon: 75},
-	{key: "quit", label: "结束游戏", x: 902, y: 655, w: 126, h: 65, hoverBar: 79, hoverIcon: 80, normalIcon: 81},
+	{key: "start", label: "START", x: 272, y: 655, w: 126, h: 65, hoverBar: 49, hoverIcon: 50, normalIcon: 51},
+	{key: "load", label: "LOAD", x: 398, y: 655, w: 126, h: 65, hoverBar: 55, hoverIcon: 56, normalIcon: 57},
+	{key: "continue", label: "CONTINUE", x: 524, y: 655, w: 126, h: 65, hoverBar: 61, hoverIcon: 62, normalIcon: 63},
+	{key: "config", label: "CONFIG", x: 650, y: 655, w: 126, h: 65, hoverBar: 67, hoverIcon: 68, normalIcon: 69},
+	{key: "museum", label: "GALLERY", x: 776, y: 655, w: 126, h: 65, hoverBar: 73, hoverIcon: 74, normalIcon: 75},
+	{key: "quit", label: "QUIT", x: 902, y: 655, w: 126, h: 65, hoverBar: 79, hoverIcon: 80, normalIcon: 81},
+}
+
+// Original 5-button Gallery submenu inside SYS_Title.pna (layers 16..42).
+var gallerySubTitleButtons = []titleBtnSpec{
+	{key: "gallery_cg", label: "GRAPHIC", x: 398, y: 655, w: 126, h: 65, hoverBar: 16, hoverIcon: 17, normalIcon: 18},
+	{key: "gallery_replay", label: "SCENE", x: 524, y: 655, w: 126, h: 65, hoverBar: 22, hoverIcon: 23, normalIcon: 24},
+	{key: "gallery_bgm", label: "MUSIC", x: 650, y: 655, w: 126, h: 65, hoverBar: 28, hoverIcon: 29, normalIcon: 30},
+	{key: "gallery_nms", label: "NMS", x: 776, y: 655, w: 126, h: 65, hoverBar: 34, hoverIcon: 35, normalIcon: 36},
+	{key: "gallery_back", label: "BACK", x: 902, y: 655, w: 126, h: 65, hoverBar: 40, hoverIcon: 41, normalIcon: 42},
+}
+
+func (s *Session) activeTitleButtons() []titleBtnSpec {
+	if s.titleSubmenu {
+		return gallerySubTitleButtons
+	}
+	return mainTitleButtons
 }
 
 func (s *Session) renderTitleScreen(dst *image.RGBA) {
 	fillRGBA(dst, color.RGBA{0, 0, 0, 255})
+	btns := s.activeTitleButtons()
 	pa, err := s.assets.loadPNA("SYS_Title.pna")
 	if err != nil || pa == nil {
-		// Fallback text title if SYS_Title.pna unavailable (e.g. synthetic test).
 		s.addCenteredText("虜ノ絆", 640, 260, 48, 0xFFFFFFFF, 0xEB000000, 2, true)
-		for i, b := range mainTitleButtons {
+		for i, b := range btns {
 			col := uint32(0xFFE0E0E0)
 			if i == s.titleHover {
 				col = 0xFFFFE082
@@ -435,38 +490,28 @@ func (s *Session) renderTitleScreen(dst *image.RGBA) {
 		return
 	}
 
-	drawIdx := func(idx int) {
-		ci, meta, ok := pa.decodeLayer(idx)
-		if !ok || ci == nil || isGreenMask(ci.img) {
-			return
-		}
-		a := uint8(math.Round(meta.Opacity * 255.0))
-		if a == 0 {
-			return
-		}
-		blitRGBA(dst, ci.img, ci.opaque, int(meta.X), int(meta.Y), a)
-	}
+	drawPNALayer(dst, pa, 85, 0, 0) // BG illustration
+	drawPNALayer(dst, pa, 5, 0, 0)  // Game logo
+	drawPNALayer(dst, pa, 1, 0, 0)  // Brand
+	drawPNALayer(dst, pa, 2, 0, 0)  // Copyright
 
-	// Background (85), Logo (5), Brand & Copyright (1, 2).
-	drawIdx(85)
-	drawIdx(5)
-	drawIdx(1)
-	drawIdx(2)
-
-	// Draw subtle dark bottom bar under buttons (49..79 hover bar if hovered, else translucent bar).
-	if s.titleHover >= 0 && s.titleHover < len(mainTitleButtons) {
-		drawIdx(mainTitleButtons[s.titleHover].hoverBar)
+	if s.titleHover >= 0 && s.titleHover < len(btns) {
+		drawPNALayer(dst, pa, btns[s.titleHover].hoverBar, 0, 0)
+	} else if s.titleSubmenu {
+		fillRectBlend(dst, 398, 655, 630, 65, color.RGBA{12, 10, 14, 175})
 	} else {
 		fillRectBlend(dst, 272, 655, 756, 65, color.RGBA{12, 10, 14, 175})
 	}
-	for i, b := range mainTitleButtons {
+	for i, b := range btns {
 		if i == s.titleHover {
-			drawIdx(b.hoverIcon)
+			drawPNALayer(dst, pa, b.hoverIcon, 0, 0)
 		} else {
-			drawIdx(b.normalIcon)
+			drawPNALayer(dst, pa, b.normalIcon, 0, 0)
 		}
 	}
 }
+
+// --- 1:1 Dialogue Box & Choices ---
 
 type dlgToolBtn struct {
 	action string
@@ -476,7 +521,6 @@ type dlgToolBtn struct {
 	hover  int
 }
 
-// Bottom toolbar icons in Sys_Msw.pna (anchored at y = 560 + 130 = 690).
 var dialogueToolbar = []dlgToolBtn{
 	{action: "qsave", x: 822, y: 690, w: 26, h: 26, norm: 34, hover: 33},
 	{action: "qload", x: 858, y: 690, w: 26, h: 26, norm: 39, hover: 38},
@@ -487,7 +531,7 @@ var dialogueToolbar = []dlgToolBtn{
 	{action: "backlog", x: 1051, y: 690, w: 26, h: 26, norm: 69, hover: 68},
 	{action: "voice", x: 1087, y: 690, w: 26, h: 26, norm: 74, hover: 73},
 	{action: "hide", x: 1123, y: 690, w: 26, h: 26, norm: 79, hover: 78},
-	{action: "settings", x: 1159, y: 690, w: 26, h: 26, norm: 84, hover: 83},
+	{action: "config", x: 1159, y: 690, w: 26, h: 26, norm: 84, hover: 83},
 	{action: "title", x: 1231, y: 690, w: 26, h: 26, norm: 94, hover: 93},
 }
 
@@ -495,37 +539,25 @@ func (s *Session) renderDialogueBox(dst *image.RGBA) {
 	const mswY = 560
 	pa, err := s.assets.loadPNA("Sys_Msw.pna")
 	if err == nil && pa != nil {
-		drawMsw := func(idx int) {
-			ci, meta, ok := pa.decodeLayer(idx)
-			if !ok || ci == nil || isGreenMask(ci.img) {
-				return
-			}
-			a := uint8(math.Round(meta.Opacity * 255.0))
-			if a == 0 {
-				return
-			}
-			blitRGBA(dst, ci.img, ci.opaque, int(meta.X), mswY+int(meta.Y), a)
-		}
-		drawMsw(99)
-		drawMsw(97)
+		drawPNALayer(dst, pa, 99, 0, mswY)
+		drawPNALayer(dst, pa, 97, 0, mswY)
 		if s.autoMode {
-			drawMsw(3)
+			drawPNALayer(dst, pa, 3, 0, mswY)
 		}
 		if s.skipMode {
-			drawMsw(4)
+			drawPNALayer(dst, pa, 4, 0, mswY)
 		}
 		for i, tb := range dialogueToolbar {
 			if i == s.toolbarHover {
-				drawMsw(tb.hover)
+				drawPNALayer(dst, pa, tb.hover, 0, mswY)
 			} else {
-				drawMsw(tb.norm)
+				drawPNALayer(dst, pa, tb.norm, 0, mswY)
 			}
 		}
 	} else {
 		fillRectBlend(dst, 0, mswY, screenWidth, 160, color.RGBA{12, 10, 16, 210})
 	}
 
-	// KizunaVN.ttf TextRuns (verified via offline preview: zero overlap with y=690 toolbar).
 	if s.curSpeaker != "" {
 		s.textRuns = append(s.textRuns, core.TextRun{
 			Text:    "【" + s.curSpeaker + "】",
@@ -571,13 +603,10 @@ func (s *Session) choiceRect(idx, total int) (int, int, int, int) {
 
 func (s *Session) renderChoices(dst *image.RGBA) {
 	if paBg, err := s.assets.loadPNA("SYS_SelectBack.pna"); err == nil && paBg != nil {
-		if ci, meta, ok := paBg.decodeLayer(0); ok && ci != nil && !isGreenMask(ci.img) {
-			blitRGBA(dst, ci.img, ci.opaque, int(meta.X), int(meta.Y), 230)
-		}
+		drawPNALayer(dst, paBg, 0, 0, 0)
 	} else {
 		fillRectBlend(dst, 0, 0, screenWidth, screenHeight, color.RGBA{0, 0, 0, 140})
 	}
-
 	paBtn, _ := s.assets.loadPNA("SYS_Select.pna")
 	n := len(s.choices)
 	for i, ch := range s.choices {
@@ -588,9 +617,7 @@ func (s *Session) renderChoices(dst *image.RGBA) {
 			if hovered {
 				lidx = 1
 			}
-			if ci, _, ok := paBtn.decodeLayer(lidx); ok && ci != nil {
-				blitRGBA(dst, ci.img, ci.opaque, bx, by, 255)
-			}
+			drawPNALayer(dst, paBtn, lidx, bx, by)
 		} else {
 			c := color.RGBA{38, 34, 48, 225}
 			if hovered {
@@ -606,196 +633,451 @@ func (s *Session) renderChoices(dst *image.RGBA) {
 	}
 }
 
-// --- Native Gallery (CG + Replay) & Save/Load Overlays ---
+// --- 1:1 Original Gallery Base & Sub-Pages (SYS_GalleryBase / Cg / Replay / BGM) ---
 
-const (
-	galleryNone = 0
-	galleryCG   = 1
-	galleryView = 2
-	galleryRep  = 3
+var galleryGridXY = [12][2]int{
+	{132, 168}, {396, 168}, {660, 168}, {924, 168},
+	{132, 324}, {396, 324}, {660, 324}, {924, 324},
+	{132, 480}, {396, 480}, {660, 480}, {924, 480},
+}
 
-	saveOverlayNone = 0
-	saveOverlaySave = 1
-	saveOverlayLoad = 2
-)
-
-func (s *Session) renderGalleryOverlay(dst *image.RGBA) {
-	if s.galleryMode == galleryView {
-		fillRGBA(dst, color.RGBA{0, 0, 0, 255})
-		if s.galleryGroupIdx >= 0 && s.galleryGroupIdx < len(s.cgMetas) {
-			g := s.cgMetas[s.galleryGroupIdx]
-			if s.galleryVarIdx >= 0 && s.galleryVarIdx < len(g.variants) {
-				v := g.variants[s.galleryVarIdx]
-				if v.movie != "" {
-					// Looping MEV CG video!
-					if p := s.assets.resolveVideo(v.movie); p != "" {
-						s.bgMoviePath = p
-						clear(dst.Pix)
-					}
-				} else {
-					s.bgMoviePath = ""
-					if img, ok := s.renderPNAStatic(v.pna, v.frames); ok {
-						blitScaledRGBA(dst, img, 0, 0, screenWidth, screenHeight, 255)
-					}
-				}
-				hint := fmt.Sprintf("%s  (%d/%d)  点击切换 / 右键返回", g.name, s.galleryVarIdx+1, len(g.variants))
-				fillRectBlend(dst, 0, 682, screenWidth, 38, color.RGBA{0, 0, 0, 150})
-				s.addCenteredText(hint, 640, 709, 22, 0xFFF0E6D2, 0xEB000000, 1, false)
-			}
-		}
+func (s *Session) renderGalleryBase(dst *image.RGBA, activeTab int) {
+	fillRGBA(dst, color.RGBA{14, 12, 18, 255})
+	gb, err := s.assets.loadPNA("SYS_GalleryBase.pna")
+	if err != nil || gb == nil {
 		return
 	}
+	drawPNALayer(dst, gb, 61, 0, 0)
+	drawPNALayer(dst, gb, 60, 0, 0)
+	// Left vertical banner: 1=GRAPHIC, 2=SCENE, 3=MUSIC, 4=NMS
+	bannerIdx := 1 + activeTab
+	if bannerIdx >= 1 && bannerIdx <= 4 {
+		drawPNALayer(dst, gb, bannerIdx, 0, 0)
+	}
+	// Top 4 tabs: base+2/+3 = active (crimson + bright icon), base+1 = normal icon (base+0 is hover bg).
+	for tab := 0; tab < 4; tab++ {
+		base := 8 + tab*6
+		if tab == activeTab {
+			drawPNALayer(dst, gb, base+2, 0, 0)
+			drawPNALayer(dst, gb, base+3, 0, 0)
+		} else {
+			drawPNALayer(dst, gb, base+1, 0, 0)
+		}
+	}
+	// Bottom 3 crisp buttons: QUIT (x=766), TITLE (x=892), BACK (x=1018)
+	drawPNALayer(dst, gb, 41, 0, 0)
+	drawPNALayer(dst, gb, 46, 0, 0)
+	drawPNALayer(dst, gb, 51, 0, 0)
+}
 
+func (s *Session) renderGalleryCG(dst *image.RGBA) {
 	s.bgMoviePath = ""
-	fillRGBA(dst, color.RGBA{18, 16, 22, 255})
-	if pa, err := s.assets.loadPNA("SYS_GalleryBase.pna"); err == nil && pa != nil {
-		for idx := len(pa.Layers) - 1; idx >= 0; idx-- {
-			m := pa.Layers[idx]
-			if m.W == 1280 && m.H == 720 && m.DataLen > 0 {
-				if ci, _, ok := pa.decodeLayer(idx); ok && !isGreenMask(ci.img) {
-					blitRGBA(dst, ci.img, ci.opaque, 0, 0, 255)
-					break
-				}
-			}
+	s.renderGalleryBase(dst, 0)
+	gcg, _ := s.assets.loadPNA("SYS_GalleryCg.pna")
+	totalPages := (len(s.cgMetas) + 11) / 12
+	if totalPages < 1 {
+		totalPages = 1
+	}
+	if s.galleryPage >= totalPages {
+		s.galleryPage = totalPages - 1
+	}
+	// 7 original diamond page buttons at x=435+p*59, y=96 (layers 3..35, step 5: base+2 active white, base+1 normal)
+	for p := 0; p < 7 && p < totalPages; p++ {
+		base := 3 + p*5
+		if p == s.galleryPage {
+			drawPNALayer(dst, gcg, base+2, 0, 0)
+		} else {
+			drawPNALayer(dst, gcg, base+1, 0, 0)
 		}
 	}
-	fillRectBlend(dst, 0, 0, screenWidth, 64, color.RGBA{10, 8, 14, 210})
-	// Tabs: CG / 回想 / 返回
-	tabs := []struct {
-		label  string
-		x      int
-		active bool
-	}{
-		{"CG 鉴赏", 40, s.galleryMode == galleryCG},
-		{"场景回想", 200, s.galleryMode == galleryRep},
-		{"返回标题", 1100, false},
-	}
-	for _, tb := range tabs {
-		bg := color.RGBA{45, 40, 56, 220}
-		col := uint32(0xFFE0D8CC)
-		if tb.active {
-			bg = color.RGBA{120, 86, 52, 240}
-			col = 0xFFFFF4D6
+	// Extra page chips (page 8..9 for P0~P9 bonus CGs & MEV dynamic CGs)
+	for p := 7; p < totalPages; p++ {
+		px := 435 + p*59
+		bg := color.RGBA{34, 30, 42, 220}
+		col := uint32(0xFFD8D0C4)
+		if p == s.galleryPage {
+			bg = color.RGBA{132, 34, 38, 240}
+			col = 0xFFFFFFFF
 		}
-		fillRectBlend(dst, tb.x, 12, 140, 40, bg)
-		s.addCenteredText(tb.label, tb.x+70, 40, 22, col, 0xEB000000, 1, tb.active)
+		fillRectBlend(dst, px+4, 102, 48, 44, bg)
+		s.addCenteredText(fmt.Sprintf("%d", p+1), px+28, 132, 20, col, 0xEB000000, 1, p == s.galleryPage)
 	}
 
-	const cols, rows = 4, 3
-	const perPage = cols * rows
-	if s.galleryMode == galleryCG {
-		totalPages := (len(s.cgMetas) + perPage - 1) / perPage
-		if totalPages < 1 {
-			totalPages = 1
+	thPna, _ := s.assets.loadPNA("SYS_GalleryCg_th.pna")
+	start := s.galleryPage * 12
+	for slot := 0; slot < 12; slot++ {
+		gi := start + slot
+		if gi >= len(s.cgMetas) {
+			break
 		}
-		if s.galleryPage >= totalPages {
-			s.galleryPage = totalPages - 1
-		}
-		start := s.galleryPage * perPage
-		for slot := 0; slot < perPage; slot++ {
-			gi := start + slot
-			if gi >= len(s.cgMetas) {
-				break
+		fx, fy := galleryGridXY[slot][0], galleryGridXY[slot][1]
+		frameBase := 40 + slot*5
+		if gcg != nil {
+			if slot == s.uiHover {
+				drawPNALayer(dst, gcg, frameBase, 0, 0)
+			} else {
+				drawPNALayer(dst, gcg, frameBase+1, 0, 0)
 			}
-			r, c := slot/cols, slot%cols
-			x, y, w, h := 60+c*295, 92+r*185, 270, 160
-			fillRectBlend(dst, x, y, w, h, color.RGBA{30, 26, 38, 225})
-			g := s.cgMetas[gi]
-			if len(g.variants) > 0 && g.variants[0].pna != "" {
-				if thumb, ok := s.renderPNAStatic(g.variants[0].pna, g.variants[0].frames); ok {
-					blitScaledRGBA(dst, thumb, x+4, y+4, w-8, h-32, 255)
+		}
+		// Draw pre-rendered full-color 190x107 thumbnail (indices 86..168 = full color for base 83 CGs).
+		drawn := false
+		if thPna != nil && gi < 83 {
+			thIdx := 86 + gi
+			if ci, _, ok := thPna.decodeLayer(thIdx); ok && ci != nil {
+				blitRGBA(dst, ci.img, ci.opaque, fx+17, fy+16, 255)
+				drawn = true
+			}
+		}
+		if !drawn {
+			// Bonus P0..P9 CG or MEV dynamic CG thumbnail (cached once per group).
+			if thumb := s.getOrBuildCGThumb(gi); thumb != nil {
+				blitRGBA(dst, thumb, true, fx+17, fy+16, 255)
+			} else {
+				g := s.cgMetas[gi]
+				fillRectBlend(dst, fx+17, fy+16, 190, 107, color.RGBA{26, 22, 34, 235})
+				lbl := g.name
+				if len(g.variants) > 0 && g.variants[0].movie != "" {
+					lbl = "▶ 动态CG " + g.name
 				}
+				s.addCenteredText(lbl, fx+112, fy+78, 18, 0xFFFFE096, 0xEB000000, 1, true)
 			}
-			s.addCenteredText(fmt.Sprintf("%s (%d)", g.name, len(g.variants)), x+w/2, y+h-6, 18, 0xFFF2EAD8, 0xEB000000, 1, false)
 		}
-		s.drawPageFooter(dst, s.galleryPage+1, totalPages)
-	} else if s.galleryMode == galleryRep {
-		totalPages := (len(s.replays) + perPage - 1) / perPage
-		if totalPages < 1 {
-			totalPages = 1
-		}
-		if s.galleryPage >= totalPages {
-			s.galleryPage = totalPages - 1
-		}
-		start := s.galleryPage * perPage
-		for slot := 0; slot < perPage; slot++ {
-			ri := start + slot
-			if ri >= len(s.replays) {
-				break
-			}
-			r, c := slot/cols, slot%cols
-			x, y, w, h := 60+c*295, 92+r*185, 270, 160
-			fillRectBlend(dst, x, y, w, h, color.RGBA{36, 30, 46, 230})
-			s.addCenteredText(s.replays[ri].title, x+w/2, y+90, 22, 0xFFFFE8B8, 0xEB000000, 1, false)
-		}
-		s.drawPageFooter(dst, s.galleryPage+1, totalPages)
 	}
 }
 
-func (s *Session) renderSaveOverlay(dst *image.RGBA) {
-	fillRGBA(dst, color.RGBA{16, 14, 22, 255})
-	fillRectBlend(dst, 0, 0, screenWidth, 64, color.RGBA{10, 8, 16, 220})
-	hdr := "保存进度"
-	if s.saveOverlay == saveOverlayLoad {
-		hdr = "读取进度"
+func (s *Session) getOrBuildCGThumb(gi int) *image.RGBA {
+	if s.cgThumbCache == nil {
+		s.cgThumbCache = make(map[int]*image.RGBA)
 	}
-	s.textRuns = append(s.textRuns, core.TextRun{
-		Text: hdr, X: 48, Y: 44, Size: 28, Color: 0xFFFFE096, Outline: 0xEB000000, Shadow: 2, Bold: true,
-	})
-	fillRectBlend(dst, 1100, 12, 140, 40, color.RGBA{60, 48, 66, 230})
-	s.addCenteredText("返回", 1170, 40, 22, 0xFFF2EAD8, 0xEB000000, 1, false)
+	if im, ok := s.cgThumbCache[gi]; ok {
+		return im
+	}
+	if gi < 0 || gi >= len(s.cgMetas) || len(s.cgMetas[gi].variants) == 0 {
+		return nil
+	}
+	v := s.cgMetas[gi].variants[0]
+	if v.pna == "" {
+		s.cgThumbCache[gi] = nil
+		return nil
+	}
+	full, ok := s.renderPNAStaticByLayerID(v.pna, v.frames)
+	if !ok || full == nil {
+		s.cgThumbCache[gi] = nil
+		return nil
+	}
+	thumb := image.NewRGBA(image.Rect(0, 0, 190, 107))
+	blitScaledRGBA(thumb, full, 0, 0, 190, 107, 255)
+	s.cgThumbCache[gi] = thumb
+	return thumb
+}
 
-	slots := s.Slots()
-	const perPage = 8
-	totalPages := (maxSaveSlots + perPage - 1) / perPage
-	if s.savePage >= totalPages {
-		s.savePage = totalPages - 1
+func (s *Session) renderGalleryCGView(dst *image.RGBA) {
+	fillRGBA(dst, color.RGBA{0, 0, 0, 255})
+	if s.galleryGroupIdx < 0 || s.galleryGroupIdx >= len(s.cgMetas) {
+		return
 	}
-	start := s.savePage * perPage
-	for i := 0; i < perPage; i++ {
+	g := s.cgMetas[s.galleryGroupIdx]
+	if s.galleryVarIdx < 0 || s.galleryVarIdx >= len(g.variants) {
+		return
+	}
+	v := g.variants[s.galleryVarIdx]
+	if v.movie != "" {
+		if p := s.assets.resolveVideo(v.movie); p != "" {
+			s.bgMoviePath = p
+			clear(dst.Pix)
+		}
+	} else {
+		s.bgMoviePath = ""
+		if img, ok := s.renderPNAStaticByLayerID(v.pna, v.frames); ok && img != nil {
+			if img.Bounds().Dx() == screenWidth && img.Bounds().Dy() == screenHeight {
+				blitRGBA(dst, img, true, 0, 0, 255)
+			} else {
+				blitScaledRGBA(dst, img, 0, 0, screenWidth, screenHeight, 255)
+			}
+		}
+	}
+	hint := fmt.Sprintf("%s  (%d / %d)  轻点下一差分 · 右键/返回键退出", g.name, s.galleryVarIdx+1, len(g.variants))
+	fillRectBlend(dst, 0, 682, screenWidth, 38, color.RGBA{0, 0, 0, 145})
+	s.addCenteredText(hint, 640, 709, 20, 0xFFF2EAD8, 0xEB000000, 1, false)
+}
+
+func (s *Session) renderGalleryReplay(dst *image.RGBA) {
+	s.bgMoviePath = ""
+	s.renderGalleryBase(dst, 1)
+	grep, _ := s.assets.loadPNA("SYS_GalleryReplay.pna")
+	totalPages := (len(s.replays) + 11) / 12
+	if totalPages < 1 {
+		totalPages = 1
+	}
+	if s.galleryPage >= totalPages {
+		s.galleryPage = totalPages - 1
+	}
+	// 5 original diamond page buttons at x=494+p*59, y=96 (layers 3..25, step 5: base+2 active white, base+1 normal)
+	for p := 0; p < 5 && p < totalPages; p++ {
+		base := 3 + p*5
+		if p == s.galleryPage {
+			drawPNALayer(dst, grep, base+2, 0, 0)
+		} else {
+			drawPNALayer(dst, grep, base+1, 0, 0)
+		}
+	}
+	thPna, _ := s.assets.loadPNA("SYS_GalleryReplay_th.pna")
+	start := s.galleryPage * 12
+	for slot := 0; slot < 12; slot++ {
+		ri := start + slot
+		if ri >= len(s.replays) {
+			break
+		}
+		fx, fy := galleryGridXY[slot][0], galleryGridXY[slot][1]
+		frameBase := 30 + slot*5
+		if grep != nil {
+			if slot == s.uiHover {
+				drawPNALayer(dst, grep, frameBase, 0, 0)
+			} else {
+				drawPNALayer(dst, grep, frameBase+1, 0, 0)
+			}
+		}
+		// SYS_GalleryReplay_th: 1..44 sepia, 47..90 full color!
+		drawn := false
+		if thPna != nil && ri < 44 {
+			if ci, _, ok := thPna.decodeLayer(47 + ri); ok && ci != nil {
+				blitRGBA(dst, ci.img, ci.opaque, fx+17, fy+16, 255)
+				drawn = true
+			}
+		}
+		if !drawn {
+			fillRectBlend(dst, fx+17, fy+16, 190, 107, color.RGBA{28, 22, 36, 235})
+			s.addCenteredText(s.replays[ri].title, fx+112, fy+78, 18, 0xFFFFE096, 0xEB000000, 1, true)
+		}
+	}
+}
+
+func (s *Session) renderGalleryBGM(dst *image.RGBA) {
+	s.bgMoviePath = ""
+	s.renderGalleryBase(dst, 2)
+	gbgm, _ := s.assets.loadPNA("SYS_GalleryBGM.pna")
+	if gbgm == nil {
+		return
+	}
+	drawPNALayer(dst, gbgm, 99, 0, 0)
+	for i := 0; i < 18; i++ {
+		base := 3 + i*5
+		fname := fmt.Sprintf("kizuna%02d.ogg", i+1)
+		playing := strings.EqualFold(s.bgmFile, fname)
+		if playing {
+			drawPNALayer(dst, gbgm, base, 0, 0)
+		} else if i == s.uiHover {
+			drawPNALayer(dst, gbgm, base+1, 0, 0)
+		} else {
+			drawPNALayer(dst, gbgm, base+2, 0, 0)
+		}
+	}
+	// Stop / pause circle button at (615, 569, 50x50)
+	if s.bgmFile != "" {
+		drawPNALayer(dst, gbgm, 95, 0, 0)
+	} else {
+		drawPNALayer(dst, gbgm, 97, 0, 0)
+	}
+}
+
+// --- 1:1 Original Config / Save / Load Screens (sys_config_base + P1 / P3 / P4) ---
+
+func (s *Session) renderConfigBase(dst *image.RGBA, activeTab int) {
+	fillRGBA(dst, color.RGBA{14, 12, 18, 255})
+	cb, err := s.assets.loadPNA("sys_config_base.pna")
+	if err != nil || cb == nil {
+		return
+	}
+	drawPNALayer(dst, cb, 114, 0, 0)
+	drawPNALayer(dst, cb, 113, 0, 0)
+	// Left vertical banner: 1..8
+	if activeTab >= 0 && activeTab < 8 {
+		drawPNALayer(dst, cb, 1+activeTab, 0, 0)
+	}
+	// Top 8 tabs: x=136 + tab*126, y=3 (layers 12..57, step 6: base+2/+3 crimson active, base+1 normal icon)
+	for tab := 0; tab < 8; tab++ {
+		base := 12 + tab*6
+		if tab == activeTab {
+			drawPNALayer(dst, cb, base+2, 0, 0)
+			drawPNALayer(dst, cb, base+3, 0, 0)
+		} else {
+			drawPNALayer(dst, cb, base+1, 0, 0)
+		}
+	}
+	// Bottom bar crisp buttons: QUIT(640), TITLE(766), DEFAULT(892), BACK(1018)
+	drawPNALayer(dst, cb, 73, 0, 0)
+	drawPNALayer(dst, cb, 78, 0, 0)
+	drawPNALayer(dst, cb, 93, 0, 0)
+	drawPNALayer(dst, cb, 98, 0, 0)
+}
+
+type soundSliderSpec struct {
+	label string
+	y     int
+	get   func(*Session) float64
+	set   func(*Session, float64)
+}
+
+var soundSliders = []soundSliderSpec{
+	{label: "主音量", y: 117, get: func(s *Session) float64 { return s.masterVol }, set: func(s *Session, v float64) { s.masterVol = v; s.applyAudioVolumes() }},
+	{label: "BGM音量", y: 167, get: func(s *Session) float64 { return s.bgmVol }, set: func(s *Session, v float64) { s.bgmVol = v; s.applyAudioVolumes() }},
+	{label: "SE音量", y: 217, get: func(s *Session) float64 { return s.seVol }, set: func(s *Session, v float64) { s.seVol = v; s.applyAudioVolumes() }},
+	{label: "语音音量", y: 367, get: func(s *Session) float64 { return s.voiceVol }, set: func(s *Session, v float64) { s.voiceVol = v; s.applyAudioVolumes() }},
+}
+
+func (s *Session) renderConfigSound(dst *image.RGBA) {
+	s.bgMoviePath = ""
+	s.renderConfigBase(dst, 2) // SOUND tab
+	cp3, err := s.assets.loadPNA("sys_config_P3.pna")
+	if err == nil && cp3 != nil {
+		drawPNALayer(dst, cp3, 358, 0, 0)
+		drawPNALayer(dst, cp3, 356, 0, 0)
+		// Original Japanese labels 1..24 (skipping 25 which is a single knob dot)
+		for i := 1; i <= 24; i++ {
+			drawPNALayer(dst, cp3, i, 0, 0)
+		}
+	}
+	// Draw active fill bars & knobs for the 4 live volume sliders (x=354, w=266).
+	for _, sl := range soundSliders {
+		val := clamp01(sl.get(s))
+		fillW := int(math.Round(val * 266.0))
+		fillRectBlend(dst, 354, sl.y-1, 266, 10, color.RGBA{45, 40, 52, 220})
+		if fillW > 0 {
+			fillRectBlend(dst, 354, sl.y-1, fillW, 10, color.RGBA{204, 72, 64, 245})
+		}
+		kx := 354 + fillW - 7
+		fillRectBlend(dst, kx, sl.y-7, 14, 22, color.RGBA{245, 232, 205, 255})
+		s.textRuns = append(s.textRuns, core.TextRun{
+			Text:    fmt.Sprintf("%d%%", int(math.Round(val*100))),
+			X:       628,
+			Y:       int32(sl.y + 10),
+			Size:    18,
+			Color:   0xFFFFE096,
+			Outline: 0xEB000000,
+			Shadow:  1,
+		})
+	}
+	// Right-lower clean area: host settings button safely mapped to /game-settings (no overlap with Japanese labels!)
+	fillRectBlend(dst, 670, 420, 360, 46, color.RGBA{64, 48, 72, 235})
+	s.addCenteredText("打开 KizunaEngine 引擎设置", 850, 451, 21, 0xFFFFF0D0, 0xEB000000, 1, true)
+	s.addCenteredText("点击或拖动左侧滑条即时调节音量 · 点击右下角 BACK 返回", 640, 591, 20, 0xFFE6DCC8, 0xEB000000, 1, false)
+}
+
+func (s *Session) renderConfigSystem(dst *image.RGBA) {
+	s.bgMoviePath = ""
+	s.renderConfigBase(dst, 0) // SYSTEM tab
+	cp1, err := s.assets.loadPNA("sys_config_P1.pna")
+	if err == nil && cp1 != nil {
+		drawPNALayer(dst, cp1, 289, 0, 0)
+	}
+	// Interactive Chinese toggle buttons on SYSTEM page
+	rows := []struct {
+		label string
+		on    bool
+		y     int
+	}{
+		{"显示对话框边框", s.showMessageFrame, 160},
+		{"自动推进模式 (AUTO)", s.autoMode, 230},
+		{"快速跳过模式 (SKIP)", s.skipMode, 300},
+		{"全 CG / 全回想解锁状态", s.fullUnlock, 370},
+	}
+	for _, r := range rows {
+		s.textRuns = append(s.textRuns, core.TextRun{
+			Text: r.label, X: 160, Y: int32(r.y + 30), Size: 24, Color: 0xFFF5EFE4, Outline: 0xEB000000, Shadow: 1,
+		})
+		onBg, offBg := color.RGBA{46, 42, 56, 220}, color.RGBA{46, 42, 56, 220}
+		if r.on {
+			onBg = color.RGBA{168, 46, 52, 240}
+		} else {
+			offBg = color.RGBA{112, 86, 56, 240}
+		}
+		fillRectBlend(dst, 520, r.y, 130, 42, onBg)
+		s.addCenteredText("开启", 585, r.y+29, 22, 0xFFFFFFFF, 0xEB000000, 1, r.on)
+		fillRectBlend(dst, 670, r.y, 130, 42, offBg)
+		s.addCenteredText("关闭", 735, r.y+29, 22, 0xFFFFFFFF, 0xEB000000, 1, !r.on)
+	}
+	fillRectBlend(dst, 520, 455, 280, 46, color.RGBA{64, 48, 72, 235})
+	s.addCenteredText("打开 KizunaEngine 引擎设置", 660, 486, 21, 0xFFFFF0D0, 0xEB000000, 1, true)
+}
+
+var saveSlotGridXY = [10][2]int{
+	{82, 169}, {308, 169}, {534, 169}, {760, 169}, {986, 169},
+	{82, 411}, {308, 411}, {534, 411}, {760, 411}, {986, 411},
+}
+
+func (s *Session) renderConfigSaveLoad(dst *image.RGBA) {
+	s.bgMoviePath = ""
+	activeTab := 3 // SAVE tab
+	if s.uiMode == uiLoad {
+		activeTab = 4 // LOAD tab
+	}
+	s.renderConfigBase(dst, activeTab)
+	cp4, _ := s.assets.loadPNA("sys_config_P4.pna")
+	if cp4 != nil {
+		// 10 original page diamonds (layers 5..52, step 5: base+2 active white, base+1 normal) at x=317+p*59, y=96
+		for p := 0; p < 10; p++ {
+			base := 5 + p*5
+			if p == s.savePage {
+				drawPNALayer(dst, cp4, base+2, 0, 0)
+			} else {
+				drawPNALayer(dst, cp4, base+1, 0, 0)
+			}
+		}
+	}
+	slots := s.Slots()
+	start := s.savePage * 10
+	for i := 0; i < 10; i++ {
 		idx := start + i
 		if idx >= len(slots) {
 			break
 		}
+		x, y := saveSlotGridXY[i][0], saveSlotGridXY[i][1]
+		cardBase := 499 + i*6
+		if cp4 != nil {
+			if i == s.uiHover {
+				drawPNALayer(dst, cp4, cardBase, 0, 0)
+			} else {
+				drawPNALayer(dst, cp4, cardBase+1, 0, 0)
+			}
+		} else {
+			fillRectBlend(dst, x, y, 212, 228, color.RGBA{34, 30, 46, 230})
+		}
 		sl := slots[idx]
-		col := i % 2
-		row := i / 2
-		x, y, w, h := 60+col*590, 88+row*136, 565, 118
-		bg := color.RGBA{34, 30, 44, 230}
-		if sl.Exists {
-			bg = color.RGBA{46, 40, 58, 235}
-		}
-		fillRectBlend(dst, x, y, w, h, bg)
-		label := fmt.Sprintf("NO.%02d  %s", idx+1, sl.Title)
-		if !sl.Exists {
-			label = fmt.Sprintf("NO.%02d  （空档位）", idx+1)
-		}
+		header := fmt.Sprintf("NO.%02d", idx+1)
 		s.textRuns = append(s.textRuns, core.TextRun{
-			Text: label, X: int32(x + 18), Y: int32(y + 34), Size: 22, Color: 0xFFFFE096, Outline: 0xEB000000, Shadow: 1, Width: int32(w - 36), Bold: true,
+			Text: header, X: int32(x + 14), Y: int32(y + 30), Size: 20, Color: 0xFFFFE096, Outline: 0xEB000000, Shadow: 1, Bold: true,
 		})
 		if sl.Exists {
 			s.textRuns = append(s.textRuns, core.TextRun{
-				Text: sl.SavedAt, X: int32(x + 18), Y: int32(y + 62), Size: 18, Color: 0xFFBDB5C8, Outline: 0xEB000000, Width: int32(w - 36),
+				Text: sl.Title, X: int32(x + 14), Y: int32(y + 62), Size: 18, Color: 0xFFFFF4D8, Outline: 0xEB000000, Width: 184,
 			})
+			dateStr := sl.SavedAt
+			if len(dateStr) > 16 {
+				dateStr = dateStr[5:16]
+			}
 			s.textRuns = append(s.textRuns, core.TextRun{
-				Text: sl.Summary, X: int32(x + 18), Y: int32(y + 94), Size: 20, Color: 0xFFFFFFFF, Outline: 0xEB000000, Shadow: 1, Width: int32(w - 36),
+				Text: dateStr, X: int32(x + 14), Y: int32(y + 92), Size: 16, Color: 0xFFBDB5C8, Outline: 0xEB000000, Width: 184,
 			})
+			lines := wrapLinesCJK(sl.Summary, 10)
+			if len(lines) > 3 {
+				lines = lines[:3]
+			}
+			for li, ln := range lines {
+				s.textRuns = append(s.textRuns, core.TextRun{
+					Text: ln, X: int32(x + 14), Y: int32(y + 128 + li*24), Size: 17, Color: 0xFFFFFFFF, Outline: 0xEB000000, Shadow: 1, Width: 184,
+				})
+			}
+		} else {
+			s.addCenteredText("NO DATA", x+106, y+124, 18, 0x99CFC8D8, 0xEB000000, 1, false)
 		}
 	}
-	s.drawPageFooter(dst, s.savePage+1, totalPages)
 }
 
-func (s *Session) drawPageFooter(dst *image.RGBA, cur, total int) {
-	fillRectBlend(dst, 420, 660, 120, 42, color.RGBA{54, 46, 68, 230})
-	s.addCenteredText("上一页", 480, 690, 22, 0xFFF2EAD8, 0xEB000000, 1, false)
-	s.addCenteredText(fmt.Sprintf("%d / %d", cur, total), 640, 690, 22, 0xFFFFE096, 0xEB000000, 1, true)
-	fillRectBlend(dst, 740, 660, 120, 42, color.RGBA{54, 46, 68, 230})
-	s.addCenteredText("下一页", 800, 690, 22, 0xFFF2EAD8, 0xEB000000, 1, false)
-}
+// --- GalleryComposer (with InitPnaCgBrowser layer_id -> idx conversion & R/B pre-swap) ---
 
-// --- GalleryComposer (pre-swap R/B to cancel capi.go frameResponse swapRB!) ---
-
-func (s *Session) renderPNAStatic(pnaName string, frames []uint16) (*image.RGBA, bool) {
+// renderPNAStaticByLayerID maps AdvHD's reverse layer_id (used by InitPnaCgBrowser in CG_PAGE.ws2)
+// to 0-based PNA table index `idx = count - 1 - lid`, then composites back-to-front (descending idx).
+func (s *Session) renderPNAStaticByLayerID(pnaName string, lids []uint16) (*image.RGBA, bool) {
 	pa, err := s.assets.loadPNA(pnaName)
 	if err != nil || pa == nil {
 		return nil, false
@@ -806,18 +1088,29 @@ func (s *Session) renderPNAStatic(pnaName string, frames []uint16) (*image.RGBA,
 	}
 	out := image.NewRGBA(image.Rect(0, 0, w, h))
 	fillRGBA(out, color.RGBA{0, 0, 0, 255})
-	use := append([]uint16(nil), frames...)
-	if len(use) == 0 {
+	cnt := len(pa.Layers)
+	var idxs []int
+	if len(lids) == 0 {
 		for _, m := range pa.Layers {
 			if m.DataLen > 0 && m.Kind == 0 {
-				use = append(use, uint16(m.Index))
+				idxs = append(idxs, m.Index)
+			}
+		}
+	} else {
+		for _, lid := range lids {
+			idx := cnt - 1 - int(lid)
+			if idx < 0 || idx >= cnt {
+				idx = int(lid)
+			}
+			if idx >= 0 && idx < cnt {
+				idxs = append(idxs, idx)
 			}
 		}
 	}
-	sort.Slice(use, func(i, j int) bool { return use[i] > use[j] })
-	for _, fidx := range use {
-		ci, meta, ok := pa.decodeLayer(int(fidx))
-		if !ok || ci == nil {
+	sort.Slice(idxs, func(i, j int) bool { return idxs[i] > idxs[j] })
+	for _, fidx := range idxs {
+		ci, meta, ok := pa.decodeLayer(fidx)
+		if !ok || ci == nil || isHitboxMask(ci.img) {
 			continue
 		}
 		a := uint8(math.Round(meta.Opacity * 255.0))
@@ -833,20 +1126,20 @@ func (s *Session) ComposeImages(names []string) (core.Frame, bool) {
 	key := names[0]
 	var img *image.RGBA
 	if pna, rest, hasHash := strings.Cut(key, "#"); hasHash {
-		var frames []uint16
+		var lids []uint16
 		for _, tok := range strings.Split(rest, ",") {
 			if v, err := strconv.Atoi(strings.TrimSpace(tok)); err == nil && v >= 0 {
-				frames = append(frames, uint16(v))
+				lids = append(lids, uint16(v))
 			}
 		}
 		var ok bool
-		img, ok = s.renderPNAStatic(pna, frames)
+		img, ok = s.renderPNAStaticByLayerID(pna, lids)
 		if !ok {
 			return core.Frame{}, false
 		}
 	} else if strings.HasSuffix(strings.ToLower(key), ".pna") {
 		var ok bool
-		img, ok = s.renderPNAStatic(key, nil)
+		img, ok = s.renderPNAStaticByLayerID(key, nil)
 		if !ok {
 			return core.Frame{}, false
 		}

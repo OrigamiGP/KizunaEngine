@@ -19,6 +19,7 @@ const (
 	audioKindStopBGM   = uint32(3)
 	audioKindStopVoice = uint32(4)
 	audioKindStopSE    = uint32(5)
+	audioKindVolume    = uint32(7)
 	audioKindStopAll   = uint32(9)
 
 	ptrMove       = uint32(0)
@@ -26,6 +27,7 @@ const (
 	ptrRelease    = uint32(2)
 	ptrTap        = uint32(3)
 	ptrRightClick = uint32(4)
+	ptrDrag       = uint32(6)
 
 	optShowMessageFrame = uint32(0)
 	optSkipOverlay      = uint32(1)
@@ -58,6 +60,7 @@ type Session struct {
 	timers      map[string]float64
 	step        core.Step
 	inTitle     bool
+	titleSubmenu bool
 	inReplay    bool
 	lastErr     string
 
@@ -76,14 +79,15 @@ type Session struct {
 	titleHover       int
 	toolbarHover     int
 
-	// Native Gallery & Save/Load overlays
-	galleryMode     int
+	// 1:1 Native UI overlays (Gallery CG/Replay/BGM, Config System/Sound, Save/Load)
+	uiMode          int
+	uiReturnToTitle bool
+	uiHover         int
 	galleryPage     int
 	galleryGroupIdx int
 	galleryVarIdx   int
-	saveOverlay     int
 	savePage        int
-	saveReturnTitle bool
+	cgThumbCache    map[int]*image.RGBA
 
 	// Layers, animations & transitions
 	layerOrder     []string
@@ -111,16 +115,17 @@ type Session struct {
 	waitSkippable  bool
 
 	// Audio
-	bgmFile     string
-	lastVoice   string
-	loopSEs     map[string]string
-	loopSEChs   map[string]uint32
-	nextLoopCh  uint32
-	seSlot      uint32
-	audioQueue  []core.AudioEvent
-	bgmVol      float64
-	seVol       float64
-	voiceVol    float64
+	bgmFile    string
+	lastVoice  string
+	loopSEs    map[string]string
+	loopSEChs  map[string]uint32
+	nextLoopCh uint32
+	seSlot     uint32
+	audioQueue []core.AudioEvent
+	masterVol  float64
+	bgmVol     float64
+	seVol      float64
+	voiceVol   float64
 
 	// Movies: fullscreen cutscene (currentMovie) vs looping background CG (bgMoviePath)
 	currentMovie string
@@ -154,6 +159,8 @@ func New() *Session {
 		choiceHover:      -1,
 		titleHover:       -1,
 		toolbarHover:     -1,
+		uiHover:          -1,
+		masterVol:        1.0,
 		bgmVol:           0.85,
 		seVol:            0.90,
 		voiceVol:         0.95,
@@ -215,8 +222,7 @@ func (s *Session) Start(entry uint32) (core.Step, error) {
 	s.stack = nil
 	s.choices = nil
 	s.choiceHover = -1
-	s.galleryMode = galleryNone
-	s.saveOverlay = saveOverlayNone
+	s.uiMode = uiNone
 	s.msgVisible = false
 	s.hideMsgBox = false
 
@@ -240,9 +246,10 @@ func (s *Session) enterTitle() {
 	s.stack = nil
 	s.choices = nil
 	s.inTitle = true
+	s.titleSubmenu = false
 	s.inReplay = false
-	s.galleryMode = galleryNone
-	s.saveOverlay = saveOverlayNone
+	s.uiMode = uiNone
+	s.uiHover = -1
 	s.msgVisible = false
 	s.titleHover = -1
 	s.step = core.StepAwaitTitle
@@ -254,6 +261,42 @@ func (s *Session) returnToTitle() {
 	s.enterTitle()
 }
 
+func (s *Session) openUI(mode int, returnToTitle bool) {
+	s.uiReturnToTitle = returnToTitle
+	s.inTitle = false
+	s.uiMode = mode
+	s.uiHover = -1
+	s.bgMoviePath = ""
+	if mode == uiGalleryCG || mode == uiGalleryReplay {
+		s.galleryPage = 0
+	}
+	s.step = core.StepAwaitInput
+	s.dirty = true
+}
+
+func (s *Session) closeUI() {
+	s.uiMode = uiNone
+	s.uiHover = -1
+	s.bgMoviePath = ""
+	if s.uiReturnToTitle {
+		s.inTitle = true
+		s.step = core.StepAwaitTitle
+		if s.bgmFile == "" {
+			s.playBGM("kizuna01.ogg")
+		}
+	} else {
+		if s.bgMovieName != "" {
+			s.bgMoviePath = s.assets.resolveVideo(s.bgMovieName)
+		}
+		if len(s.choices) > 0 {
+			s.step = core.StepAwaitChoice
+		} else {
+			s.step = core.StepAwaitInput
+		}
+	}
+	s.dirty = true
+}
+
 func (s *Session) startNewGame() (core.Step, error) {
 	s.stopAudioAll()
 	s.clearAnimations()
@@ -262,13 +305,12 @@ func (s *Session) startNewGame() (core.Step, error) {
 	clear(s.flags)
 	clear(s.tokens)
 	s.inTitle = false
+	s.titleSubmenu = false
 	s.inReplay = false
-	s.galleryMode = galleryNone
-	s.saveOverlay = saveOverlayNone
+	s.uiMode = uiNone
 	s.msgVisible = false
 	s.hideMsgBox = false
 	s.stack = nil
-	// Set default patch availability flags for P0..P9.
 	for i := 0; i <= 9; i++ {
 		if s.assets.hasScript(fmt.Sprintf("P%d", i)) {
 			s.setFlag(uint16(1020+i), true)
@@ -296,13 +338,12 @@ func (s *Session) startReplay(idx int) (core.Step, error) {
 	clear(s.vars)
 	clear(s.flags)
 	s.inTitle = false
+	s.titleSubmenu = false
 	s.inReplay = true
-	s.galleryMode = galleryNone
-	s.saveOverlay = saveOverlayNone
+	s.uiMode = uiNone
 	s.msgVisible = false
 	s.hideMsgBox = false
 	s.stack = nil
-	// Replay scripts check flag 127 (replay mode) and var 110 (replay ID).
 	s.setFlag(127, true)
 	s.vars[110] = float32(rep.id)
 	if err := s.switchScript(rep.script); err != nil {
@@ -323,7 +364,7 @@ func (s *Session) Run(budget uint32) (core.Step, error) {
 }
 
 func (s *Session) Advance() (core.Step, error) {
-	if s.inTitle || s.galleryMode != galleryNone || s.saveOverlay != saveOverlayNone || s.step == core.StepAwaitMovie {
+	if s.inTitle || s.uiMode != uiNone || s.step == core.StepAwaitMovie {
 		return s.step, nil
 	}
 	if s.hideMsgBox {
@@ -331,7 +372,6 @@ func (s *Session) Advance() (core.Step, error) {
 		s.dirty = true
 		return s.step, nil
 	}
-	// Skipping transition or wait timer does NOT stop voice playback.
 	if s.transActive && s.waitSkippable {
 		s.transActive = false
 		s.transBlocking = false
@@ -380,11 +420,12 @@ func (s *Session) Choose(index uint32) (core.Step, error) {
 
 func (s *Session) TitleMenu() []core.TitleMenuItem {
 	// Strictly expose title menu ONLY when parked at StepAwaitTitle.
-	if !s.inTitle || s.step != core.StepAwaitTitle || s.galleryMode != galleryNone || s.saveOverlay != saveOverlayNone {
+	if !s.inTitle || s.step != core.StepAwaitTitle || s.uiMode != uiNone {
 		return nil
 	}
-	out := make([]core.TitleMenuItem, len(mainTitleButtons))
-	for i, b := range mainTitleButtons {
+	btns := s.activeTitleButtons()
+	out := make([]core.TitleMenuItem, len(btns))
+	for i, b := range btns {
 		out[i] = core.TitleMenuItem{
 			Key:     b.key,
 			Label:   b.label,
@@ -403,10 +444,9 @@ func (s *Session) SelectTitleItem(key string) (core.Step, error) {
 	case "start":
 		return s.startNewGame()
 	case "load":
-		s.openSaveOverlay(saveOverlayLoad)
+		s.openUI(uiLoad, true)
 		return s.step, nil
 	case "continue":
-		// Load latest existing slot if any, otherwise start new game.
 		slots := s.Slots()
 		best := -1
 		bestAt := ""
@@ -421,10 +461,30 @@ func (s *Session) SelectTitleItem(key string) (core.Step, error) {
 		}
 		return s.startNewGame()
 	case "config":
-		s.requestHost("settings")
+		s.openUI(uiConfigSound, true)
 		return s.step, nil
 	case "museum":
-		s.openGallery(galleryCG)
+		// 1:1 original Title -> GALLERY 5-button submenu in place!
+		s.titleSubmenu = true
+		s.titleHover = -1
+		s.dirty = true
+		return s.step, nil
+	case "gallery_cg":
+		s.openUI(uiGalleryCG, true)
+		return s.step, nil
+	case "gallery_replay":
+		s.openUI(uiGalleryReplay, true)
+		return s.step, nil
+	case "gallery_bgm":
+		s.openUI(uiGalleryBGM, true)
+		return s.step, nil
+	case "gallery_nms":
+		s.openUI(uiGalleryReplay, true)
+		return s.step, nil
+	case "gallery_back":
+		s.titleSubmenu = false
+		s.titleHover = -1
+		s.dirty = true
 		return s.step, nil
 	case "quit":
 		s.stopAudioAll()
@@ -434,43 +494,23 @@ func (s *Session) SelectTitleItem(key string) (core.Step, error) {
 	return s.step, nil
 }
 
-func (s *Session) openGallery(mode int) {
-	s.inTitle = false
-	s.galleryMode = mode
-	s.galleryPage = 0
-	s.bgMoviePath = ""
-	s.step = core.StepAwaitInput
-	s.dirty = true
-}
-
-func (s *Session) openSaveOverlay(mode int) {
-	s.saveReturnTitle = s.inTitle
-	s.inTitle = false
-	s.saveOverlay = mode
-	s.step = core.StepAwaitInput
-	s.dirty = true
-}
-
 func (s *Session) Pointer(op uint32, x, y int32) (core.Step, error) {
 	px, py := int(x), int(y)
 
 	if op == ptrRightClick {
-		if s.galleryMode == galleryView {
-			s.galleryMode = galleryCG
+		if s.uiMode == uiGalleryCGView {
+			s.uiMode = uiGalleryCG
 			s.bgMoviePath = ""
 			s.dirty = true
 			return s.step, nil
 		}
-		if s.galleryMode != galleryNone {
-			s.enterTitle()
+		if s.uiMode != uiNone {
+			s.closeUI()
 			return s.step, nil
 		}
-		if s.saveOverlay != saveOverlayNone {
-			s.saveOverlay = saveOverlayNone
-			if s.saveReturnTitle {
-				s.inTitle = true
-				s.step = core.StepAwaitTitle
-			}
+		if s.inTitle && s.titleSubmenu {
+			s.titleSubmenu = false
+			s.titleHover = -1
 			s.dirty = true
 			return s.step, nil
 		}
@@ -481,11 +521,18 @@ func (s *Session) Pointer(op uint32, x, y int32) (core.Step, error) {
 		return s.step, nil
 	}
 
+	// Drag on Sound Config sliders
+	if op == ptrDrag && s.uiMode == uiConfigSound {
+		s.handleSoundSliderAt(px, py)
+		return s.step, nil
+	}
+
 	// Hover tracking
 	if op == ptrMove || op == ptrPress {
 		if s.inTitle {
+			btns := s.activeTitleButtons()
 			hov := -1
-			for i, b := range mainTitleButtons {
+			for i, b := range btns {
 				if px >= b.x && px < b.x+b.w && py >= b.y && py < b.y+b.h {
 					hov = i
 					break
@@ -494,6 +541,13 @@ func (s *Session) Pointer(op uint32, x, y int32) (core.Step, error) {
 			if hov != s.titleHover {
 				s.titleHover = hov
 				s.dirty = true
+			}
+			return s.step, nil
+		}
+		if s.uiMode != uiNone {
+			s.updateUIHover(px, py)
+			if op == ptrPress && s.uiMode == uiConfigSound {
+				s.handleSoundSliderAt(px, py)
 			}
 			return s.step, nil
 		}
@@ -512,7 +566,7 @@ func (s *Session) Pointer(op uint32, x, y int32) (core.Step, error) {
 			}
 			return s.step, nil
 		}
-		if s.msgVisible && !s.hideMsgBox && s.galleryMode == galleryNone && s.saveOverlay == saveOverlayNone {
+		if s.msgVisible && !s.hideMsgBox {
 			hov := -1
 			for i, tb := range dialogueToolbar {
 				if px >= tb.x-4 && px < tb.x+tb.w+4 && py >= tb.y-4 && py < tb.y+tb.h+4 {
@@ -532,13 +586,9 @@ func (s *Session) Pointer(op uint32, x, y int32) (core.Step, error) {
 		return s.step, nil
 	}
 
-	// Gallery clicks
-	if s.galleryMode != galleryNone {
-		return s.handleGalleryClick(px, py)
-	}
-	// Save/Load overlay clicks
-	if s.saveOverlay != saveOverlayNone {
-		return s.handleSaveClick(px, py)
+	// Native UI overlay clicks
+	if s.uiMode != uiNone {
+		return s.handleUIClick(px, py)
 	}
 	// Choice clicks
 	if s.step == core.StepAwaitChoice && len(s.choices) > 0 {
@@ -550,7 +600,7 @@ func (s *Session) Pointer(op uint32, x, y int32) (core.Step, error) {
 		}
 		return s.step, nil
 	}
-	// Dialogue toolbar clicks (with slight invisible touch padding)
+	// Dialogue toolbar clicks
 	if s.msgVisible && !s.hideMsgBox {
 		for _, tb := range dialogueToolbar {
 			if px >= tb.x-6 && px < tb.x+tb.w+6 && py >= tb.y-6 && py < tb.y+tb.h+6 {
@@ -568,9 +618,9 @@ func (s *Session) handleToolbarAction(act string) (core.Step, error) {
 	case "qload":
 		return s.Load(0)
 	case "save":
-		s.openSaveOverlay(saveOverlaySave)
+		s.openUI(uiSave, false)
 	case "load":
-		s.openSaveOverlay(saveOverlayLoad)
+		s.openUI(uiLoad, false)
 	case "auto":
 		s.requestHost("auto")
 	case "skip":
@@ -584,128 +634,329 @@ func (s *Session) handleToolbarAction(act string) (core.Step, error) {
 	case "hide":
 		s.hideMsgBox = true
 		s.dirty = true
-	case "settings":
-		s.requestHost("settings")
+	case "config":
+		s.openUI(uiConfigSound, false)
 	case "title":
 		s.enterTitle()
 	}
 	return s.step, nil
 }
 
-func (s *Session) handleGalleryClick(px, py int) (core.Step, error) {
-	if s.galleryMode == galleryView {
+func (s *Session) updateUIHover(px, py int) {
+	hov := -1
+	switch s.uiMode {
+	case uiGalleryCG, uiGalleryReplay:
+		for i := 0; i < 12; i++ {
+			fx, fy := galleryGridXY[i][0], galleryGridXY[i][1]
+			if px >= fx && px < fx+224 && py >= fy && py < fy+139 {
+				hov = i
+				break
+			}
+		}
+	case uiGalleryBGM:
+		for i := 0; i < 18; i++ {
+			col, row := i/9, i%9
+			x, y := 132+col*522, 109+row*50
+			if px >= x && px < x+496 && py >= y && py < y+44 {
+				hov = i
+				break
+			}
+		}
+	case uiSave, uiLoad:
+		for i := 0; i < 10; i++ {
+			x, y := saveSlotGridXY[i][0], saveSlotGridXY[i][1]
+			if px >= x && px < x+212 && py >= y && py < y+228 {
+				hov = i
+				break
+			}
+		}
+	}
+	if hov != s.uiHover {
+		s.uiHover = hov
+		s.dirty = true
+	}
+}
+
+func (s *Session) handleSoundSliderAt(px, py int) bool {
+	if px < 334 || px > 640 {
+		return false
+	}
+	for _, sl := range soundSliders {
+		if py >= sl.y-20 && py <= sl.y+24 {
+			v := clamp01(float64(px-354) / 266.0)
+			sl.set(s, v)
+			s.dirty = true
+			return true
+		}
+	}
+	return false
+}
+
+func (s *Session) handleUIClick(px, py int) (core.Step, error) {
+	// 1. Fullscreen CG viewer
+	if s.uiMode == uiGalleryCGView {
 		if s.galleryGroupIdx >= 0 && s.galleryGroupIdx < len(s.cgMetas) {
 			g := s.cgMetas[s.galleryGroupIdx]
 			if s.galleryVarIdx+1 < len(g.variants) {
 				s.galleryVarIdx++
 			} else {
-				s.galleryMode = galleryCG
+				s.uiMode = uiGalleryCG
 				s.bgMoviePath = ""
 			}
 			s.dirty = true
 		}
 		return s.step, nil
 	}
-	// Top bar tabs
-	if py >= 8 && py <= 58 {
-		if px >= 40 && px <= 180 {
-			s.galleryMode = galleryCG
-			s.galleryPage = 0
-			s.dirty = true
-			return s.step, nil
-		}
-		if px >= 200 && px <= 340 {
-			s.galleryMode = galleryRep
-			s.galleryPage = 0
-			s.dirty = true
-			return s.step, nil
-		}
-		if px >= 1100 && px <= 1250 {
-			s.enterTitle()
-			return s.step, nil
-		}
-	}
-	// Page buttons
-	if py >= 654 && py <= 710 {
-		if px >= 420 && px <= 540 && s.galleryPage > 0 {
-			s.galleryPage--
-			s.dirty = true
-			return s.step, nil
-		}
-		if px >= 740 && px <= 860 {
-			s.galleryPage++
-			s.dirty = true
-			return s.step, nil
-		}
-	}
-	// Grid items (4x3)
-	const cols, rows = 4, 3
-	const perPage = cols * rows
-	for slot := 0; slot < perPage; slot++ {
-		r, c := slot/cols, slot%cols
-		x, y, w, h := 60+c*295, 92+r*185, 270, 160
-		if px >= x && px < x+w && py >= y && py < y+h {
-			idx := s.galleryPage*perPage + slot
-			if s.galleryMode == galleryCG && idx < len(s.cgMetas) {
-				s.galleryGroupIdx = idx
-				s.galleryVarIdx = 0
-				s.galleryMode = galleryView
-				s.dirty = true
-			} else if s.galleryMode == galleryRep && idx < len(s.replays) {
-				return s.startReplay(idx)
-			}
-			return s.step, nil
-		}
-	}
-	return s.step, nil
-}
 
-func (s *Session) handleSaveClick(px, py int) (core.Step, error) {
-	if py >= 8 && py <= 58 && px >= 1100 && px <= 1250 {
-		s.saveOverlay = saveOverlayNone
-		if s.saveReturnTitle {
-			s.inTitle = true
-			s.step = core.StepAwaitTitle
-		}
-		s.dirty = true
-		return s.step, nil
-	}
-	if py >= 654 && py <= 710 {
-		if px >= 420 && px <= 540 && s.savePage > 0 {
-			s.savePage--
-			s.dirty = true
-			return s.step, nil
-		}
-		if px >= 740 && px <= 860 {
-			s.savePage++
-			s.dirty = true
-			return s.step, nil
-		}
-	}
-	const perPage = 8
-	for i := 0; i < perPage; i++ {
-		col := i % 2
-		row := i / 2
-		x, y, w, h := 60+col*590, 88+row*136, 565, 118
-		if px >= x && px < x+w && py >= y && py < y+h {
-			slot := uint32(s.savePage*perPage + i)
-			if s.saveOverlay == saveOverlaySave {
-				_ = s.Save(slot, "")
-				s.saveOverlay = saveOverlayNone
+	// 2. Gallery Screens (SYS_GalleryBase top 4 tabs + bottom 3 buttons)
+	if s.uiMode == uiGalleryCG || s.uiMode == uiGalleryReplay || s.uiMode == uiGalleryBGM {
+		// Top 4 tabs: GRAPHIC(388), SCENE(514), MUSIC(640), NMS(766), y=0..72
+		if py >= 0 && py <= 72 {
+			if px >= 388 && px < 514 {
+				s.uiMode = uiGalleryCG
+				s.galleryPage = 0
 				s.dirty = true
 				return s.step, nil
 			}
-			// Load mode
-			if step, err := s.Load(slot); err == nil {
-				return step, nil
+			if px >= 514 && px < 640 {
+				s.uiMode = uiGalleryReplay
+				s.galleryPage = 0
+				s.dirty = true
+				return s.step, nil
 			}
+			if px >= 640 && px < 766 {
+				s.uiMode = uiGalleryBGM
+				s.dirty = true
+				return s.step, nil
+			}
+			if px >= 766 && px < 892 {
+				s.uiMode = uiGalleryReplay
+				s.galleryPage = 0
+				s.dirty = true
+				return s.step, nil
+			}
+		}
+		// Bottom 3 buttons: QUIT(766), TITLE(892), BACK(1018), y=655..720
+		if py >= 655 {
+			if px >= 766 && px < 892 {
+				s.stopAudioAll()
+				s.requestHost("exit")
+				return s.step, nil
+			}
+			if px >= 892 && px < 1018 {
+				s.enterTitle()
+				return s.step, nil
+			}
+			if px >= 1018 && px < 1150 {
+				s.closeUI()
+				return s.step, nil
+			}
+		}
+		switch s.uiMode {
+		case uiGalleryCG:
+			// Page diamonds at y=92..156, x=435+p*59
+			totalPages := (len(s.cgMetas) + 11) / 12
+			if py >= 92 && py <= 156 {
+				for p := 0; p < totalPages; p++ {
+					bx := 435 + p*59
+					if px >= bx && px < bx+56 {
+						s.galleryPage = p
+						s.dirty = true
+						return s.step, nil
+					}
+				}
+			}
+			// 4x3 CG thumbnails
+			for slot := 0; slot < 12; slot++ {
+				fx, fy := galleryGridXY[slot][0], galleryGridXY[slot][1]
+				if px >= fx && px < fx+224 && py >= fy && py < fy+139 {
+					gi := s.galleryPage*12 + slot
+					if gi < len(s.cgMetas) {
+						s.galleryGroupIdx = gi
+						s.galleryVarIdx = 0
+						s.uiMode = uiGalleryCGView
+						s.dirty = true
+					}
+					return s.step, nil
+				}
+			}
+		case uiGalleryReplay:
+			totalPages := (len(s.replays) + 11) / 12
+			if py >= 92 && py <= 156 {
+				for p := 0; p < totalPages; p++ {
+					bx := 494 + p*59
+					if px >= bx && px < bx+56 {
+						s.galleryPage = p
+						s.dirty = true
+						return s.step, nil
+					}
+				}
+			}
+			for slot := 0; slot < 12; slot++ {
+				fx, fy := galleryGridXY[slot][0], galleryGridXY[slot][1]
+				if px >= fx && px < fx+224 && py >= fy && py < fy+139 {
+					ri := s.galleryPage*12 + slot
+					if ri < len(s.replays) {
+						return s.startReplay(ri)
+					}
+					return s.step, nil
+				}
+			}
+		case uiGalleryBGM:
+			for i := 0; i < 18; i++ {
+				col, row := i/9, i%9
+				x, y := 132+col*522, 109+row*50
+				if px >= x && px < x+496 && py >= y && py < y+44 {
+					s.playBGM(fmt.Sprintf("kizuna%02d.ogg", i+1))
+					s.dirty = true
+					return s.step, nil
+				}
+			}
+			if px >= 605 && px <= 675 && py >= 560 && py <= 630 {
+				s.stopBGM("*")
+				s.dirty = true
+				return s.step, nil
+			}
+		}
+		return s.step, nil
+	}
+
+	// 3. Config / Save / Load Screens (sys_config_base top 8 tabs + bottom 4 buttons)
+	if py >= 0 && py <= 72 {
+		if px >= 136 && px < 262 {
+			s.uiMode = uiConfigSystem
+			s.dirty = true
 			return s.step, nil
+		}
+		if px >= 262 && px < 388 {
+			s.uiMode = uiConfigSystem
+			s.dirty = true
+			return s.step, nil
+		}
+		if px >= 388 && px < 514 {
+			s.uiMode = uiConfigSound
+			s.dirty = true
+			return s.step, nil
+		}
+		if px >= 514 && px < 640 && !s.uiReturnToTitle {
+			s.uiMode = uiSave
+			s.dirty = true
+			return s.step, nil
+		}
+		if px >= 640 && px < 766 {
+			s.uiMode = uiLoad
+			s.dirty = true
+			return s.step, nil
+		}
+	}
+	// Bottom 4 buttons: QUIT(640), TITLE(766), DEFAULT(892), BACK(1018)
+	if py >= 655 {
+		if px >= 640 && px < 766 {
+			s.stopAudioAll()
+			s.requestHost("exit")
+			return s.step, nil
+		}
+		if px >= 766 && px < 892 {
+			s.enterTitle()
+			return s.step, nil
+		}
+		if px >= 892 && px < 1018 {
+			// Reset audio defaults
+			s.masterVol = 1.0
+			s.bgmVol = 0.85
+			s.seVol = 0.90
+			s.voiceVol = 0.95
+			s.applyAudioVolumes()
+			s.dirty = true
+			return s.step, nil
+		}
+		if px >= 1018 && px < 1150 {
+			s.closeUI()
+			return s.step, nil
+		}
+	}
+
+	switch s.uiMode {
+	case uiConfigSound:
+		if s.handleSoundSliderAt(px, py) {
+			return s.step, nil
+		}
+		if px >= 670 && px <= 1030 && py >= 420 && py <= 466 {
+			s.requestHost("settings")
+			return s.step, nil
+		}
+	case uiConfigSystem:
+		if py >= 160 && py <= 202 {
+			if px >= 520 && px <= 650 {
+				s.showMessageFrame = true
+				s.dirty = true
+			} else if px >= 670 && px <= 800 {
+				s.showMessageFrame = false
+				s.dirty = true
+			}
+		} else if py >= 230 && py <= 272 {
+			if px >= 520 && px <= 650 && !s.autoMode {
+				s.requestHost("auto")
+			} else if px >= 670 && px <= 800 && s.autoMode {
+				s.requestHost("auto")
+			}
+		} else if py >= 300 && py <= 342 {
+			if px >= 520 && px <= 650 && !s.skipMode {
+				s.requestHost("skip")
+			} else if px >= 670 && px <= 800 && s.skipMode {
+				s.requestHost("skip")
+			}
+		} else if py >= 370 && py <= 412 {
+			if px >= 520 && px <= 650 {
+				s.fullUnlock = true
+				s.dirty = true
+			} else if px >= 670 && px <= 800 {
+				s.fullUnlock = false
+				s.dirty = true
+			}
+		} else if px >= 520 && px <= 800 && py >= 455 && py <= 501 {
+			s.requestHost("settings")
+		}
+	case uiSave, uiLoad:
+		// 10 page diamonds at x=317+p*59, y=96
+		if py >= 92 && py <= 156 {
+			for p := 0; p < 10; p++ {
+				bx := 317 + p*59
+				if px >= bx && px < bx+56 {
+					s.savePage = p
+					s.dirty = true
+					return s.step, nil
+				}
+			}
+		}
+		// 10 slot cards (5x2)
+		for i := 0; i < 10; i++ {
+			x, y := saveSlotGridXY[i][0], saveSlotGridXY[i][1]
+			if px >= x && px < x+212 && py >= y && py < y+228 {
+				slot := uint32(s.savePage*10 + i)
+				if s.uiMode == uiSave {
+					_ = s.Save(slot, "")
+					s.closeUI()
+					return s.step, nil
+				}
+				if step, err := s.Load(slot); err == nil {
+					return step, nil
+				}
+				return s.step, nil
+			}
 		}
 	}
 	return s.step, nil
 }
 
 // --- Audio Helpers (Strictly Isolated Channels, Sentinel 0xFFFFFFFF) ---
+
+func (s *Session) applyAudioVolumes() {
+	s.audioQueue = append(s.audioQueue,
+		core.AudioEvent{Kind: audioKindVolume, Volume: s.masterVol * s.bgmVol, Channel: audioChBGM, Group: audioNoTarget},
+		core.AudioEvent{Kind: audioKindVolume, Volume: s.masterVol * s.voiceVol, Channel: audioChVoice, Group: audioNoTarget},
+	)
+}
 
 func (s *Session) playBGM(name string) {
 	p, err := s.assets.materializeAudio(name)
@@ -716,7 +967,7 @@ func (s *Session) playBGM(name string) {
 	s.audioQueue = append(s.audioQueue, core.AudioEvent{
 		Kind:    audioKindBGM,
 		Path:    p,
-		Volume:  s.bgmVol,
+		Volume:  s.masterVol * s.bgmVol,
 		Loop:    true,
 		Channel: audioChBGM,
 		Group:   audioNoTarget,
@@ -743,7 +994,7 @@ func (s *Session) playVoice(name string) {
 	s.audioQueue = append(s.audioQueue, core.AudioEvent{
 		Kind:    audioKindVoice,
 		Path:    p,
-		Volume:  s.voiceVol,
+		Volume:  s.masterVol * s.voiceVol,
 		Loop:    false,
 		Channel: audioChVoice,
 		Group:   audioNoTarget,
@@ -780,7 +1031,7 @@ func (s *Session) playSE(slot, name string, loop bool) {
 	s.audioQueue = append(s.audioQueue, core.AudioEvent{
 		Kind:    audioKindSE,
 		Path:    p,
-		Volume:  s.seVol,
+		Volume:  s.masterVol * s.seVol,
 		Loop:    loop,
 		Channel: ch,
 		Group:   audioNoTarget,
@@ -920,7 +1171,7 @@ func (s *Session) Audio() []core.AudioEvent {
 
 func (s *Session) Text() core.TextState {
 	await := uint32(0)
-	if s.step == core.StepAwaitInput {
+	if s.step == core.StepAwaitInput && s.uiMode == uiNone {
 		await = 1
 	}
 	return core.TextState{
@@ -931,8 +1182,6 @@ func (s *Session) Text() core.TextState {
 }
 
 func (s *Session) Choices() []core.Choice {
-	// Native choices are rendered directly on canvas (EngineMessageWindow = true),
-	// so return nil here to prevent Flutter from stacking a duplicate choice overlay.
 	return nil
 }
 
@@ -946,7 +1195,7 @@ func (s *Session) State() core.State {
 		PC:                   pc,
 		Animating:            s.animating(),
 		WaitMs:               uint32(s.waitTimerMs),
-		MessageWindowVisible: s.msgVisible && !s.hideMsgBox,
+		MessageWindowVisible: s.msgVisible && !s.hideMsgBox && s.uiMode == uiNone,
 		EngineMessageWindow:  true,
 		ReplayActive:         s.inReplay,
 		HostRequest:          s.hostReq,
@@ -992,7 +1241,7 @@ func (s *Session) PressKey(code uint32) (core.Step, error) {
 }
 
 func (s *Session) Wheel(delta int32) (core.Step, error) {
-	if s.galleryMode != galleryNone {
+	if s.uiMode == uiGalleryCG || s.uiMode == uiGalleryReplay {
 		if delta > 0 {
 			s.galleryPage++
 		} else if delta < 0 && s.galleryPage > 0 {
@@ -1001,7 +1250,7 @@ func (s *Session) Wheel(delta int32) (core.Step, error) {
 		s.dirty = true
 		return s.step, nil
 	}
-	if delta < 0 && !s.inTitle && s.saveOverlay == saveOverlayNone {
+	if delta < 0 && !s.inTitle && s.uiMode == uiNone {
 		s.requestHost("backlog")
 	}
 	return s.step, nil

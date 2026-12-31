@@ -270,4 +270,35 @@ func TestEndToEndSkinToneBgMovieAndSaveLoad(t *testing.T) {
 	if s.Text().Text != "你好世界" || s.State().BgMovie != "" {
 		t.Fatalf("Load(1) restored wrong state: text=%+v bgMovie=%q", s.Text(), s.State().BgMovie)
 	}
+
+	// 6. Verify 1:1 Title -> Gallery 5-button submenu & Native Sound Config (no crash!).
+	s.enterTitle()
+	if len(s.TitleMenu()) != 6 {
+		t.Fatalf("expected 6 main title buttons, got %d", len(s.TitleMenu()))
+	}
+	if _, err := s.SelectTitleItem("museum"); err != nil {
+		t.Fatal(err)
+	}
+	if len(s.TitleMenu()) != 5 || s.TitleMenu()[0].Key != "gallery_cg" {
+		t.Fatalf("expected 5 gallery submenu buttons, got %+v", s.TitleMenu())
+	}
+	if _, err := s.SelectTitleItem("gallery_back"); err != nil {
+		t.Fatal(err)
+	}
+	if len(s.TitleMenu()) != 6 {
+		t.Fatalf("expected back to 6 main title buttons")
+	}
+	// Config opens native Sound Config UI directly instead of crashing host router.
+	if _, err := s.SelectTitleItem("config"); err != nil {
+		t.Fatal(err)
+	}
+	if s.uiMode != uiConfigSound {
+		t.Fatalf("expected uiConfigSound, got %d", s.uiMode)
+	}
+	// Drag BGM slider and verify Compose succeeds cleanly.
+	_, _ = s.Pointer(ptrDrag, 487, 167)
+	dirty, err = s.Compose(unsafe.Pointer(&buf[0]), len(buf))
+	if err != nil || !dirty {
+		t.Fatalf("Compose in uiConfigSound failed: dirty=%v err=%v", dirty, err)
+	}
 }

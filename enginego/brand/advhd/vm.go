@@ -180,7 +180,7 @@ func (s *Session) stepVM(budget int) (core.Step, error) {
 		s.step = core.StepAwaitTitle
 		return s.step, nil
 	}
-	if s.galleryMode != galleryNone || s.saveOverlay != saveOverlayNone {
+	if s.uiMode != uiNone {
 		s.step = core.StepAwaitInput
 		return s.step, nil
 	}
@@ -201,7 +201,7 @@ func (s *Session) stepVM(budget int) (core.Step, error) {
 	for steps := 0; steps < budget; steps++ {
 		if len(s.stack) == 0 {
 			if s.inReplay {
-				s.returnToTitle()
+				s.openUI(uiGalleryReplay, true)
 				return s.step, nil
 			}
 			s.returnToTitle()
@@ -735,9 +735,9 @@ func (s *Session) execInstr(in ws2Instr) (bool, error) {
 
 	case 0x1B: // System menu
 		if s.vars[99] == 101 {
-			s.openSaveOverlay(saveOverlayLoad)
+			s.openUI(uiLoad, s.inTitle)
 		} else {
-			s.requestHost("settings")
+			s.openUI(uiConfigSound, s.inTitle)
 		}
 		return true, nil
 
@@ -760,7 +760,7 @@ func (s *Session) execInstr(in ws2Instr) (bool, error) {
 				s.vars[99] = 0
 			}
 		case "openGalleryTitle", "openGallery":
-			s.openGallery(galleryCG)
+			s.openUI(uiGalleryCG, true)
 			return true, nil
 		}
 	}
