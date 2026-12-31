@@ -158,17 +158,21 @@ def patch_iet_parser(root: pathlib.Path) -> None:
     p = root / "src/script/iet_parser.cpp"
     src = p.read_text(encoding="utf-8")
     old_eq = (
+        "        if (!read_token(key)) { ++i; continue; }\n"
         "        if (i < body.size() && body[i] == '=') {\n"
         "            ++i;\n"
         "            std::string val;\n"
     )
     new_eq = (
-        "        if (i < body.size() && body[i] == '=') {\n"
-        "            ++i;\n"
+        "        if (!read_token(key)) { ++i; continue; }\n"
+        "        size_t j = i;\n"
+        "        while (j < body.size() && std::isspace(static_cast<unsigned char>(body[j]))) ++j;\n"
+        "        if (j < body.size() && body[j] == '=') {\n"
+        "            i = j + 1;\n"
         "            while (i < body.size() && std::isspace(static_cast<unsigned char>(body[i]))) ++i;\n"
         "            std::string val;\n"
     )
-    src = replace_once(src, old_eq, new_eq, "iet_parser.cpp skip space after =")
+    src = replace_once(src, old_eq, new_eq, "iet_parser.cpp skip space around =")
     p.write_text(src, encoding="utf-8")
 
 
@@ -273,7 +277,42 @@ def patch_asb_parser(root: pathlib.Path) -> None:
     )
     csrc = replace_once(csrc, old_calllua, new_calllua, "asb_parser.cpp calllua/jump/call $var and TEXT->print")
 
-    # 3) ParseIetScript: trim leading whitespace for structural tokens/comments and split inline [tags] on text lines
+    # 3) ParseIetScript: multi-line [tag ... ] accumulator, trimmed comments/blocks, inline [tag] splitting
+    old_parse_head = """    size_t pos = 0;
+    bool in_lua = false;
+    bool in_block_comment = false;
+    std::string lua_code;"""
+    new_parse_head = """    size_t pos = 0;
+    bool in_lua = false;
+    bool in_block_comment = false;
+    bool in_multiline_tag = false;
+    bool tag_in_quote = false;
+    size_t tag_depth = 0;
+    std::string tag_buf;
+    std::string lua_code;
+    auto strip_inline_slash_comment = [](const std::string &s) -> std::string {
+        bool iq = false;
+        size_t end = s.size();
+        for (size_t idx = 0; idx < s.size(); ++idx) {
+            if (s[idx] == '"') { iq = !iq; continue; }
+            if (!iq && idx + 1 < s.size() && s[idx] == '/' && s[idx + 1] == '/') {
+                end = idx;
+                break;
+            }
+        }
+        while (end > 0 && (s[end - 1] == ' ' || s[end - 1] == '\\t')) --end;
+        return s.substr(0, end);
+    };
+    auto update_bracket_depth = [](const std::string &s, bool &iq, size_t &depth) {
+        for (char c : s) {
+            if (iq) { if (c == '"') iq = false; continue; }
+            if (c == '"') { iq = true; continue; }
+            if (c == '[') ++depth;
+            else if (c == ']' && depth > 0) --depth;
+        }
+    };"""
+    csrc = replace_once(csrc, old_parse_head, new_parse_head, "asb_parser.cpp ParseIetScript multiline state")
+
     old_loop_body = """        if (in_lua) {
             if (line == "[/lua]") {
                 AsbLine l;
@@ -354,41 +393,68 @@ def patch_asb_parser(root: pathlib.Path) -> None:
         emit(std::move(l));"""
 
     new_loop_body = """        const size_t lead = line.find_first_not_of(" \\t");
-        const std::string tline = (lead == std::string::npos) ? std::string() : line.substr(lead);
-        if (in_lua) {
-            if (tline == "[/lua]") {
-                AsbLine l;
-                l.command = "\\x02LUA";
-                l.attrs.emplace_back("code", lua_code);
-                emit(std::move(l));
-                in_lua = false;
-            } else {
-                lua_code += line;
-                lua_code += '\\n';
+        std::string tline = (lead == std::string::npos) ? std::string() : line.substr(lead);
+        if (in_multiline_tag) {
+            const std::string piece = strip_inline_slash_comment(tline);
+            if (!piece.empty() && piece[0] != ';') {
+                if (!tag_buf.empty()) tag_buf += ' ';
+                tag_buf += piece;
+                update_bracket_depth(piece, tag_in_quote, tag_depth);
             }
-            continue;
+            if (tag_depth > 0) continue;
+            in_multiline_tag = false;
+            tline = std::move(tag_buf);
+            tag_buf.clear();
+        } else {
+            if (in_lua) {
+                if (tline == "[/lua]") {
+                    AsbLine l;
+                    l.command = "\\x02LUA";
+                    l.attrs.emplace_back("code", lua_code);
+                    emit(std::move(l));
+                    in_lua = false;
+                } else {
+                    lua_code += line;
+                    lua_code += '\\n';
+                }
+                continue;
+            }
+            // /* */ block comment (macro.iet comments out its deprecated macros
+            // this way — including a second, dead *終端 definition).
+            if (in_block_comment) {
+                if (line.find("*/") != std::string::npos) in_block_comment = false;
+                continue;
+            }
+            if (tline.rfind("/*", 0) == 0) {
+                if (tline.find("*/") == std::string::npos) in_block_comment = true;
+                continue;
+            }
+            // comment / blank (handle indented // and ; comments as well as column-0)
+            if (tline.empty() || tline.rfind("//", 0) == 0 || tline[0] == ';') continue;
+            if (tline.size() > 1 && tline[0] == '*') {
+                AsbLine l;
+                l.is_label = true;
+                l.command = tline.substr(1);
+                out->labels.emplace_back(l.command, out->lines.size());
+                out->lines.push_back(std::move(l));
+                continue;
+            }
+            if (tline == "[lua]") { in_lua = true; lua_code.clear(); continue; }
+            // Start of a multi-line bracket tag (e.g. [font\\n  face = "..."\\n])
+            if (tline.front() == '[') {
+                const std::string first_piece = strip_inline_slash_comment(tline);
+                bool iq = false;
+                size_t d = 0;
+                update_bracket_depth(first_piece, iq, d);
+                if (d > 0) {
+                    in_multiline_tag = true;
+                    tag_in_quote = iq;
+                    tag_depth = d;
+                    tag_buf = first_piece;
+                    continue;
+                }
+            }
         }
-        // /* */ block comment (macro.iet comments out its deprecated macros
-        // this way — including a second, dead *終端 definition).
-        if (in_block_comment) {
-            if (line.find("*/") != std::string::npos) in_block_comment = false;
-            continue;
-        }
-        if (tline.rfind("/*", 0) == 0) {
-            if (tline.find("*/") == std::string::npos) in_block_comment = true;
-            continue;
-        }
-        // comment / blank (handle indented // and ; comments as well as column-0)
-        if (tline.empty() || tline.rfind("//", 0) == 0 || tline[0] == ';') continue;
-        if (tline.size() > 1 && tline[0] == '*') {
-            AsbLine l;
-            l.is_label = true;
-            l.command = tline.substr(1);
-            out->labels.emplace_back(l.command, out->lines.size());
-            out->lines.push_back(std::move(l));
-            continue;
-        }
-        if (tline == "[lua]") { in_lua = true; lua_code.clear(); continue; }
         if (tline.size() >= 2 && tline.front() == '[') {
             // Split the physical line into its bracket groups: text .iet
             // scripts put a whole one-line branch on a single line
@@ -492,12 +558,107 @@ def patch_lua_engine(root: pathlib.Path) -> None:
     )
     hsrc = replace_once(
         hsrc,
+        "    void StoreLyevent(const std::string &id,\n"
+        "                      const std::vector<std::pair<std::string, std::string>> &attrs) {\n"
+        "        std::string ty = \"click\";\n"
+        "        bool handler = false;\n"
+        "        const std::string *mode = nullptr;\n"
+        "        for (const auto &kv : attrs) {\n"
+        "            if (kv.first == \"type\") ty = kv.second;\n"
+        "            else if (kv.first == \"mode\") mode = &kv.second;\n"
+        "            else if (kv.first == \"function\" || kv.first == \"click\" ||\n"
+        "                     kv.first == \"over\" || kv.first == \"out\" ||\n"
+        "                     kv.first == \"handler\")\n"
+        "                handler = true;\n"
+        "        }\n"
+        "        auto &e = lyevents_[id][ty];\n"
+        "        if (handler || !e.has_handler) e.attrs = attrs;\n"
+        "        e.has_handler = e.has_handler || handler;\n"
+        "        if (mode) {\n"
+        "            e.enabled = *mode != \"disable\";\n"
+        "            e.mode_seq = ++lyevent_seq_;\n"
+        "        }\n"
+        "    }\n",
+        "    void StoreLyevent(const std::string &id,\n"
+        "                      const std::vector<std::pair<std::string, std::string>> &attrs) {\n"
+        "        std::string ty = \"click\";\n"
+        "        bool has_type = false;\n"
+        "        bool handler = false;\n"
+        "        const std::string *mode = nullptr;\n"
+        "        for (const auto &kv : attrs) {\n"
+        "            if (kv.first == \"type\" && !kv.second.empty()) { ty = kv.second; has_type = true; }\n"
+        "            else if (kv.first == \"mode\") mode = &kv.second;\n"
+        "            else if (kv.first == \"function\" || kv.first == \"click\" ||\n"
+        "                     kv.first == \"over\" || kv.first == \"out\" ||\n"
+        "                     kv.first == \"handler\")\n"
+        "                handler = true;\n"
+        "        }\n"
+        "        const std::string pre = id + \".\";\n"
+        "        auto clear_hover_if_under = [&]() {\n"
+        "            if (!hover_id_.empty() && (hover_id_ == id || hover_id_.compare(0, pre.size(), pre) == 0)) {\n"
+        "                hover_id_.clear();\n"
+        "            }\n"
+        "        };\n"
+        "        if (mode && *mode == \"reset\") {\n"
+        "            for (auto it = lyevents_.begin(); it != lyevents_.end();) {\n"
+        "                if (it->first == id || it->first.compare(0, pre.size(), pre) == 0) {\n"
+        "                    if (has_type) {\n"
+        "                        it->second.erase(ty);\n"
+        "                        if (it->second.empty()) it = lyevents_.erase(it);\n"
+        "                        else ++it;\n"
+        "                    } else {\n"
+        "                        it = lyevents_.erase(it);\n"
+        "                    }\n"
+        "                } else {\n"
+        "                    ++it;\n"
+        "                }\n"
+        "            }\n"
+        "            clear_hover_if_under();\n"
+        "            return;\n"
+        "        }\n"
+        "        auto &e = lyevents_[id][ty];\n"
+        "        if (handler || !e.has_handler) e.attrs = attrs;\n"
+        "        e.has_handler = e.has_handler || handler;\n"
+        "        if (mode) {\n"
+        "            e.enabled = *mode != \"disable\";\n"
+        "            e.mode_seq = ++lyevent_seq_;\n"
+        "            if (*mode == \"init\" || *mode == \"disable\") clear_hover_if_under();\n"
+        "        }\n"
+        "    }\n",
+        "lua_engine.h StoreLyevent reset/hover clear",
+    )
+    hsrc = replace_once(
+        hsrc,
         "    std::map<std::string, std::map<std::string, std::string>> font_of_;\n",
         "    std::map<std::string, std::map<std::string, std::string>> font_of_;\n"
         "    std::map<std::string, std::vector<std::optional<std::map<std::string, std::string>>>> font_stack_;\n",
         "lua_engine.h font_stack_",
     )
     hp.write_text(hsrc, encoding="utf-8")
+
+    # lua_tags_layer.cpp: allow mode=enable/disable/reset/init updates on non-click lyevents and clear stale hover_id_ on lydel
+    lp = root / "src/script/lua_tags_layer.cpp"
+    lsrc = lp.read_text(encoding="utf-8")
+    lsrc = replace_once(
+        lsrc,
+        "    const std::string ty = m.count(\"type\") && !m[\"type\"].empty() ? m[\"type\"] : \"click\";\n"
+        "    if (ty != \"click\" && lyevents_.count(m[\"id\"]) &&\n"
+        "        lyevents_.at(m[\"id\"]).count(ty))\n"
+        "        return true;\n"
+        "    StoreLyevent(m[\"id\"], {m.begin(), m.end()});\n",
+        "    StoreLyevent(m[\"id\"], {m.begin(), m.end()});\n",
+        "lua_tags_layer.cpp TagLyEvent allow non-click mode updates",
+    )
+    lsrc = replace_once(
+        lsrc,
+        "    for (auto it = lyevents_.begin(); it != lyevents_.end();) {\n",
+        "    if (!hover_id_.empty() && (hover_id_ == lid || hover_id_.compare(0, pre.size(), pre) == 0)) {\n"
+        "        hover_id_.clear();\n"
+        "    }\n"
+        "    for (auto it = lyevents_.begin(); it != lyevents_.end();) {\n",
+        "lua_tags_layer.cpp TagLyDel clear hover_id_",
+    )
+    lp.write_text(lsrc, encoding="utf-8")
 
     # lua_tag_dispatch.cpp: wire macroadd -> TagMacroAdd and /font -> TagFontClose
     dp = root / "src/script/lua_tag_dispatch.cpp"
@@ -652,6 +813,20 @@ def patch_lua_engine(root: pathlib.Path) -> None:
         "    // Windows MSVC RAND_MAX is 32767 (16-bit); legacy iMel rand(no) divides by 32768.\n"
         "    lua_pushinteger(L, static_cast<lua_Integer>(rand() & 0x7FFF));\n",
         "lua_engine.cpp 16-bit l_random",
+    )
+
+    esrc = replace_once(
+        esrc,
+        "    std::string ty;\n"
+        "    for (const auto &kv : attrs)\n"
+        "        if (kv.first == \"type\") ty = kv.second;\n"
+        "    if (ty.empty()) ty = \"click\";\n"
+        "    if (ty != \"click\" && self->lyevents_.count(id) &&\n"
+        "        self->lyevents_.at(id).count(ty))\n"
+        "        return 0;\n"
+        "    self->StoreLyevent(id, attrs);\n",
+        "    self->StoreLyevent(id, attrs);\n",
+        "lua_engine.cpp l_lyevent allow non-click mode updates",
     )
 
     old_click_over = """    if (id != hover_id_)

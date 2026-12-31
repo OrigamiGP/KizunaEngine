@@ -89,18 +89,51 @@ std::vector<uint8_t> BuildPack(const std::vector<FileSpec> &files) {
 } // namespace
 
 int main() {
-    // 1) ParseIetInstruction tolerates whitespace after '=' (e.g. x= -400)
+    // 1) ParseIetInstruction tolerates whitespace before & after '=' (e.g. face = "a.ttf", x= -400)
     {
         std::string tag;
         std::vector<std::pair<std::string, std::string>> attrs;
-        artc::ParseIetInstruction("ev ev01 x= -400 y=-100", tag, attrs);
-        std::string xv, yv;
+        artc::ParseIetInstruction("ev ev01 face   = \"a.ttf\" x= -400 y=-100", tag, attrs);
+        std::string fv, xv, yv;
         for (const auto &kv : attrs) {
+            if (kv.first == "face") fv = kv.second;
             if (kv.first == "x") xv = kv.second;
             if (kv.first == "y") yv = kv.second;
         }
-        Check(tag == "ev" && xv == "-400" && yv == "-100",
-              "ParseIetInstruction parses whitespace after '='");
+        Check(tag == "ev" && fv == "a.ttf" && xv == "-400" && yv == "-100",
+              "ParseIetInstruction parses whitespace around '='");
+    }
+
+    // 1b) ParseIetScript joins multi-line [font ... ] tags with inline // comments
+    {
+        const std::string raw =
+            "[chgmsg id=\"600.2.100\"]\n"
+            "\t[font\n"
+            "\t\tface         = \"image/font/KizunaVN.ttf\"\n"
+            "\t\tleft         = \"352\"\t//372\n"
+            "\t\twidth        = \"320\"\t// 280\n"
+            "\t\tsize         = \"20\"\n"
+            "\t]\n"
+            "[/chgmsg]\n";
+        artc::AsbScript script;
+        Check(artc::ParseIetScript(raw, &script), "ParseIetScript parses multi-line [font] tag");
+        bool saw_font = false, saw_text = false;
+        std::string fface, fleft, fwidth, fsize;
+        for (const auto &ln : script.lines) {
+            if (ln.command == "\x01TEXT") saw_text = true;
+            if (ln.command == "font") {
+                saw_font = true;
+                for (const auto &kv : ln.attrs) {
+                    if (kv.first == "face") fface = kv.second;
+                    if (kv.first == "left") fleft = kv.second;
+                    if (kv.first == "width") fwidth = kv.second;
+                    if (kv.first == "size") fsize = kv.second;
+                }
+            }
+        }
+        Check(saw_font && !saw_text && fface == "image/font/KizunaVN.ttf" &&
+                  fleft == "352" && fwidth == "320" && fsize == "20",
+              "multi-line [font] parses attrs cleanly with zero TEXT leakage");
     }
 
     // 2) ParseIetScript trims indented comments, ; comments, indented [lua]/[/lua],
@@ -255,14 +288,21 @@ end
     )", "verify legacy boot/text/macro/filter"),
           "all legacy boot/text/macro/filter assertions passed");
 
-    // 4) Standalone rollover event fires before click on touch
+    // 4) Standalone rollover event survives group disable -> enable & fires before click,
+    //    and mode="reset" clears all event types under the subtree.
     Check(ctx.lua().DoString(R"(
         e:tag{"lyc", id="500.1.0", width=100, height=50, color="FFFFFFFF"}
         e:tag{"lyprop", id="500.1.0", left=10, top=10}
         e:tag{"lyevent", id="500.1.0", type="click", mode="init", handler="calllua", ["function"]="on_click", lua="on_click", com="btn_page2"}
         e:tag{"lyevent", id="500.1.0", type="rollover", mode="init", handler="calllua", ["function"]="on_over", com="btn_page2"}
-    )", "register standalone rollover+click"),
-          "registered standalone rollover+click button");
+        e:tag{"lyevent", id="500.1.0", type="click", mode="disable"}
+        e:tag{"lyevent", id="500.1.0", type="rollover", mode="disable"}
+        e:tag{"lyevent", id="500", type="click", mode="disable"}
+        e:tag{"lyevent", id="500", type="rollover", mode="disable"}
+        e:tag{"lyevent", id="500", type="click", mode="enable"}
+        e:tag{"lyevent", id="500", type="rollover", mode="enable"}
+    )", "register standalone rollover+click with disable/enable"),
+          "registered standalone rollover+click button with group disable->enable");
     for (auto &l : const_cast<std::vector<artc::Layer> &>(ctx.compositor().Layers())) {
         if (l.id == "500.1.0") {
             l.texture = 1;
@@ -273,10 +313,18 @@ end
     ctx.lua().ClickAt(50.f, 30.f);
     ctx.lua().RunEnterFrame();
     Check(ctx.lua().DoString(R"(
-        assert(touch_cursor == "btn_page2", "standalone rollover fired on touch click")
+        assert(touch_cursor == "btn_page2", "standalone rollover re-enabled after group disable->enable")
         assert(clicked_cursor == "btn_page2", "click handler observed cursor set by rollover")
-    )", "verify touch rollover"),
-          "standalone rollover fires before click on touch");
+        touch_cursor = nil; clicked_cursor = nil
+        e:tag{"lyevent", id="500", mode="reset"}
+    )", "verify touch rollover and reset"),
+          "standalone rollover fires after group disable->enable and reset clears events");
+    ctx.lua().ClickAt(50.f, 30.f);
+    ctx.lua().RunEnterFrame();
+    Check(ctx.lua().DoString(R"(
+        assert(touch_cursor == nil and clicked_cursor == nil, "mode=reset cleared all 500.* events")
+    )", "verify mode=reset"),
+          "mode=reset removed all click & rollover handlers under 500");
 
     // 5) Font stack: [font size=32 color=...] ... [/font] preserves base layer geometry
     {
