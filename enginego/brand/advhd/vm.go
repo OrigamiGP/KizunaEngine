@@ -346,6 +346,9 @@ func (s *Session) execInstr(in ws2Instr) (bool, error) {
 	case 0x6E, 0x75: // Token assign/copy (@STKEYNAME <- "st03")
 		s.tokens[in.S[0]] = s.resolveToken(in.S[1])
 
+	case 0x6F: // Clear token variable
+		delete(s.tokens, in.S[0])
+
 	case 0x73: // Flag = (layer S0 currently shows graphic S1)
 		key := strings.ToLower(s.resolveToken(in.S[0]))
 		want := strings.ToUpper(in.S[1])
@@ -820,7 +823,7 @@ func (s *Session) buildCatalogs() {
 							pendingFrames = append(pendingFrames, ins.U16[0])
 						}
 					case "openCgBrowser":
-						if curGroup != nil && ins.S[1] != "" {
+						if curGroup != nil && ins.S[1] != "" && s.assets.hasGraphic(ins.S[1]) {
 							curGroup.variants = append(curGroup.variants, cgVariantMeta{
 								pna:    strings.ToUpper(ins.S[1]),
 								frames: append([]uint16(nil), pendingFrames...),
@@ -829,7 +832,7 @@ func (s *Session) buildCatalogs() {
 						}
 						pendingFrames = nil
 					case "openMoveBrowser":
-						if curGroup != nil && ins.S[1] != "" {
+						if curGroup != nil && ins.S[1] != "" && s.assets.resolveVideo(ins.S[1]) != "" {
 							curGroup.variants = append(curGroup.variants, cgVariantMeta{
 								movie:  strings.ToUpper(ins.S[1]),
 								flagID: curFlag,

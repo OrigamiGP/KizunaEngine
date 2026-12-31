@@ -29,8 +29,9 @@ const (
 	uiConfigSystem  = 5
 	uiConfigSound   = 6
 	uiSave          = 7
-	uiLoad          = 8
-	uiConfigText    = 9
+	uiLoad           = 8
+	uiConfigText     = 9
+	uiConfigShortcut = 10
 )
 
 // ComposeWritesBGRA declares that Compose writes RGBA8888 directly for Flutter,
@@ -391,7 +392,9 @@ func (s *Session) Compose(dst unsafe.Pointer, n int) (bool, error) {
 
 	switch s.uiMode {
 	case uiGalleryCG:
-		if s.classic1024 {
+		if s.shirabe1024 {
+			s.renderGalleryCGShirabe(s.frame)
+		} else if s.classic1024 {
 			s.renderGalleryCG1024(s.frame)
 		} else {
 			s.renderGalleryCG(s.frame)
@@ -399,44 +402,60 @@ func (s *Session) Compose(dst unsafe.Pointer, n int) (bool, error) {
 	case uiGalleryCGView:
 		s.renderGalleryCGView(s.frame)
 	case uiGalleryReplay:
-		if s.classic1024 {
+		if s.shirabe1024 {
+			s.renderGalleryReplayShirabe(s.frame)
+		} else if s.classic1024 {
 			s.renderGalleryReplay1024(s.frame)
 		} else {
 			s.renderGalleryReplay(s.frame)
 		}
 	case uiGalleryBGM:
-		if s.classic1024 {
+		if s.shirabe1024 {
+			s.renderGalleryBGMShirabe(s.frame)
+		} else if s.classic1024 {
 			s.renderGalleryBGM1024(s.frame)
 		} else {
 			s.renderGalleryBGM(s.frame)
 		}
 	case uiConfigSystem:
-		if s.classic1024 {
+		if s.shirabe1024 {
+			s.renderConfigSystemShirabe(s.frame)
+		} else if s.classic1024 {
 			s.renderConfig1024(s.frame)
 		} else {
 			s.renderConfigSystem(s.frame)
 		}
 	case uiConfigText:
-		if s.classic1024 {
+		if s.shirabe1024 {
+			s.renderConfigTextShirabe(s.frame)
+		} else if s.classic1024 {
 			s.renderConfig1024(s.frame)
 		} else {
 			s.renderConfigText(s.frame)
 		}
 	case uiConfigSound:
-		if s.classic1024 {
+		if s.shirabe1024 {
+			s.renderConfigSoundShirabe(s.frame)
+		} else if s.classic1024 {
 			s.renderConfig1024(s.frame)
 		} else {
 			s.renderConfigSound(s.frame)
 		}
+	case uiConfigShortcut:
+		s.renderConfigShortcutShirabe(s.frame)
 	case uiSave, uiLoad:
-		if s.classic1024 {
+		if s.shirabe1024 {
+			s.renderConfigSaveLoadShirabe(s.frame)
+		} else if s.classic1024 {
 			s.renderConfigSaveLoad1024(s.frame)
 		} else {
 			s.renderConfigSaveLoad(s.frame)
 		}
 	default:
 		if s.inTitle {
-			if s.classic1024 {
+			if s.shirabe1024 {
+				s.renderTitleScreenShirabe(s.frame)
+			} else if s.classic1024 {
 				s.renderTitleScreen1024(s.frame)
 			} else {
 				s.renderTitleScreen(s.frame)
@@ -452,13 +471,17 @@ func (s *Session) Compose(dst unsafe.Pointer, n int) (bool, error) {
 				s.renderSceneOnly(s.frame)
 			}
 			if s.step == core.StepAwaitChoice && len(s.choices) > 0 {
-				if s.classic1024 {
+				if s.shirabe1024 {
+					s.renderChoicesShirabe(s.frame)
+				} else if s.classic1024 {
 					s.renderChoices1024(s.frame)
 				} else {
 					s.renderChoices(s.frame)
 				}
 			} else if s.msgVisible && !s.hideMsgBox && s.showMessageFrame {
-				if s.classic1024 {
+				if s.shirabe1024 {
+					s.renderDialogueBoxShirabe(s.frame)
+				} else if s.classic1024 {
 					s.renderDialogueBox1024(s.frame)
 				} else {
 					s.renderDialogueBox(s.frame)
@@ -524,6 +547,9 @@ var gallerySubTitleButtons = []titleBtnSpec{
 }
 
 func (s *Session) activeTitleButtons() []titleBtnSpec {
+	if s.shirabe1024 {
+		return s.activeTitleButtonsShirabe()
+	}
 	if s.classic1024 {
 		return s.activeTitleButtons1024()
 	}
@@ -662,6 +688,9 @@ func (s *Session) renderDialogueBox(dst *image.RGBA) {
 }
 
 func (s *Session) choiceRect(idx, total int) (int, int, int, int) {
+	if s.shirabe1024 {
+		return s.choiceRectShirabe(idx, total)
+	}
 	if s.classic1024 {
 		return s.choiceRect1024(idx, total)
 	}

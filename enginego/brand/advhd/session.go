@@ -49,10 +49,12 @@ type Session struct {
 	assets      *assetStore
 	screenW     int
 	screenH     int
-	ws2V13      bool
-	classic1024 bool
-	gameTitle   string
-	castoffMode bool
+	ws2V13       bool
+	classic1024  bool
+	shirabe1024  bool
+	gameTitle    string
+	castoffMode  bool
+	castoffState int
 
 	// Script & VM state
 	scriptCache map[string]*ws2Script
@@ -90,11 +92,12 @@ type Session struct {
 	uiMode          int
 	uiReturnToTitle bool
 	uiHover         int
-	galleryPage     int
-	galleryGroupIdx int
-	galleryVarIdx   int
-	savePage        int
-	cgThumbCache    map[int]*image.RGBA
+	galleryPage       int
+	galleryGroupIdx   int
+	galleryVarIdx     int
+	savePage          int
+	cgThumbCache      map[int]*image.RGBA
+	shirabeThumbCache map[string][]*cachedImg
 
 	// Layers, animations & transitions
 	layerOrder     []string
@@ -213,7 +216,8 @@ func (s *Session) OpenExtras(dir string, _ []string, cacheDir string) (core.Info
 		s.frame = image.NewRGBA(image.Rect(0, 0, s.screenW, s.screenH))
 	}
 	s.ws2V13 = st.detectWS2V13()
-	s.classic1024 = s.screenW == 1024 && s.screenH == 768
+	s.shirabe1024 = st.detectShirabe1024()
+	s.classic1024 = s.screenW == 1024 && s.screenH == 768 && !s.shirabe1024
 	s.gameTitle = st.detectGameTitle()
 	s.titleBGM = st.detectTitleBGM()
 	s.loadGlobalState()
@@ -343,7 +347,7 @@ func (s *Session) openUI(mode int, returnToTitle bool) {
 }
 
 func (s *Session) closeUI() {
-	if s.uiMode == uiConfigSystem || s.uiMode == uiConfigText || s.uiMode == uiConfigSound {
+	if s.uiMode == uiConfigSystem || s.uiMode == uiConfigText || s.uiMode == uiConfigSound || s.uiMode == uiConfigShortcut {
 		s.saveConfig()
 	}
 	s.uiMode = uiNone
@@ -375,6 +379,9 @@ func (s *Session) startNewGame() (core.Step, error) {
 	clear(s.vars)
 	clear(s.flags)
 	clear(s.tokens)
+	if s.shirabe1024 {
+		s.vars[200] = float32(s.castoffState)
+	}
 	s.inTitle = false
 	s.titleSubmenu = false
 	s.inReplay = false
@@ -391,9 +398,12 @@ func (s *Session) startNewGame() (core.Step, error) {
 	}
 	entry := "S00_001"
 	if !s.assets.hasScript(entry) {
-		if s.assets.hasScript("A001") {
+		switch {
+		case s.assets.hasScript("SA0001"):
+			entry = "SA0001"
+		case s.assets.hasScript("A001"):
 			entry = "A001"
-		} else {
+		default:
 			entry = "start"
 		}
 	}
@@ -414,6 +424,9 @@ func (s *Session) startReplay(idx int) (core.Step, error) {
 	s.clearLayers()
 	clear(s.vars)
 	clear(s.flags)
+	if s.shirabe1024 {
+		s.vars[200] = float32(s.castoffState)
+	}
 	s.inTitle = false
 	s.titleSubmenu = false
 	s.inReplay = true
@@ -544,10 +557,37 @@ func (s *Session) SelectTitleItem(key string) (core.Step, error) {
 		}
 		return s.startNewGame()
 	case "config":
-		if s.classic1024 {
+		if s.classic1024 || s.shirabe1024 {
 			s.openUI(uiConfigSystem, true)
 		} else {
 			s.openUI(uiConfigSound, true)
+		}
+		return s.step, nil
+	case "patch01", "patch02":
+		if s.assets.hasScript(key) {
+			s.stopAudioAll()
+			s.clearAnimations()
+			s.clearLayers()
+			clear(s.vars)
+			clear(s.flags)
+			clear(s.tokens)
+			if s.shirabe1024 {
+				s.vars[200] = float32(s.castoffState)
+			}
+			s.inTitle = false
+			s.titleSubmenu = false
+			s.inReplay = false
+			s.uiMode = uiNone
+			s.msgVisible = false
+			s.hideMsgBox = false
+			s.frontValid = false
+			s.captured = false
+			s.stack = nil
+			if err := s.switchScript(strings.ToUpper(key)); err != nil {
+				return s.fault(err)
+			}
+			s.step = core.StepContinue
+			return s.stepVM(4096)
 		}
 		return s.step, nil
 	case "museum":
@@ -610,7 +650,16 @@ func (s *Session) Pointer(op uint32, x, y int32) (core.Step, error) {
 
 	// Drag on Sound / Text Config sliders
 	if op == ptrDrag {
-		if s.classic1024 {
+		if s.shirabe1024 {
+			if s.uiMode == uiConfigText {
+				s.handleShirabeSliderAt(px, py, shirabeTextSliders)
+				return s.step, nil
+			}
+			if s.uiMode == uiConfigSound {
+				s.handleShirabeSliderAt(px, py, shirabeSoundSliders)
+				return s.step, nil
+			}
+		} else if s.classic1024 {
 			if s.uiMode == uiConfigSystem || s.uiMode == uiConfigSound || s.uiMode == uiConfigText {
 				s.handleConfig1024SliderAt(px, py)
 				return s.step, nil
@@ -647,7 +696,13 @@ func (s *Session) Pointer(op uint32, x, y int32) (core.Step, error) {
 		if s.uiMode != uiNone {
 			s.updateUIHover(px, py)
 			if op == ptrPress {
-				if s.classic1024 {
+				if s.shirabe1024 {
+					if s.uiMode == uiConfigText {
+						s.handleShirabeSliderAt(px, py, shirabeTextSliders)
+					} else if s.uiMode == uiConfigSound {
+						s.handleShirabeSliderAt(px, py, shirabeSoundSliders)
+					}
+				} else if s.classic1024 {
 					if s.uiMode == uiConfigSystem || s.uiMode == uiConfigSound || s.uiMode == uiConfigText {
 						s.handleConfig1024SliderAt(px, py)
 					}
@@ -676,7 +731,14 @@ func (s *Session) Pointer(op uint32, x, y int32) (core.Step, error) {
 		}
 		if s.msgVisible && !s.hideMsgBox {
 			hov := -1
-			if s.classic1024 {
+			if s.shirabe1024 {
+				for i, tb := range dialogueToolbarShirabe {
+					if px >= tb.x-4 && px < tb.x+tb.w+4 && py >= tb.y-4 && py < tb.y+tb.h+4 {
+						hov = i
+						break
+					}
+				}
+			} else if s.classic1024 {
 				for i, tb := range dialogueToolbar1024 {
 					if px >= tb.x-4 && px < tb.x+tb.w+4 && py >= tb.y-4 && py < tb.y+tb.h+4 {
 						hov = i
@@ -719,7 +781,13 @@ func (s *Session) Pointer(op uint32, x, y int32) (core.Step, error) {
 	}
 	// Dialogue toolbar clicks
 	if s.msgVisible && !s.hideMsgBox {
-		if s.classic1024 {
+		if s.shirabe1024 {
+			for _, tb := range dialogueToolbarShirabe {
+				if px >= tb.x-4 && px < tb.x+tb.w+4 && py >= tb.y-4 && py < tb.y+tb.h+4 {
+					return s.handleToolbarAction(tb.action)
+				}
+			}
+		} else if s.classic1024 {
 			for _, tb := range dialogueToolbar1024 {
 				if px >= tb.x-6 && px < tb.x+tb.w+6 && py >= tb.y-6 && py < tb.y+tb.h+6 {
 					return s.handleToolbarAction(tb.action)
@@ -765,7 +833,7 @@ func (s *Session) handleToolbarAction(act string) (core.Step, error) {
 			s.dirty = true
 		}
 	case "config":
-		if s.classic1024 {
+		if s.classic1024 || s.shirabe1024 {
 			s.openUI(uiConfigSystem, false)
 		} else {
 			s.openUI(uiConfigSound, false)
@@ -777,6 +845,10 @@ func (s *Session) handleToolbarAction(act string) (core.Step, error) {
 }
 
 func (s *Session) updateUIHover(px, py int) {
+	if s.shirabe1024 {
+		s.updateUIHoverShirabe(px, py)
+		return
+	}
 	if s.classic1024 {
 		s.updateUIHover1024(px, py)
 		return
@@ -843,6 +915,9 @@ func (s *Session) handleTextSliderAt(px, py int) bool {
 }
 
 func (s *Session) handleUIClick(px, py int) (core.Step, error) {
+	if s.shirabe1024 {
+		return s.handleUIClickShirabe(px, py)
+	}
 	if s.classic1024 {
 		return s.handleUIClick1024(px, py)
 	}

@@ -539,3 +539,196 @@ func TestClassic1024V13ChigiriProfile(t *testing.T) {
 	_, _ = s.Pointer(ptrDrag, 704, 463) // BGM slider ~ 50%
 	_, _ = s.Compose(unsafe.Pointer(&buf[0]), len(buf))
 }
+
+func TestClassic1024ShirabeProfile(t *testing.T) {
+	dir := t.TempDir()
+
+	skin := color.RGBA{0xF8, 0xC8, 0xA8, 0xFF}
+	skinPNG := encodeTestPNG(1024, 768, skin)
+	titlePNA := buildTestPNA(1024, 768, skinPNG)
+
+	// Build standard v2 SA0001.ws2 (0x11="6805", 0x14="468680", 0x15="680" WITH trailing u8!).
+	var ws bytes.Buffer
+	ws.WriteByte(0x33)
+	ws.WriteString("bg01\x00BG_00A.PNG\x00")
+	ws.Write([]byte{1, 1})
+
+	ws.WriteByte(0x11)
+	ws.WriteString("Wait01\x00")
+	ws.WriteByte(0)
+	_ = binary.Write(&ws, binary.LittleEndian, float32(0.01))
+
+	ws.WriteByte(0x6E)
+	ws.WriteString("@STKEYNAME\x00st01\x00")
+	ws.WriteByte(0x6F)
+	ws.WriteString("@STKEYNAME\x00")
+
+	ws.WriteByte(0x15)
+	ws.WriteString("%LF七绪\x00")
+	ws.WriteByte(0)
+
+	ws.WriteByte(0x14)
+	_ = binary.Write(&ws, binary.LittleEndian, uint32(1))
+	ws.WriteString("char\x00「大家又聚在一起了！」%K%P\x00")
+	ws.WriteByte(0)
+
+	ws.WriteByte(0xFF)
+	ws.Write(make([]byte, 8))
+
+	// start.ws2 uses standard v2 0x11 ("6805"), verifying detectWS2V13() does NOT misclassify
+	// Shirabe as v1.3 even though VersionInfo.lua carries Lua constant 1.3.
+	var stWS bytes.Buffer
+	stWS.WriteByte(0x11)
+	stWS.WriteString("Wait01\x00")
+	stWS.WriteByte(0)
+	_ = binary.Write(&stWS, binary.LittleEndian, float32(2.0))
+	stWS.WriteByte(0x12)
+	stWS.WriteString("Wait01\x00")
+	stWS.WriteByte(0)
+	stWS.WriteByte(0)
+	stWS.WriteByte(0xFF)
+	stWS.Write(make([]byte, 8))
+
+	// CG_PAGE.ws2 with group 1 (1 missing + 1 valid), group 97 (PATCH01), group 113 (PATCH02).
+	var cg bytes.Buffer
+	addCG := func(gid float32, img string) {
+		cg.WriteByte(0x01)
+		cg.WriteByte(0x82)
+		_ = binary.Write(&cg, binary.LittleEndian, uint16(105))
+		_ = binary.Write(&cg, binary.LittleEndian, gid)
+		_ = binary.Write(&cg, binary.LittleEndian, uint32(0))
+		_ = binary.Write(&cg, binary.LittleEndian, uint32(0))
+		cg.WriteByte(0x1C)
+		cg.WriteString("openCgBrowser\x00" + img + "\x00")
+		_ = binary.Write(&cg, binary.LittleEndian, uint16(0))
+		cg.WriteByte(0)
+	}
+	addCG(1, "MISSING_M.PNG")
+	addCG(1, "EVA001AM.PNG")
+	addCG(97, "EVA001AM.PNG")
+	addCG(113, "EVA001AM.PNG")
+	cg.WriteByte(0xFF)
+	cg.Write(make([]byte, 8))
+
+	verLua := []byte{0x1b, 'L', 'u', 'a', 'Q', 0x03, 0xcd, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xf4, 0x3f}
+	legLua := []byte("BgmPlay\x00systembgm\x00getSoundArcFileName\x00.ogg\x00shirabe08.ogg\x00")
+	infoLua := []byte("torikonosirabe_motion\x00")
+
+	if err := os.WriteFile(filepath.Join(dir, "Rio.arc"), buildTestArc(map[string][]byte{
+		"start.ws2":       rol2Bytes(stWS.Bytes()),
+		"CG_PAGE.ws2":     rol2Bytes(cg.Bytes()),
+		"CastOffCall.ws2": rol2Bytes(append([]byte{0xFF}, make([]byte, 8)...)),
+	}), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "AdvHD.arc"), buildTestArc(map[string][]byte{
+		"sa0001.ws2": rol2Bytes(ws.Bytes()),
+	}), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "Script.arc"), buildTestArc(map[string][]byte{
+		"VersionInfo.lua": verLua,
+		"LegacyGame.lua":  legLua,
+		"GameInfo.lua":    infoLua,
+	}), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "SysGraphic.arc"), buildTestArc(map[string][]byte{
+		"Sys_title.pna":        titlePNA,
+		"SYS_GalleryTHCG1.pna": titlePNA,
+	}), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "Graphic.arc"), buildTestArc(map[string][]byte{
+		"BG_00A.PNG":   skinPNG,
+		"EVA001AM.PNG": skinPNG,
+	}), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "Bgm.arc"), buildTestArc(map[string][]byte{
+		"shirabe08.ogg": []byte("OggS"),
+	}), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	s := New()
+	defer s.Close()
+	info, err := s.Open(dir)
+	if err != nil {
+		t.Fatalf("Open Shirabe 1024x768 failed: %v", err)
+	}
+	if info.Width != 1024 || info.Height != 768 {
+		t.Fatalf("unexpected Shirabe size: %+v", info)
+	}
+	if s.ws2V13 {
+		t.Fatalf("detectWS2V13 must return false for Shirabe standard v2 WS2")
+	}
+	if !s.shirabe1024 || s.classic1024 {
+		t.Fatalf("expected shirabe1024=true classic1024=false, got %v %v", s.shirabe1024, s.classic1024)
+	}
+	if s.titleBGM != "shirabe08.ogg" {
+		t.Fatalf("titleBGM = %q, want shirabe08.ogg", s.titleBGM)
+	}
+	if len(s.cgMetas) != 3 || len(s.cgMetas[0].variants) != 1 {
+		t.Fatalf("expected 3 CG groups with missing PNG filtered out, got %+v", s.cgMetas)
+	}
+	if len(s.TitleMenu()) != 5 {
+		t.Fatalf("expected 5 main title items, got %d", len(s.TitleMenu()))
+	}
+
+	// Start SA0001.ws2, verify v2 dialogue, 0x6F token clear, and exact #F8C8A8 RGBA.
+	step, err := s.SelectTitleItem("start")
+	if err != nil || step != core.StepAwaitInput {
+		t.Fatalf("SelectTitleItem(start) = (%v, %v)", step, err)
+	}
+	if _, exists := s.tokens["@STKEYNAME"]; exists {
+		t.Fatalf("expected 0x6F to clear @STKEYNAME token")
+	}
+	if s.Text().Speaker != "七绪" || s.Text().Text != "「大家又聚在一起了！」" {
+		t.Fatalf("Shirabe Text() = %+v", s.Text())
+	}
+	buf := make([]byte, 1024*768*4)
+	if dirty, err := s.Compose(unsafe.Pointer(&buf[0]), len(buf)); err != nil || !dirty {
+		t.Fatalf("Compose Shirabe failed: dirty=%v err=%v", dirty, err)
+	}
+	if buf[0] != 0xF8 || buf[1] != 0xC8 || buf[2] != 0xA8 || buf[3] != 0xFF {
+		t.Fatalf("Shirabe Compose skin pixel = #%02X%02X%02X%02X, want #F8C8A8FF", buf[0], buf[1], buf[2], buf[3])
+	}
+	cgFrame, ok := s.ComposeImages([]string{"EVA001AM.PNG"})
+	if !ok || cgFrame.Pixels[0] != 0xA8 || cgFrame.Pixels[1] != 0xC8 || cgFrame.Pixels[2] != 0xF8 {
+		t.Fatalf("Shirabe ComposeImages R/B pre-swap failed")
+	}
+
+	// Exercise multi-page config (System/Text/Sound/Shortcut/Save/Load) and CastOff var[200] persistence.
+	s.enterTitle()
+	_, _ = s.SelectTitleItem("config")
+	if s.uiMode != uiConfigSystem {
+		t.Fatalf("expected uiConfigSystem, got %d", s.uiMode)
+	}
+	_, _ = s.Pointer(ptrTap, 820, 626) // 裸 -> var[200]=1
+	if s.castoffState != 1 || s.vars[200] != 1 {
+		t.Fatalf("expected castoffState=1 var[200]=1, got %d %v", s.castoffState, s.vars[200])
+	}
+	_, _ = s.Pointer(ptrTap, 180, 20) // Text tab
+	if s.uiMode != uiConfigText {
+		t.Fatalf("expected uiConfigText, got %d", s.uiMode)
+	}
+	_, _ = s.Pointer(ptrTap, 280, 20) // Sound tab
+	if s.uiMode != uiConfigSound {
+		t.Fatalf("expected uiConfigSound, got %d", s.uiMode)
+	}
+	_, _ = s.Pointer(ptrTap, 380, 20) // Shortcut tab
+	if s.uiMode != uiConfigShortcut {
+		t.Fatalf("expected uiConfigShortcut, got %d", s.uiMode)
+	}
+	_, _ = s.Pointer(ptrTap, 680, 20) // Load tab
+	if s.uiMode != uiLoad {
+		t.Fatalf("expected uiLoad, got %d", s.uiMode)
+	}
+	_, _ = s.Compose(unsafe.Pointer(&buf[0]), len(buf))
+	// Ensure startNewGame keeps persisted castoffState in var[200]!
+	_, _ = s.SelectTitleItem("start")
+	if s.vars[200] != 1 {
+		t.Fatalf("expected var[200]=1 preserved after startNewGame, got %v", s.vars[200])
+	}
+}

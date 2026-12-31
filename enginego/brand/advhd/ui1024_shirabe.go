@@ -1,0 +1,1243 @@
+package advhd
+
+import (
+	"fmt"
+	"image"
+	"image/color"
+	"math"
+	"strings"
+
+	"kizuna/enginego/core"
+)
+
+// 1:1 native 1024x768 multi-page UI profile for Toriko no Shirabe The Motion
+// (Sys_title / Sys_Msw / SYS_GalleryBase+Cg+Replay+BGM+THCG/1/2+THReplay/1/2 /
+// sys_config_base+P1+P2+P3+P4+P6).
+
+var shirabeTitleMainButtons = []titleBtnSpec{
+	{key: "start", label: "はじめから", x: 747, y: 38, w: 252, h: 46, hoverBar: 40, hoverIcon: 40, normalIcon: 41},
+	{key: "load", label: "つづきから", x: 747, y: 89, w: 252, h: 45, hoverBar: 45, hoverIcon: 45, normalIcon: 46},
+	{key: "config", label: "コンフィグ", x: 747, y: 140, w: 252, h: 45, hoverBar: 50, hoverIcon: 50, normalIcon: 51},
+	{key: "museum", label: "ギャラリー", x: 747, y: 192, w: 252, h: 46, hoverBar: 55, hoverIcon: 55, normalIcon: 56},
+	{key: "quit", label: "ゲーム終了", x: 747, y: 684, w: 252, h: 46, hoverBar: 60, hoverIcon: 60, normalIcon: 61},
+}
+
+var shirabeTitleGalleryButtons = []titleBtnSpec{
+	{key: "gallery_cg", label: "CG鑑賞", x: 747, y: 38, w: 252, h: 46, hoverBar: 3, hoverIcon: 3, normalIcon: 4},
+	{key: "gallery_replay", label: "シーン鑑賞", x: 747, y: 90, w: 252, h: 45, hoverBar: 8, hoverIcon: 8, normalIcon: 9},
+	{key: "gallery_bgm", label: "音楽鑑賞", x: 747, y: 141, w: 252, h: 45, hoverBar: 13, hoverIcon: 13, normalIcon: 14},
+	{key: "gallery_nms", label: "NMS鑑賞", x: 747, y: 192, w: 252, h: 46, hoverBar: 18, hoverIcon: 18, normalIcon: 19},
+	{key: "patch01", label: "性宴パッチ", x: 747, y: 243, w: 252, h: 46, hoverBar: 23, hoverIcon: 23, normalIcon: 24},
+	{key: "patch02", label: "蹂躙パッチ", x: 747, y: 294, w: 252, h: 46, hoverBar: 28, hoverIcon: 28, normalIcon: 29},
+	{key: "gallery_back", label: "戻る", x: 873, y: 345, w: 126, h: 46, hoverBar: 33, hoverIcon: 33, normalIcon: 34},
+}
+
+func (s *Session) activeTitleButtonsShirabe() []titleBtnSpec {
+	if s.titleSubmenu {
+		return shirabeTitleGalleryButtons
+	}
+	return shirabeTitleMainButtons
+}
+
+func (s *Session) renderTitleScreenShirabe(dst *image.RGBA) {
+	fillRGBA(dst, color.RGBA{0, 0, 0, 255})
+	pa, err := s.assets.loadPNA("Sys_title.pna")
+	if err != nil || pa == nil {
+		s.addCenteredText("虜ノ旋律 The Motion", 512, 260, 40, 0xFFFFFFFF, 0xEB000000, 2, true)
+		return
+	}
+	// Layer 66 is the full 1024x768 title illustration.
+	// Skip layer 0 which is a 0.25-alpha colored hitbox mask strip.
+	drawPNALayer(dst, pa, 66, 0, 0)
+
+	btns := s.activeTitleButtonsShirabe()
+	for i, b := range btns {
+		if i == s.titleHover {
+			drawPNALayer(dst, pa, b.hoverIcon, 0, 0)
+		} else {
+			drawPNALayer(dst, pa, b.normalIcon, 0, 0)
+		}
+	}
+}
+
+// --- 1024x768 Dialogue Box (Sys_Msw.pna 1024x168 at y=600, 10-button bottom toolbar) ---
+
+const shirabeMswY = 600
+
+type shirabeToolBtn struct {
+	action string
+	x, y   int
+	w, h   int
+	hover  int
+	norm   int
+}
+
+var dialogueToolbarShirabe = []shirabeToolBtn{
+	{action: "qsave", x: 204, y: shirabeMswY + 131, w: 58, h: 26, hover: 21, norm: 22},
+	{action: "qload", x: 266, y: shirabeMswY + 131, w: 59, h: 26, hover: 26, norm: 27},
+	{action: "save", x: 327, y: shirabeMswY + 131, w: 59, h: 26, hover: 31, norm: 32},
+	{action: "load", x: 390, y: shirabeMswY + 131, w: 59, h: 26, hover: 36, norm: 37},
+	{action: "voice", x: 451, y: shirabeMswY + 131, w: 59, h: 26, hover: 41, norm: 42},
+	{action: "backlog", x: 514, y: shirabeMswY + 131, w: 59, h: 26, hover: 46, norm: 47},
+	{action: "prev", x: 575, y: shirabeMswY + 131, w: 59, h: 26, hover: 51, norm: 52},
+	{action: "skip", x: 638, y: shirabeMswY + 131, w: 59, h: 26, hover: 56, norm: 57},
+	{action: "auto", x: 699, y: shirabeMswY + 131, w: 59, h: 26, hover: 61, norm: 62},
+	{action: "config", x: 762, y: shirabeMswY + 131, w: 58, h: 26, hover: 66, norm: 67},
+	{action: "hide", x: 796, y: shirabeMswY + 0, w: 32, h: 30, hover: 16, norm: 17},
+}
+
+func (s *Session) renderDialogueBoxShirabe(dst *image.RGBA) {
+	pa, err := s.assets.loadPNA("Sys_Msw.pna")
+	if err == nil && pa != nil {
+		// Layer 72: blue semi-transparent fill (191,4,642x156), Layer 71: staff-line frame (192,4,640x156).
+		drawPNALayerAlpha(dst, pa, 72, 0, shirabeMswY, s.msgOpacity)
+		drawPNALayerAlpha(dst, pa, 71, 0, shirabeMswY, math.Max(0.35, s.msgOpacity))
+		if s.autoMode {
+			drawPNALayer(dst, pa, 75, 0, shirabeMswY)
+		}
+		if s.skipMode {
+			drawPNALayer(dst, pa, 76, 0, shirabeMswY)
+		}
+		for i, tb := range dialogueToolbarShirabe {
+			active := i == s.toolbarHover ||
+				(tb.action == "auto" && s.autoMode) ||
+				(tb.action == "skip" && s.skipMode)
+			if active {
+				drawPNALayer(dst, pa, tb.hover, 0, shirabeMswY)
+			} else {
+				drawPNALayer(dst, pa, tb.norm, 0, shirabeMswY)
+			}
+		}
+	} else {
+		fillRectBlend(dst, 192, shirabeMswY+4, 640, 156, color.RGBA{18, 28, 64, 210})
+	}
+
+	if s.curSpeaker != "" {
+		s.textRuns = append(s.textRuns, core.TextRun{
+			Text:    s.curSpeaker,
+			X:       238,
+			Y:       shirabeMswY + 25,
+			Size:    22,
+			Color:   0xFFFFE49E,
+			Outline: 0xEB000000,
+			Shadow:  2,
+			Width:   540,
+			Bold:    true,
+		})
+	}
+	// Text frame inside staff lines spans x=236..816 (580px wide), y=38..122 (84px tall).
+	lines := wrapLinesCJK(s.curText, 24)
+	if len(lines) > 3 {
+		lines = lines[:3]
+	}
+	for i, ln := range lines {
+		s.textRuns = append(s.textRuns, core.TextRun{
+			Text:    ln,
+			X:       238,
+			Y:       shirabeMswY + 58 + int32(i*27),
+			Size:    21,
+			Color:   0xFFFFFFFF,
+			Outline: 0xEB000000,
+			Shadow:  2,
+			Width:   576,
+		})
+	}
+}
+
+func (s *Session) choiceRectShirabe(idx, total int) (int, int, int, int) {
+	const btnW, btnH, gap = 648, 49, 18
+	totalH := total*btnH + (total-1)*gap
+	startY := (s.screenH - totalH) / 2
+	if startY < 96 {
+		startY = 96
+	}
+	x := (s.screenW - btnW) / 2
+	y := startY + idx*(btnH+gap)
+	return x, y, btnW, btnH
+}
+
+func (s *Session) renderChoicesShirabe(dst *image.RGBA) {
+	fillRectBlend(dst, 0, 0, s.screenW, s.screenH, color.RGBA{0, 0, 0, 128})
+	paBtn, _ := s.assets.loadPNA("Sys_Select.pna")
+	n := len(s.choices)
+	for i, ch := range s.choices {
+		bx, by, bw, bh := s.choiceRectShirabe(i, n)
+		hovered := i == s.choiceHover
+		if paBtn != nil {
+			lidx := 4 // normal bar
+			if hovered {
+				lidx = 2 // highlighted bar
+			}
+			drawPNALayer(dst, paBtn, lidx, bx, by)
+		} else {
+			c := color.RGBA{30, 36, 62, 225}
+			if hovered {
+				c = color.RGBA{86, 62, 112, 240}
+			}
+			fillRectBlend(dst, bx, by, bw, bh, c)
+		}
+		col := uint32(0xFFF5F5F5)
+		if hovered {
+			col = 0xFFFFF2C8
+		}
+		s.addCenteredText(ch.Text, s.screenW/2, by+31, 22, col, 0xEB000000, 2, hovered)
+	}
+}
+
+// --- 1024x768 Gallery Base & Thumbnail Helpers ---
+
+func (s *Session) loadShirabeThumbs(pnaName string) []*cachedImg {
+	if s.shirabeThumbCache == nil {
+		s.shirabeThumbCache = make(map[string][]*cachedImg)
+	}
+	if cached, ok := s.shirabeThumbCache[pnaName]; ok {
+		return cached
+	}
+	pa, err := s.assets.loadPNA(pnaName)
+	if err != nil || pa == nil {
+		s.shirabeThumbCache[pnaName] = nil
+		return nil
+	}
+	// Each page stores a pair of contiguous 168x126 runs separated by sentinels:
+	// even run = full-color unlocked, odd run = green-tinted locked; pages and slots
+	// are both stored in reverse order.
+	var runs [][]int
+	var cur []int
+	for _, m := range pa.Layers {
+		if m.DataLen > 0 && m.W == 168 && m.H == 126 {
+			cur = append(cur, m.Index)
+		} else if len(cur) > 0 {
+			runs = append(runs, cur)
+			cur = nil
+		}
+	}
+	if len(cur) > 0 {
+		runs = append(runs, cur)
+	}
+	if len(runs) == 0 {
+		s.shirabeThumbCache[pnaName] = nil
+		return nil
+	}
+	var out []*cachedImg
+	for r := len(runs) - 2; r >= 0; r -= 2 {
+		run := runs[r]
+		for j := len(run) - 1; j >= 0; j-- {
+			if ci, _, ok := pa.decodeLayer(run[j]); ok && ci != nil {
+				out = append(out, ci)
+			}
+		}
+	}
+	if len(runs)%2 == 1 {
+		// Safety fallback for single-run archives.
+		for j := len(runs[len(runs)-1]) - 1; j >= 0; j-- {
+			if ci, _, ok := pa.decodeLayer(runs[len(runs)-1][j]); ok && ci != nil {
+				out = append(out, ci)
+			}
+		}
+	}
+	s.shirabeThumbCache[pnaName] = out
+	return out
+}
+
+func (s *Session) renderGalleryBaseShirabe(dst *image.RGBA, activeTab int, drawWhiteSheet bool) {
+	if drawWhiteSheet {
+		fillRGBA(dst, color.RGBA{240, 238, 235, 255})
+	}
+	gb, err := s.assets.loadPNA("SYS_GalleryBase.pna")
+	if err != nil || gb == nil {
+		return
+	}
+	if drawWhiteSheet {
+		drawPNALayer(dst, gb, 45, 0, 0) // White sheet base
+	}
+	drawPNALayer(dst, gb, 43, 0, 0) // Header strip
+	// Top 4 tabs: 0=NMS(L2), 1=CG(L8), 2=Scene(L14), 3=Music(L20)
+	// +0 = active outline/fill, +1 = hover tooltip, +2 = normal gold, +3 = disabled
+	tabBases := [4]int{2, 8, 14, 20}
+	for t := 0; t < 4; t++ {
+		base := tabBases[t]
+		if t == activeTab {
+			drawPNALayer(dst, gb, base, 0, 0)
+		} else {
+			drawPNALayer(dst, gb, base+2, 0, 0)
+		}
+	}
+	// Top-right D.C. (Title, L27) & Fine (Quit, L32)
+	drawPNALayer(dst, gb, 27, 0, 0)
+	drawPNALayer(dst, gb, 32, 0, 0)
+}
+
+func (s *Session) shirabeCGPageBounds(page int) (indices []int, thPna string, thOffset int) {
+	var base, p1, p2 []int
+	for i, g := range s.cgMetas {
+		switch {
+		case g.groupID <= 82:
+			base = append(base, i)
+		case g.groupID <= 110:
+			p1 = append(p1, i)
+		default:
+			p2 = append(p2, i)
+		}
+	}
+	switch {
+	case page >= 0 && page < 6:
+		start := page * 16
+		if start < len(base) {
+			end := start + 16
+			if end > len(base) {
+				end = len(base)
+			}
+			return base[start:end], "SYS_GalleryTHCG.pna", start
+		}
+		return nil, "SYS_GalleryTHCG.pna", 0
+	case page == 6:
+		return p1, "SYS_GalleryTHCG1.pna", 0
+	case page == 7:
+		return p2, "SYS_GalleryTHCG2.pna", 0
+	}
+	return nil, "SYS_GalleryTHCG.pna", 0
+}
+
+func (s *Session) shirabeCGSlotXY(slot int) (int, int) {
+	return 103 + (slot%4)*216, 116 + (slot/4)*138
+}
+
+func (s *Session) renderGalleryCGShirabe(dst *image.RGBA) {
+	s.bgMoviePath = ""
+	gcg, _ := s.assets.loadPNA("SYS_GalleryCg.pna")
+	if gcg != nil {
+		drawPNALayer(dst, gcg, 140, 0, 0)
+		s.renderGalleryBaseShirabe(dst, 1, false)
+	} else {
+		s.renderGalleryBaseShirabe(dst, 1, true)
+	}
+	if gcg != nil {
+		// Page buttons: 1..6 (base L37,32,27,22,17,12), 性宴パッチ (L7), 蹂躙パッチ (L2)
+		for p := 0; p < 6; p++ {
+			base := 37 - p*5
+			if p == s.galleryPage {
+				drawPNALayer(dst, gcg, base+1, 0, 0) // red active
+			} else {
+				drawPNALayer(dst, gcg, base+2, 0, 0) // gray normal
+			}
+		}
+		if s.galleryPage == 6 {
+			drawPNALayer(dst, gcg, 8, 0, 0)
+		} else {
+			drawPNALayer(dst, gcg, 9, 0, 0)
+		}
+		if s.galleryPage == 7 {
+			drawPNALayer(dst, gcg, 3, 0, 0)
+		} else {
+			drawPNALayer(dst, gcg, 4, 0, 0)
+		}
+	}
+
+	if s.galleryPage < 0 {
+		s.galleryPage = 0
+	}
+	if s.galleryPage > 7 {
+		s.galleryPage = 7
+	}
+	idxs, thName, thOff := s.shirabeCGPageBounds(s.galleryPage)
+	thumbs := s.loadShirabeThumbs(thName)
+
+	for slot, gi := range idxs {
+		if slot >= 16 {
+			break
+		}
+		tx, ty := s.shirabeCGSlotXY(slot)
+		if gcg != nil {
+			frameBase := 134 - slot*6
+			if slot == s.uiHover {
+				drawPNALayer(dst, gcg, frameBase, 0, 0) // green hover frame
+			} else {
+				drawPNALayer(dst, gcg, frameBase+2, 0, 0) // white normal frame
+			}
+		}
+		tIdx := thOff + slot
+		if tIdx >= 0 && tIdx < len(thumbs) && thumbs[tIdx] != nil {
+			blitRGBA(dst, thumbs[tIdx].img, thumbs[tIdx].opaque, tx, ty, 255)
+		} else if thumb := s.getOrBuildCGThumb(gi); thumb != nil {
+			blitScaledRGBA(dst, thumb, tx, ty, 168, 126, 255)
+		} else {
+			fillRectBlend(dst, tx, ty, 168, 126, color.RGBA{34, 30, 44, 230})
+			s.addCenteredText(s.cgMetas[gi].name, tx+84, ty+70, 16, 0xFFFFE096, 0xEB000000, 1, true)
+		}
+	}
+}
+
+func (s *Session) shirabeReplayPageBounds(page int) (indices []int, thPna string, thOffset int) {
+	var base, p1, p2 []int
+	for i, r := range s.replays {
+		switch {
+		case r.id <= 61:
+			base = append(base, i)
+		case r.id < 80:
+			p1 = append(p1, i)
+		default:
+			p2 = append(p2, i)
+		}
+	}
+	switch {
+	case page >= 0 && page < 4:
+		start := page * 16
+		if start < len(base) {
+			end := start + 16
+			if end > len(base) {
+				end = len(base)
+			}
+			return base[start:end], "SYS_GalleryTHReplay.pna", start
+		}
+		return nil, "SYS_GalleryTHReplay.pna", 0
+	case page == 4:
+		return p1, "SYS_GalleryTHReplay1.pna", 0
+	case page == 5:
+		return p2, "SYS_GalleryTHReplay2.pna", 0
+	}
+	return nil, "SYS_GalleryTHReplay.pna", 0
+}
+
+func (s *Session) renderGalleryReplayShirabe(dst *image.RGBA) {
+	s.bgMoviePath = ""
+	grep, _ := s.assets.loadPNA("SYS_GalleryReplay.pna")
+	if grep != nil {
+		drawPNALayer(dst, grep, 139, 0, 0)
+	} else {
+		fillRGBA(dst, color.RGBA{240, 238, 235, 255})
+	}
+	if gb, _ := s.assets.loadPNA("SYS_GalleryBase.pna"); gb != nil {
+		drawPNALayer(dst, gb, 43, 0, 0)
+		for t, base := range [4]int{2, 8, 14, 20} {
+			if t == 2 {
+				drawPNALayer(dst, gb, base, 0, 0)
+			} else {
+				drawPNALayer(dst, gb, base+2, 0, 0)
+			}
+		}
+		drawPNALayer(dst, gb, 27, 0, 0)
+		drawPNALayer(dst, gb, 32, 0, 0)
+	}
+	if grep != nil {
+		// Pages 1..4 (L37, 32, 27, 22), 性宴パッチ (L7 at 547,668), 蹂躙パッチ (L2 at 671,668)
+		for p := 0; p < 4; p++ {
+			base := 37 - p*5
+			if p == s.galleryPage {
+				drawPNALayer(dst, grep, base+1, 0, 0)
+			} else {
+				drawPNALayer(dst, grep, base+2, 0, 0)
+			}
+		}
+		if s.galleryPage == 4 {
+			drawPNALayer(dst, grep, 8, 0, 0)
+		} else {
+			drawPNALayer(dst, grep, 9, 0, 0)
+		}
+		if s.galleryPage == 5 {
+			drawPNALayer(dst, grep, 3, 0, 0)
+		} else {
+			drawPNALayer(dst, grep, 4, 0, 0)
+		}
+	}
+
+	if s.galleryPage < 0 {
+		s.galleryPage = 0
+	}
+	if s.galleryPage > 5 {
+		s.galleryPage = 5
+	}
+	idxs, thName, thOff := s.shirabeReplayPageBounds(s.galleryPage)
+	thumbs := s.loadShirabeThumbs(thName)
+
+	for slot, ri := range idxs {
+		if slot >= 16 {
+			break
+		}
+		tx, ty := s.shirabeCGSlotXY(slot)
+		if grep != nil {
+			frameBase := 133 - slot*6
+			if slot == s.uiHover {
+				drawPNALayer(dst, grep, frameBase, 0, 0)
+			} else {
+				drawPNALayer(dst, grep, frameBase+2, 0, 0)
+			}
+		}
+		tIdx := thOff + slot
+		if tIdx >= 0 && tIdx < len(thumbs) && thumbs[tIdx] != nil {
+			blitRGBA(dst, thumbs[tIdx].img, thumbs[tIdx].opaque, tx, ty, 255)
+		} else {
+			fillRectBlend(dst, tx, ty, 168, 126, color.RGBA{34, 30, 44, 230})
+			s.addCenteredText(s.replays[ri].title, tx+84, ty+70, 16, 0xFFFFE096, 0xEB000000, 1, true)
+		}
+	}
+}
+
+// --- 1024x768 BGM Gallery (19 tracks: shirabe01..17, shirabeed, shirabeop) ---
+
+var shirabeBGMFiles = [19]string{
+	"shirabe01.ogg", "shirabe02.ogg", "shirabe03.ogg", "shirabe04.ogg", "shirabe05.ogg",
+	"shirabe06.ogg", "shirabe07.ogg", "shirabe08.ogg", "shirabe09.ogg", "shirabe10.ogg",
+	"shirabe11.ogg", "shirabe12.ogg", "shirabe13.ogg", "shirabe14.ogg", "shirabe15.ogg",
+	"shirabe16.ogg", "shirabe17.ogg", "shirabeed.ogg", "shirabeop.ogg",
+}
+
+var shirabeBGMButtonBases = [19]int{
+	109, 103, 97, 91, 85, 79, 73, 67, 61, 55,
+	49, 43, 37, 31, 25, 19, 13, 7, 1,
+}
+
+func shirabeBGMBtnRect(i int) (int, int, int, int) {
+	if i < 10 {
+		return 406, 128 + i*51, 64, 40
+	}
+	return 803, 128 + (i-10)*51, 64, 40
+}
+
+func (s *Session) renderGalleryBGMShirabe(dst *image.RGBA) {
+	s.bgMoviePath = ""
+	gbgm, _ := s.assets.loadPNA("SYS_GalleryBGM.pna")
+	if gbgm == nil {
+		fillRGBA(dst, color.RGBA{240, 238, 235, 255})
+		return
+	}
+	drawPNALayer(dst, gbgm, 121, 0, 0)
+	drawPNALayer(dst, gbgm, 120, 0, 0) // BGM 01..19 labels
+	if gb, _ := s.assets.loadPNA("SYS_GalleryBase.pna"); gb != nil {
+		drawPNALayer(dst, gb, 43, 0, 0)
+		for t, base := range [4]int{2, 8, 14, 20} {
+			if t == 3 {
+				drawPNALayer(dst, gb, base, 0, 0)
+			} else {
+				drawPNALayer(dst, gb, base+2, 0, 0)
+			}
+		}
+		drawPNALayer(dst, gb, 27, 0, 0)
+		drawPNALayer(dst, gb, 32, 0, 0)
+	}
+	for i := 0; i < 19; i++ {
+		base := shirabeBGMButtonBases[i]
+		playing := strings.EqualFold(s.bgmFile, shirabeBGMFiles[i])
+		if playing {
+			drawPNALayer(dst, gbgm, base, 0, 0) // green play active
+		} else if i == s.uiHover {
+			drawPNALayer(dst, gbgm, base+1, 0, 0) // red hover note
+		} else {
+			drawPNALayer(dst, gbgm, base+2, 0, 0) // white normal note
+		}
+	}
+	// Stop button at (480, 675, 64x40)
+	if s.bgmFile != "" {
+		drawPNALayer(dst, gbgm, 115, 0, 0)
+	} else {
+		drawPNALayer(dst, gbgm, 117, 0, 0)
+	}
+}
+
+// --- 1024x768 Multi-Page Config (sys_config_base + P1 System / P2 Text / P3 Sound / P4 SaveLoad / P6 Shortcut) ---
+
+func (s *Session) renderConfigBaseShirabe(dst *image.RGBA, activeTab int) {
+	cb, _ := s.assets.loadPNA("sys_config_base.pna")
+	if cb == nil {
+		return
+	}
+	drawPNALayer(dst, cb, 76, 0, 0) // Top bar (0,2 1024x34)
+	// Tabs: 0=System(3), 1=Text(9), 2=Sound(15), 3=Shortcut(33), 4=Save(21), 5=Load(27)
+	tabSpecs := [6]int{3, 9, 15, 33, 21, 27}
+	for t, base := range tabSpecs {
+		if t == 4 && s.uiReturnToTitle {
+			drawPNALayer(dst, cb, base+3, 0, 0) // disable Save from title
+			continue
+		}
+		if t == activeTab {
+			drawPNALayer(dst, cb, base, 0, 0) // active white-outlined tab
+		} else {
+			drawPNALayer(dst, cb, base+2, 0, 0) // normal gold tab
+		}
+	}
+	// Right-top icons: Default (806, L46), Return (858, L51), Title D.C. (908, L61), Quit Fine (960, L66)
+	drawPNALayer(dst, cb, 46, 0, 0)
+	drawPNALayer(dst, cb, 51, 0, 0)
+	drawPNALayer(dst, cb, 61, 0, 0)
+	drawPNALayer(dst, cb, 66, 0, 0)
+}
+
+func (s *Session) renderConfigSystemShirabe(dst *image.RGBA) {
+	s.bgMoviePath = ""
+	cp1, _ := s.assets.loadPNA("sys_config_P1.pna")
+	if cp1 != nil {
+		drawPNALayer(dst, cp1, 231, 0, 0) // Staff-sheet BG
+		drawPNALayer(dst, cp1, 1, 0, 0)   // Original Japanese labels
+		// 着衣切り替え 3-state buttons at y=614: 着衣 (L172/174, 0), 下着 (L178/180, 2), 裸 (L184/186, 1)
+		if s.castoffState == 0 {
+			drawPNALayer(dst, cp1, 172, 0, 0)
+		} else {
+			drawPNALayer(dst, cp1, 174, 0, 0)
+		}
+		if s.castoffState == 2 {
+			drawPNALayer(dst, cp1, 178, 0, 0)
+		} else {
+			drawPNALayer(dst, cp1, 180, 0, 0)
+		}
+		if s.castoffState == 1 {
+			drawPNALayer(dst, cp1, 184, 0, 0)
+		} else {
+			drawPNALayer(dst, cp1, 186, 0, 0)
+		}
+	} else {
+		fillRGBA(dst, color.RGBA{240, 238, 235, 255})
+	}
+	s.renderConfigBaseShirabe(dst, 0)
+
+	// Interactive KizunaEngine controls placed neatly over unused PC-only desktop slots.
+	rows := []struct {
+		label string
+		on    bool
+		y     int
+	}{
+		{"显示对话框边框", s.showMessageFrame, 148},
+		{"自动推进 (AUTO)", s.autoMode, 252},
+		{"全 CG / 回想解锁", s.fullUnlock, 392},
+	}
+	for _, r := range rows {
+		fillRectBlend(dst, 148, r.y, 188, 32, color.RGBA{34, 28, 40, 215})
+		s.textRuns = append(s.textRuns, core.TextRun{
+			Text: r.label, X: 158, Y: int32(r.y + 23), Size: 18, Color: 0xFFFFF4DC, Outline: 0xEB000000, Shadow: 1,
+		})
+		onBg, offBg := color.RGBA{56, 52, 66, 220}, color.RGBA{56, 52, 66, 220}
+		if r.on {
+			onBg = color.RGBA{176, 52, 64, 240}
+		} else {
+			offBg = color.RGBA{116, 88, 56, 240}
+		}
+		fillRectBlend(dst, 344, r.y, 68, 32, onBg)
+		s.addCenteredText("开", 378, r.y+23, 18, 0xFFFFFFFF, 0xEB000000, 1, r.on)
+		fillRectBlend(dst, 418, r.y, 68, 32, offBg)
+		s.addCenteredText("关", 452, r.y+23, 18, 0xFFFFFFFF, 0xEB000000, 1, !r.on)
+	}
+	// Host settings shortcut button -> safely routed to /game-settings.
+	fillRectBlend(dst, 158, 512, 310, 42, color.RGBA{58, 44, 72, 235})
+	s.addCenteredText("打开 KizunaEngine 引擎设置", 313, 540, 19, 0xFFFFF0D0, 0xEB000000, 1, true)
+	s.addCenteredText("右下角「着衣 / 下着 / 裸」控制立绘脱衣状态 (var[200])", 685, 666, 15, 0xFF3A3038, 0, 0, false)
+}
+
+type shirabeSliderSpec struct {
+	x, y int
+	get  func(*Session) float64
+	set  func(*Session, float64)
+}
+
+var shirabeTextSliders = []shirabeSliderSpec{
+	{x: 280, y: 156, get: func(s *Session) float64 { return s.msgSpeed }, set: func(s *Session, v float64) { s.msgSpeed = v }},
+	{x: 280, y: 253, get: func(s *Session) float64 { return s.msgOpacity }, set: func(s *Session, v float64) { s.msgOpacity = v }},
+	{x: 674, y: 288, get: func(s *Session) float64 { return s.autoSpeed }, set: func(s *Session, v float64) { s.autoSpeed = v }},
+}
+
+var shirabeSoundSliders = []shirabeSliderSpec{
+	{x: 278, y: 153, get: func(s *Session) float64 { return s.masterVol }, set: func(s *Session, v float64) { s.masterVol = v; s.applyAudioVolumes() }},
+	{x: 278, y: 222, get: func(s *Session) float64 { return s.bgmVol }, set: func(s *Session, v float64) { s.bgmVol = v; s.applyAudioVolumes() }},
+	{x: 278, y: 290, get: func(s *Session) float64 { return s.seVol }, set: func(s *Session, v float64) { s.seVol = v; s.applyAudioVolumes() }},
+	{x: 278, y: 359, get: func(s *Session) float64 { return s.seVol }, set: func(s *Session, v float64) { s.seVol = v; s.applyAudioVolumes() }},
+	{x: 278, y: 427, get: func(s *Session) float64 { return s.masterVol }, set: func(s *Session, v float64) { s.masterVol = v; s.applyAudioVolumes() }},
+	{x: 278, y: 496, get: func(s *Session) float64 { return s.voiceVol }, set: func(s *Session, v float64) { s.voiceVol = v; s.applyAudioVolumes() }},
+	{x: 278, y: 564, get: func(s *Session) float64 { return s.voiceVol }, set: func(s *Session, v float64) { s.voiceVol = v; s.applyAudioVolumes() }},
+	{x: 278, y: 633, get: func(s *Session) float64 { return s.voiceVol }, set: func(s *Session, v float64) { s.voiceVol = v; s.applyAudioVolumes() }},
+}
+
+func (s *Session) drawShirabeSlider(dst *image.RGBA, pa *pnaAsset, knobIdx int, sl shirabeSliderSpec) {
+	const trackW = 174
+	val := clamp01(sl.get(s))
+	fillW := int(math.Round(val * float64(trackW)))
+	fillRectBlend(dst, sl.x+2, sl.y+7, trackW, 6, color.RGBA{45, 42, 54, 180})
+	if fillW > 0 {
+		fillRectBlend(dst, sl.x+2, sl.y+7, fillW, 6, color.RGBA{46, 134, 178, 240})
+	}
+	kx := sl.x + int(math.Round(val*float64(trackW-16)))
+	if pa != nil {
+		if ci, _, ok := pa.decodeLayer(knobIdx); ok && ci != nil {
+			blitRGBA(dst, ci.img, ci.opaque, kx, sl.y, 255)
+		} else {
+			fillRectBlend(dst, kx, sl.y, 18, 18, color.RGBA{92, 198, 232, 255})
+		}
+	} else {
+		fillRectBlend(dst, kx, sl.y, 18, 18, color.RGBA{92, 198, 232, 255})
+	}
+	s.textRuns = append(s.textRuns, core.TextRun{
+		Text:    fmt.Sprintf("%d%%", int(math.Round(val*100))),
+		X:       int32(sl.x + trackW + 14),
+		Y:       int32(sl.y + 16),
+		Size:    15,
+		Color:   0xFF28222C,
+		Outline: 0,
+	})
+}
+
+func (s *Session) renderConfigTextShirabe(dst *image.RGBA) {
+	s.bgMoviePath = ""
+	if cp1, _ := s.assets.loadPNA("sys_config_P1.pna"); cp1 != nil {
+		drawPNALayer(dst, cp1, 231, 0, 0)
+	}
+	cp2, _ := s.assets.loadPNA("sys_config_P2.pna")
+	if cp2 != nil {
+		drawPNALayer(dst, cp2, 1, 0, 0)
+		drawPNALayer(dst, cp2, 2, 0, 0)
+		// Skip toggles: すべて (L23/25), 既読のみ (L29/31)
+		if s.skipAll {
+			drawPNALayer(dst, cp2, 23, 0, 0)
+			drawPNALayer(dst, cp2, 31, 0, 0)
+		} else {
+			drawPNALayer(dst, cp2, 25, 0, 0)
+			drawPNALayer(dst, cp2, 29, 0, 0)
+		}
+		// Checkboxes: ceaseSkipOnChoice (L36 checked / L35 unchecked), ceaseAutoOnChoice (L51/50)
+		if s.ceaseSkipOnChoice {
+			drawPNALayer(dst, cp2, 36, 0, 0)
+		} else {
+			drawPNALayer(dst, cp2, 35, 0, 0)
+		}
+		if s.ceaseAutoOnChoice {
+			drawPNALayer(dst, cp2, 51, 0, 0)
+		} else {
+			drawPNALayer(dst, cp2, 50, 0, 0)
+		}
+		// Read message color: 変える (L58/60), 変えない (L64/66)
+		if s.readMsgColor {
+			drawPNALayer(dst, cp2, 58, 0, 0)
+			drawPNALayer(dst, cp2, 66, 0, 0)
+		} else {
+			drawPNALayer(dst, cp2, 60, 0, 0)
+			drawPNALayer(dst, cp2, 64, 0, 0)
+		}
+		// Live message sample preview box (L90 blue bg + L89 frame)
+		drawPNALayerAlpha(dst, cp2, 90, 0, 0, s.msgOpacity)
+		drawPNALayerAlpha(dst, cp2, 89, 0, 0, math.Max(0.35, s.msgOpacity))
+	}
+	s.renderConfigBaseShirabe(dst, 1)
+	for _, sl := range shirabeTextSliders {
+		s.drawShirabeSlider(dst, cp2, 5, sl)
+	}
+	col := uint32(0xFFFFFFFF)
+	if s.readMsgColor {
+		col = 0xFFFFF2C8
+	}
+	s.textRuns = append(s.textRuns, core.TextRun{
+		Text:    "【预览文本】拖动滑条即时调节对话框透明度与速度。",
+		X:       236,
+		Y:       566,
+		Size:    20,
+		Color:   col,
+		Outline: 0xEB000000,
+		Shadow:  2,
+		Width:   570,
+	})
+}
+
+func (s *Session) renderConfigSoundShirabe(dst *image.RGBA) {
+	s.bgMoviePath = ""
+	cp3, _ := s.assets.loadPNA("sys_config_P3.pna")
+	if cp3 != nil {
+		drawPNALayer(dst, cp3, 247, 0, 0)
+		drawPNALayer(dst, cp3, 1, 0, 0)
+	}
+	s.renderConfigBaseShirabe(dst, 2)
+	for _, sl := range shirabeSoundSliders {
+		s.drawShirabeSlider(dst, cp3, 4, sl)
+	}
+	fillRectBlend(dst, 560, 428, 300, 42, color.RGBA{58, 44, 72, 235})
+	s.addCenteredText("打开 KizunaEngine 引擎设置", 710, 456, 19, 0xFFFFF0D0, 0xEB000000, 1, true)
+	s.addCenteredText("左侧依次为：总音量 / BGM / SE / 系统SE / 视频 / 语音 / 系统语音 / BGV", 686, 515, 14, 0xFF3A3038, 0, 0, false)
+}
+
+func (s *Session) renderConfigShortcutShirabe(dst *image.RGBA) {
+	s.bgMoviePath = ""
+	if cp1, _ := s.assets.loadPNA("sys_config_P1.pna"); cp1 != nil {
+		drawPNALayer(dst, cp1, 231, 0, 0)
+	}
+	if cp6, _ := s.assets.loadPNA("sys_config_P6.pna"); cp6 != nil {
+		drawPNALayer(dst, cp6, 0, 0, 0)
+	}
+	s.renderConfigBaseShirabe(dst, 3)
+}
+
+func saveShirabeSlotRect(i int) (int, int, int, int) {
+	col, row := i%5, i/5
+	return 128 + col*154, 153 + row*218, 153, 191
+}
+
+func (s *Session) renderConfigSaveLoadShirabe(dst *image.RGBA) {
+	s.bgMoviePath = ""
+	activeTab := 4
+	if s.uiMode == uiLoad {
+		activeTab = 5
+	}
+	cp4, _ := s.assets.loadPNA("sys_config_P4.pna")
+	if cp4 != nil {
+		drawPNALayer(dst, cp4, 699, 0, 0)
+		if s.uiMode == uiSave {
+			drawPNALayer(dst, cp4, 13, 0, 0) // セーブ
+		} else {
+			drawPNALayer(dst, cp4, 464, 0, 0) // ロード
+		}
+		drawPNALayer(dst, cp4, 631, 0, 0) // ページ
+		for p := 0; p < 10; p++ {
+			base := 633 + p*6
+			if p == s.savePage {
+				drawPNALayer(dst, cp4, base, 0, 0) // red circle active
+			} else {
+				drawPNALayer(dst, cp4, base+2, 0, 0) // normal number
+			}
+		}
+	}
+	s.renderConfigBaseShirabe(dst, activeTab)
+
+	slots := s.Slots()
+	start := s.savePage * 10
+	for i := 0; i < 10; i++ {
+		idx := start + i
+		if idx >= len(slots) {
+			break
+		}
+		x, y, w, h := saveShirabeSlotRect(i)
+		if cp4 != nil {
+			if i == s.uiHover {
+				if s.uiMode == uiSave {
+					drawPNALayer(dst, cp4, 439+i, 0, 0) // red save hover
+				} else {
+					drawPNALayer(dst, cp4, 618+i, 0, 0) // green load hover
+				}
+			} else {
+				drawPNALayer(dst, cp4, 451+i, 0, 0) // soft gray card
+			}
+		} else {
+			fillRectBlend(dst, x, y, w, h, color.RGBA{235, 230, 224, 240})
+		}
+
+		sl := slots[idx]
+		header := fmt.Sprintf("NO.%02d", idx+1)
+		s.textRuns = append(s.textRuns, core.TextRun{
+			Text: header, X: int32(x + 12), Y: int32(y + 22), Size: 15, Color: 0xFF3A2830, Bold: true,
+		})
+		if sl.Exists {
+			fillRectBlend(dst, x+12, y+30, 129, 72, color.RGBA{42, 34, 52, 225})
+			s.textRuns = append(s.textRuns, core.TextRun{
+				Text: sl.Title, X: int32(x + 16), Y: int32(y + 52), Size: 14, Color: 0xFFFFE096, Width: 120, Bold: true,
+			})
+			dateStr := sl.SavedAt
+			if len(dateStr) > 16 {
+				dateStr = dateStr[5:16]
+			}
+			s.textRuns = append(s.textRuns, core.TextRun{
+				Text: dateStr, X: int32(x + 16), Y: int32(y + 82), Size: 12, Color: 0xFFDAD4E0, Width: 120,
+			})
+			lines := wrapLinesCJK(sl.Summary, 8)
+			if len(lines) > 3 {
+				lines = lines[:3]
+			}
+			for li, ln := range lines {
+				s.textRuns = append(s.textRuns, core.TextRun{
+					Text: ln, X: int32(x + 12), Y: int32(y + 124 + li*20), Size: 14, Color: 0xFF28222C, Width: 129,
+				})
+			}
+		} else {
+			s.addCenteredText("NO DATA", x+w/2, y+h/2+6, 15, 0xFF8C8490, 0, 0, false)
+		}
+	}
+}
+
+// --- CastOff live refresh helper ---
+
+func (s *Session) applyCastOffState(st int) {
+	s.castoffState = st
+	s.vars[200] = float32(st)
+	s.saveConfig()
+	if !s.inTitle && len(s.stack) > 0 && s.assets != nil && s.assets.hasScript("CastOffCall") {
+		if sc, err := s.getScript("CastOffCall"); err == nil {
+			baseDepth := len(s.stack)
+			s.stack = append(s.stack, callFrame{script: sc, pc: 0})
+			for steps := 0; steps < 24576 && len(s.stack) > baseDepth; steps++ {
+				fr := &s.stack[len(s.stack)-1]
+				if fr.pc >= len(fr.script.Code) {
+					s.stack = s.stack[:len(s.stack)-1]
+					continue
+				}
+				ins := fr.script.Code[fr.pc]
+				fr.pc++
+				if ins.Op == 0x05 || ins.Op == 0xFF {
+					s.stack = s.stack[:len(s.stack)-1]
+					continue
+				}
+				_, _ = s.execInstr(ins)
+			}
+			if len(s.stack) > baseDepth {
+				s.stack = s.stack[:baseDepth]
+			}
+		}
+	}
+	s.dirty = true
+}
+
+// --- Pointer Hover / Drag / Click Dispatch for Shirabe 1024 ---
+
+func (s *Session) handleShirabeSliderAt(px, py int, list []shirabeSliderSpec) bool {
+	for _, sl := range list {
+		if px >= sl.x-16 && px <= sl.x+190 && py >= sl.y-12 && py <= sl.y+30 {
+			v := clamp01(float64(px-sl.x) / 174.0)
+			sl.set(s, v)
+			s.dirty = true
+			return true
+		}
+	}
+	return false
+}
+
+func (s *Session) updateUIHoverShirabe(px, py int) {
+	hov := -1
+	switch s.uiMode {
+	case uiGalleryCG, uiGalleryReplay:
+		for slot := 0; slot < 16; slot++ {
+			tx, ty := s.shirabeCGSlotXY(slot)
+			if px >= tx-15 && px < tx+185 && py >= ty-4 && py < ty+130 {
+				hov = slot
+				break
+			}
+		}
+	case uiGalleryBGM:
+		for i := 0; i < 19; i++ {
+			x, y, w, h := shirabeBGMBtnRect(i)
+			if px >= x && px < x+w && py >= y && py < y+h {
+				hov = i
+				break
+			}
+		}
+	case uiSave, uiLoad:
+		for i := 0; i < 10; i++ {
+			x, y, w, h := saveShirabeSlotRect(i)
+			if px >= x && px < x+w && py >= y && py < y+h {
+				hov = i
+				break
+			}
+		}
+	}
+	if hov != s.uiHover {
+		s.uiHover = hov
+		s.dirty = true
+	}
+}
+
+func (s *Session) handleUIClickShirabe(px, py int) (core.Step, error) {
+	// 1. Fullscreen CG viewer
+	if s.uiMode == uiGalleryCGView {
+		if s.galleryGroupIdx >= 0 && s.galleryGroupIdx < len(s.cgMetas) {
+			g := s.cgMetas[s.galleryGroupIdx]
+			if s.galleryVarIdx+1 < len(g.variants) {
+				s.galleryVarIdx++
+			} else {
+				s.uiMode = uiGalleryCG
+				s.bgMoviePath = ""
+			}
+			s.dirty = true
+		}
+		return s.step, nil
+	}
+
+	// 2. Gallery screens (CG / Replay / BGM)
+	if s.uiMode == uiGalleryCG || s.uiMode == uiGalleryReplay || s.uiMode == uiGalleryBGM {
+		// Top bar tabs (y=0..42)
+		if py >= 0 && py <= 44 {
+			if px >= 25 && px < 129 {
+				s.uiMode = uiGalleryReplay
+				s.galleryPage = 0
+				s.dirty = true
+				return s.step, nil
+			}
+			if px >= 129 && px < 230 {
+				s.uiMode = uiGalleryCG
+				s.galleryPage = 0
+				s.dirty = true
+				return s.step, nil
+			}
+			if px >= 230 && px < 333 {
+				s.uiMode = uiGalleryReplay
+				s.galleryPage = 0
+				s.dirty = true
+				return s.step, nil
+			}
+			if px >= 333 && px < 435 {
+				s.uiMode = uiGalleryBGM
+				s.dirty = true
+				return s.step, nil
+			}
+			if px >= 906 && px < 960 {
+				s.closeUI()
+				return s.step, nil
+			}
+			if px >= 960 && px <= 1024 {
+				s.stopAudioAll()
+				s.requestHost("exit")
+				return s.step, nil
+			}
+		}
+		switch s.uiMode {
+		case uiGalleryCG:
+			if py >= 660 && py <= 702 {
+				for p := 0; p < 6; p++ {
+					bx := 419 + p*32
+					if px >= bx-2 && px < bx+30 {
+						s.galleryPage = p
+						s.dirty = true
+						return s.step, nil
+					}
+				}
+				if px >= 611 && px <= 729 {
+					s.galleryPage = 6
+					s.dirty = true
+					return s.step, nil
+				}
+				if px >= 735 && px <= 853 {
+					s.galleryPage = 7
+					s.dirty = true
+					return s.step, nil
+				}
+			}
+			idxs, _, _ := s.shirabeCGPageBounds(s.galleryPage)
+			for slot, gi := range idxs {
+				tx, ty := s.shirabeCGSlotXY(slot)
+				if px >= tx-15 && px < tx+185 && py >= ty-4 && py < ty+130 {
+					s.galleryGroupIdx = gi
+					s.galleryVarIdx = 0
+					s.uiMode = uiGalleryCGView
+					s.dirty = true
+					return s.step, nil
+				}
+			}
+		case uiGalleryReplay:
+			if py >= 660 && py <= 702 {
+				for p := 0; p < 4; p++ {
+					bx := 419 + p*32
+					if px >= bx-2 && px < bx+30 {
+						s.galleryPage = p
+						s.dirty = true
+						return s.step, nil
+					}
+				}
+				if px >= 547 && px <= 665 {
+					s.galleryPage = 4
+					s.dirty = true
+					return s.step, nil
+				}
+				if px >= 671 && px <= 789 {
+					s.galleryPage = 5
+					s.dirty = true
+					return s.step, nil
+				}
+			}
+			idxs, _, _ := s.shirabeReplayPageBounds(s.galleryPage)
+			for slot, ri := range idxs {
+				tx, ty := s.shirabeCGSlotXY(slot)
+				if px >= tx-15 && px < tx+185 && py >= ty-4 && py < ty+130 {
+					return s.startReplay(ri)
+				}
+			}
+		case uiGalleryBGM:
+			for i := 0; i < 19; i++ {
+				x, y, w, h := shirabeBGMBtnRect(i)
+				if px >= x-4 && px < x+w+4 && py >= y-4 && py < y+h+4 {
+					s.playBGM(shirabeBGMFiles[i])
+					s.dirty = true
+					return s.step, nil
+				}
+			}
+			if px >= 474 && px <= 550 && py >= 668 && py <= 722 {
+				s.stopBGM("*")
+				s.dirty = true
+				return s.step, nil
+			}
+		}
+		return s.step, nil
+	}
+
+	// 3. Multi-page config top tabs & icons (y=0..44)
+	if py >= 0 && py <= 44 {
+		switch {
+		case px >= 25 && px < 129:
+			s.uiMode = uiConfigSystem
+			s.dirty = true
+			return s.step, nil
+		case px >= 129 && px < 230:
+			s.uiMode = uiConfigText
+			s.dirty = true
+			return s.step, nil
+		case px >= 230 && px < 333:
+			s.uiMode = uiConfigSound
+			s.dirty = true
+			return s.step, nil
+		case px >= 333 && px < 435:
+			s.uiMode = uiConfigShortcut
+			s.dirty = true
+			return s.step, nil
+		case px >= 538 && px < 639 && !s.uiReturnToTitle:
+			s.uiMode = uiSave
+			s.dirty = true
+			return s.step, nil
+		case px >= 639 && px < 743:
+			s.uiMode = uiLoad
+			s.dirty = true
+			return s.step, nil
+		case px >= 804 && px < 858: // Default
+			s.masterVol = 1.0
+			s.bgmVol = 0.85
+			s.seVol = 0.90
+			s.voiceVol = 0.95
+			s.msgSpeed = 0.85
+			s.msgOpacity = 0.92
+			s.autoSpeed = 0.50
+			s.readMsgColor = true
+			s.skipAll = true
+			s.ceaseSkipOnChoice = true
+			s.ceaseAutoOnChoice = false
+			s.applyAudioVolumes()
+			s.applyCastOffState(0)
+			return s.step, nil
+		case px >= 858 && px < 908: // Return
+			s.closeUI()
+			return s.step, nil
+		case px >= 908 && px < 960: // D.C. Title
+			s.saveConfig()
+			s.enterTitle()
+			return s.step, nil
+		case px >= 960 && px <= 1024: // Fine Quit
+			s.stopAudioAll()
+			s.requestHost("exit")
+			return s.step, nil
+		}
+	}
+
+	switch s.uiMode {
+	case uiConfigSystem:
+		if px >= 344 && px <= 412 {
+			if py >= 148 && py <= 180 {
+				s.showMessageFrame = true
+				s.dirty = true
+				return s.step, nil
+			}
+			if py >= 252 && py <= 284 && !s.autoMode {
+				s.requestHost("auto")
+				return s.step, nil
+			}
+			if py >= 392 && py <= 424 {
+				s.fullUnlock = true
+				s.dirty = true
+				return s.step, nil
+			}
+		}
+		if px >= 418 && px <= 486 {
+			if py >= 148 && py <= 180 {
+				s.showMessageFrame = false
+				s.dirty = true
+				return s.step, nil
+			}
+			if py >= 252 && py <= 284 && s.autoMode {
+				s.requestHost("auto")
+				return s.step, nil
+			}
+			if py >= 392 && py <= 424 {
+				s.fullUnlock = false
+				s.dirty = true
+				return s.step, nil
+			}
+		}
+		if px >= 158 && px <= 468 && py >= 512 && py <= 554 {
+			s.saveConfig()
+			s.requestHost("settings")
+			return s.step, nil
+		}
+		// 着衣切り替え buttons (y=608..646): 着衣 (0), 下着 (2), 裸 (1)
+		if py >= 608 && py <= 646 {
+			if px >= 560 && px < 668 {
+				s.applyCastOffState(0)
+				return s.step, nil
+			}
+			if px >= 668 && px < 778 {
+				s.applyCastOffState(2)
+				return s.step, nil
+			}
+			if px >= 778 && px < 890 {
+				s.applyCastOffState(1)
+				return s.step, nil
+			}
+		}
+	case uiConfigText:
+		if s.handleShirabeSliderAt(px, py, shirabeTextSliders) {
+			return s.step, nil
+		}
+		if py >= 142 && py <= 180 {
+			if px >= 610 && px <= 746 {
+				s.skipAll = true
+				s.dirty = true
+				return s.step, nil
+			}
+			if px >= 752 && px <= 888 {
+				s.skipAll = false
+				s.dirty = true
+				return s.step, nil
+			}
+		}
+		if px >= 640 && px <= 850 && py >= 182 && py <= 218 {
+			s.ceaseSkipOnChoice = !s.ceaseSkipOnChoice
+			s.dirty = true
+			return s.step, nil
+		}
+		if px >= 640 && px <= 850 && py >= 316 && py <= 352 {
+			s.ceaseAutoOnChoice = !s.ceaseAutoOnChoice
+			s.dirty = true
+			return s.step, nil
+		}
+		if py >= 412 && py <= 450 {
+			if px >= 610 && px <= 746 {
+				s.readMsgColor = true
+				s.dirty = true
+				return s.step, nil
+			}
+			if px >= 752 && px <= 888 {
+				s.readMsgColor = false
+				s.dirty = true
+				return s.step, nil
+			}
+		}
+	case uiConfigSound:
+		if s.handleShirabeSliderAt(px, py, shirabeSoundSliders) {
+			return s.step, nil
+		}
+		if px >= 560 && px <= 860 && py >= 428 && py <= 470 {
+			s.saveConfig()
+			s.requestHost("settings")
+			return s.step, nil
+		}
+	case uiSave, uiLoad:
+		if py >= 608 && py <= 646 {
+			for p := 0; p < 10; p++ {
+				bx := 353 + p*32
+				if px >= bx-2 && px < bx+30 {
+					s.savePage = p
+					s.dirty = true
+					return s.step, nil
+				}
+			}
+		}
+		for i := 0; i < 10; i++ {
+			x, y, w, h := saveShirabeSlotRect(i)
+			if px >= x && px < x+w && py >= y && py < y+h {
+				slot := uint32(s.savePage*10 + i)
+				if s.uiMode == uiSave {
+					_ = s.Save(slot, "")
+					s.closeUI()
+					return s.step, nil
+				}
+				if step, err := s.Load(slot); err == nil {
+					return step, nil
+				}
+				return s.step, nil
+			}
+		}
+	}
+	return s.step, nil
+}

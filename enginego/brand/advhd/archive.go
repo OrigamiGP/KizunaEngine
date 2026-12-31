@@ -325,7 +325,23 @@ func (st *assetStore) detectScreenSize() (int, int) {
 
 // detectWS2V13 checks whether this title uses AdvHD v1.3 narrow WS2 opcodes
 // (where 0x11, 0x14, 0x15 omit the trailing v2 u8 byte).
+// NOTE: Some standard v2-opcode titles (e.g. Toriko no Shirabe The Motion) also
+// carry 1.3 in VersionInfo.lua, so probe real scripts with both tables first.
 func (st *assetStore) detectWS2V13() bool {
+	for _, probe := range []string{"start", "mainmenu", "sa0001", "a001"} {
+		raw, err := st.readScript(probe)
+		if err != nil {
+			continue
+		}
+		_, errV2 := parseWS2WithSigs(probe, raw, ws2Sigs)
+		_, errV13 := parseWS2WithSigs(probe, raw, ws2SigsV13)
+		if errV2 == nil && errV13 != nil {
+			return false
+		}
+		if errV13 == nil && errV2 != nil {
+			return true
+		}
+	}
 	if ent, ok := st.luas["versioninfo.lua"]; ok {
 		if raw, err := readArcEntry(ent); err == nil {
 			// Lua 5.1 number constant (type 0x03) for 1.3 (0x3ff4cccccccccccc LE).
@@ -338,12 +354,26 @@ func (st *assetStore) detectWS2V13() bool {
 	return st.hasScript("cg_page01") && !st.hasScript("cg_page")
 }
 
+// detectShirabe1024 reports whether this title uses the Toriko no Shirabe multi-page
+// 1024x768 UI profile (sys_config_base + P1..P6, SYS_GalleryTHCG/1/2, CastOffCall).
+func (st *assetStore) detectShirabe1024() bool {
+	if ent, ok := st.luas["gameinfo.lua"]; ok {
+		if raw, err := readArcEntry(ent); err == nil && bytes.Contains(raw, []byte("torikonosirabe_motion")) {
+			return true
+		}
+	}
+	return st.hasGraphic("SYS_GalleryTHCG1.pna") || (st.hasScript("CastOffCall") && st.hasGraphic("sys_config_P2.pna"))
+}
+
 // detectGameTitle inspects GameInfo.lua for known AdvHD titles.
 func (st *assetStore) detectGameTitle() string {
 	if ent, ok := st.luas["gameinfo.lua"]; ok {
 		if raw, err := readArcEntry(ent); err == nil {
 			if bytes.Contains(raw, []byte("TorikoTheMotion")) {
 				return "虜ノ契 The Motion"
+			}
+			if bytes.Contains(raw, []byte("torikonosirabe_motion")) {
+				return "虜ノ旋律～淫らに喘ぐ処女セクステット～The Motion"
 			}
 		}
 	}

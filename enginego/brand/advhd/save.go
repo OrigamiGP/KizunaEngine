@@ -70,6 +70,7 @@ type configSaveData struct {
 	SkipAll           bool    `json:"skip_all"`
 	CeaseSkipOnChoice bool    `json:"cease_skip_on_choice"`
 	CeaseAutoOnChoice bool    `json:"cease_auto_on_choice"`
+	CastoffState      int     `json:"castoff_state,omitempty"`
 }
 
 func (s *Session) loadConfig() {
@@ -95,6 +96,10 @@ func (s *Session) loadConfig() {
 	s.skipAll = cfg.SkipAll
 	s.ceaseSkipOnChoice = cfg.CeaseSkipOnChoice
 	s.ceaseAutoOnChoice = cfg.CeaseAutoOnChoice
+	if cfg.CastoffState == 0 || cfg.CastoffState == 1 || cfg.CastoffState == 2 {
+		s.castoffState = cfg.CastoffState
+		s.vars[200] = float32(s.castoffState)
+	}
 }
 
 func (s *Session) saveConfig() {
@@ -116,6 +121,7 @@ func (s *Session) saveConfig() {
 		SkipAll:           s.skipAll,
 		CeaseSkipOnChoice: s.ceaseSkipOnChoice,
 		CeaseAutoOnChoice: s.ceaseAutoOnChoice,
+		CastoffState:      s.castoffState,
 	})
 	if err != nil {
 		return
