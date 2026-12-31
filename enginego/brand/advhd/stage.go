@@ -231,11 +231,14 @@ func (s *Session) orderedLayerKeys() []string {
 
 func (s *Session) renderSceneOnly(dst *image.RGBA) {
 	if s.bgMoviePath != "" {
-		// Leave canvas transparent so Flutter's hardware-decoded BgMovieLayer shines through.
+		// Looping MEV event CGs are fullscreen 1280x720 dynamic CGs rendered by
+		// Flutter's hardware BgMovieLayer underneath; keep the scene transparent
+		// so residual static layers cannot occlude the video, while dialogue/UI
+		// still composite cleanly on top.
 		clear(dst.Pix)
-	} else {
-		fillRGBA(dst, color.RGBA{0, 0, 0, 255})
+		return
 	}
+	fillRGBA(dst, color.RGBA{0, 0, 0, 255})
 
 	var shakeX, shakeY int
 	if s.shakeActive && s.shakeDurMs > 0 {
