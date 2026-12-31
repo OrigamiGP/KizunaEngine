@@ -323,24 +323,62 @@ func (st *assetStore) detectScreenSize() (int, int) {
 	return screenWidth, screenHeight
 }
 
+// scoreWS2Parse returns (ok, penalty) where lower penalty indicates a cleaner opcode-table fit
+// (penalizing invalid jump targets and control bytes inside opcode strings such as "\x12Wait01"
+// produced when v1.3 misreads a v2 0x11 trailing u8 byte).
+func scoreWS2Parse(name string, raw []byte, sigTable map[byte]string) (bool, int) {
+	sc, err := parseWS2WithSigs(name, raw, sigTable)
+	if err != nil {
+		return false, 10000
+	}
+	penalty := 0
+	for _, ins := range sc.Code {
+		for _, s := range ins.S {
+			for i := 0; i < len(s); i++ {
+				if s[i] < 0x20 && s[i] != '\t' && s[i] != '\n' && s[i] != '\r' {
+					penalty += 10
+				}
+			}
+		}
+		if ins.Op == 0x01 {
+			for _, tgt := range ins.U32[:2] {
+				if tgt != 0 {
+					if _, ok := sc.OffsetToPC[tgt]; !ok {
+						penalty += 100
+					}
+				}
+			}
+		} else if ins.Op == 0x02 || ins.Op == 0x06 {
+			if tgt := ins.U32[0]; tgt != 0 {
+				if _, ok := sc.OffsetToPC[tgt]; !ok {
+					penalty += 100
+				}
+			}
+		}
+	}
+	return true, penalty
+}
+
 // detectWS2V13 checks whether this title uses AdvHD v1.3 narrow WS2 opcodes
 // (where 0x11, 0x14, 0x15 omit the trailing v2 u8 byte).
 // NOTE: Some standard v2-opcode titles (e.g. Toriko no Shirabe The Motion) also
 // carry 1.3 in VersionInfo.lua, so probe real scripts with both tables first.
 func (st *assetStore) detectWS2V13() bool {
-	for _, probe := range []string{"start", "mainmenu", "sa0001", "a001"} {
+	var totalV2, totalV13 int
+	probed := 0
+	for _, probe := range []string{"start", "mainmenu", "sa0001", "sa0010", "a001", "cg_page", "cg_page01", "replay_exe"} {
 		raw, err := st.readScript(probe)
 		if err != nil {
 			continue
 		}
-		_, errV2 := parseWS2WithSigs(probe, raw, ws2Sigs)
-		_, errV13 := parseWS2WithSigs(probe, raw, ws2SigsV13)
-		if errV2 == nil && errV13 != nil {
-			return false
-		}
-		if errV13 == nil && errV2 != nil {
-			return true
-		}
+		probed++
+		_, pV2 := scoreWS2Parse(probe, raw, ws2Sigs)
+		_, pV13 := scoreWS2Parse(probe, raw, ws2SigsV13)
+		totalV2 += pV2
+		totalV13 += pV13
+	}
+	if probed > 0 && totalV2 != totalV13 {
+		return totalV13 < totalV2
 	}
 	if ent, ok := st.luas["versioninfo.lua"]; ok {
 		if raw, err := readArcEntry(ent); err == nil {
