@@ -148,6 +148,16 @@ def patch_sound_video_audio(root: pathlib.Path) -> None:
     p.write_text(src, encoding="utf-8")
 
 
+def patch_sdl2_ndk27(root: pathlib.Path) -> None:
+    p = root / "thirdparty/port/SDL2-2.26.3/src/sensor/android/SDL_androidsensor.c"
+    if not p.is_file():
+        return
+    src = p.read_text(encoding="utf-8")
+    if "ALooper_pollAll" in src:
+        src = src.replace("ALooper_pollAll", "ALooper_pollOnce")
+        p.write_text(src, encoding="utf-8")
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Patch OnscripterYuri for KizunaEngine")
     parser.add_argument("onsyuri_dir", type=pathlib.Path)
@@ -158,6 +168,7 @@ def main() -> int:
     patch_main_jni(root)
     patch_event_audio_lifecycle(root)
     patch_sound_video_audio(root)
+    patch_sdl2_ndk27(root)
     print(f"Successfully applied KizunaEngine patches to {root}")
     return 0
 

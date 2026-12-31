@@ -180,6 +180,7 @@ jobs:
             -DANDROID_PLATFORM=android-23 \
             -DANDROID_STL=c++_static \
             -DANDROID_ARM_NEON=TRUE \
+            -DSDL_STATIC=OFF \
             -DCMAKE_BUILD_TYPE=Release \
             -DCMAKE_POLICY_VERSION_MINIMUM=3.5 \
             -DCMAKE_SHARED_LINKER_FLAGS="-Wl,-z,max-page-size=16384" \
@@ -363,6 +364,7 @@ jobs:
             -DANDROID_PLATFORM=android-23 \
             -DANDROID_STL=c++_static \
             -DANDROID_ARM_NEON=TRUE \
+            -DSDL_STATIC=OFF \
             -DCMAKE_BUILD_TYPE=Release \
             -DCMAKE_POLICY_VERSION_MINIMUM=3.5 \
             -DCMAKE_SHARED_LINKER_FLAGS="-Wl,-z,max-page-size=16384" \
