@@ -872,6 +872,7 @@ func writeStateFields(w *wire.Writer, st core.State) {
 	w.Bool(89, st.CeaseSkip)
 	w.Bool(90, st.SkipUnread)
 	w.U32(91, uint32(st.AutoWait))
+	w.Str(128, st.BgMovie)
 }
 
 func writeAudioList(w *wire.Writer, audio []core.AudioEvent) {

@@ -133,7 +133,8 @@ typedef EngineState = ({
   bool messageUnread,
   bool ceaseSkip,
   bool skipUnread,
-  int autoWait
+  int autoWait,
+  String bgMovie
 });
 typedef TextEntry = ({String id, String text, String file});
 typedef BrandInfo = ({String id, String name});
@@ -913,6 +914,7 @@ class EngineBridge {
       ceaseSkip: reader.boolean(KzField.f89),
       skipUnread: reader.boolean(KzField.f90),
       autoWait: reader.u32(KzField.f91),
+      bgMovie: reader.str(KzField.bgMovie),
     );
   }
 

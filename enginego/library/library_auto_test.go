@@ -5,6 +5,7 @@ import (
 	"path/filepath"
 	"testing"
 
+	_ "kizuna/enginego/brand/advhd"
 	_ "kizuna/enginego/brand/ail"
 	"kizuna/enginego/core"
 )
@@ -144,5 +145,28 @@ func TestScanAilDiscovered(t *testing.T) {
 	}
 	if entries[0].CoverPath == "" {
 		t.Fatal("expected cover.png to be detected for AIL")
+	}
+}
+
+func TestScanAdvHDDiscovered(t *testing.T) {
+	root := t.TempDir()
+	gameDir := filepath.Join(root, "kizuna")
+	if err := os.MkdirAll(gameDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	_ = os.WriteFile(filepath.Join(gameDir, "Rio.arc"), []byte{0, 0, 0, 0}, 0o644)
+	_ = os.WriteFile(filepath.Join(gameDir, "advhd.arc"), []byte{0, 0, 0, 0}, 0o644)
+	_ = os.WriteFile(filepath.Join(gameDir, "Script.arc"), []byte{0, 0, 0, 0}, 0o644)
+	_ = os.WriteFile(filepath.Join(gameDir, "cover.png"), []byte("png"), 0o644)
+
+	entries := Scan(root)
+	if len(entries) != 1 {
+		t.Fatalf("expected 1 entry, got %d", len(entries))
+	}
+	if entries[0].BrandID != "advhd" {
+		t.Fatalf("BrandID = %q, want advhd", entries[0].BrandID)
+	}
+	if entries[0].CoverPath == "" {
+		t.Fatal("expected cover.png to be detected for AdvHD")
 	}
 }

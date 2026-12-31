@@ -1,6 +1,7 @@
 package drivers
 
 import (
+	_ "kizuna/enginego/brand/advhd"
 	_ "kizuna/enginego/brand/ail"
 	_ "kizuna/enginego/brand/bishop"
 	_ "kizuna/enginego/brand/bishop/session/bdt"

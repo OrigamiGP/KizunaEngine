@@ -442,8 +442,13 @@ class _FrameViewState extends State<FrameView> {
 /// ValueNotifier，不经过 Riverpod。
 class FrameSourceView extends StatefulWidget {
   final FrameBus bus;
+  final bool transparentBackground;
 
-  const FrameSourceView({super.key, required this.bus});
+  const FrameSourceView({
+    super.key,
+    required this.bus,
+    this.transparentBackground = false,
+  });
 
   @override
   State<FrameSourceView> createState() => _FrameSourceViewState();
@@ -629,7 +634,13 @@ class _FrameSourceViewState extends State<FrameSourceView> {
           );
         }
         return RepaintBoundary(
-          child: CustomPaint(painter: FramePainter(_image, runs: _imageRuns)),
+          child: CustomPaint(
+            painter: FramePainter(
+              _image,
+              runs: _imageRuns,
+              transparentBackground: widget.transparentBackground,
+            ),
+          ),
         );
       },
     );

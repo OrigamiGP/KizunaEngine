@@ -345,3 +345,138 @@ class MovieGate extends ConsumerWidget {
     );
   }
 }
+
+/// 底层静音循环动态 CG 视频层（用于 AdvHD MovieLayer 等叠在对话与 UI 之下的循环 CG）。
+///
+/// 与全屏阻塞式 [MovieLayer] 的区别：
+///  - 始终静音（`volume = 0`）并开启 `mixWithOthers: true`，不抢占 BGM/SE/语音音频焦点；
+///  - 始终循环播放（`setLooping(true)`），不阻塞脚本推进、不触发 `finishMovie`；
+///  - 监听应用前后台生命周期，切后台立即暂停、回前台恢复，销毁时完整释放解码器。
+class BgMovieLayer extends StatefulWidget {
+  final String path;
+
+  const BgMovieLayer({super.key, required this.path});
+
+  @override
+  State<BgMovieLayer> createState() => _BgMovieLayerState();
+}
+
+class _BgMovieLayerState extends State<BgMovieLayer>
+    with WidgetsBindingObserver {
+  VideoPlayerController? _controller;
+  bool _disposed = false;
+  bool _appPaused = false;
+
+  @override
+  void initState() {
+    super.initState();
+    WidgetsBinding.instance.addObserver(this);
+    unawaited(_open());
+  }
+
+  Future<void> _open() async {
+    final path = widget.path;
+    VideoPlayerController? controller;
+    try {
+      controller = VideoPlayerController.file(
+        File(path),
+        videoPlayerOptions: VideoPlayerOptions(mixWithOthers: true),
+      );
+      _controller = controller;
+      await controller.initialize();
+      if (_disposed) {
+        if (identical(_controller, controller)) {
+          _controller = null;
+          await controller.dispose();
+        }
+        return;
+      }
+      await controller.setVolume(0.0);
+      await controller.setLooping(true);
+      if (!_appPaused) {
+        await controller.play();
+      }
+      if (mounted) {
+        setState(() {});
+      }
+    } catch (error) {
+      debugPrint('bgmovie: failed to play $path: $error');
+      if (identical(_controller, controller)) {
+        _controller = null;
+      }
+      if (controller != null) {
+        try {
+          await controller.dispose();
+        } catch (_) {}
+      }
+    }
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    final paused = state != AppLifecycleState.resumed;
+    if (_appPaused == paused) {
+      return;
+    }
+    _appPaused = paused;
+    final controller = _controller;
+    if (controller == null || !controller.value.isInitialized) {
+      return;
+    }
+    if (paused) {
+      unawaited(controller.pause().then<void>((_) {}, onError: (_) {}));
+    } else {
+      unawaited(controller.play().then<void>((_) {}, onError: (_) {}));
+    }
+  }
+
+  @override
+  void dispose() {
+    _disposed = true;
+    WidgetsBinding.instance.removeObserver(this);
+    final controller = _controller;
+    _controller = null;
+    if (controller != null) {
+      unawaited(controller.dispose().then<void>((_) {}, onError: (_) {}));
+    }
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final controller = _controller;
+    if (controller == null || !controller.value.isInitialized) {
+      return const ColoredBox(color: Color(0xFF000000));
+    }
+    return ColoredBox(
+      color: const Color(0xFF000000),
+      child: Center(
+        child: AspectRatio(
+          aspectRatio: controller.value.aspectRatio > 0
+              ? controller.value.aspectRatio
+              : 16 / 9,
+          child: VideoPlayer(controller),
+        ),
+      ),
+    );
+  }
+}
+
+/// 底层循环动态 CG 视频层的挂载点。
+class BgMovieGate extends ConsumerWidget {
+  const BgMovieGate({super.key});
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    final path = ref.watch(playerProvider.select((value) => value.bgMoviePath));
+    if (path.isEmpty) {
+      return const SizedBox.shrink();
+    }
+    return Positioned.fill(
+      child: BgMovieLayer(
+        key: ValueKey<String>(path),
+        path: path,
+      ),
+    );
+  }
+}

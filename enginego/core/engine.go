@@ -115,6 +115,9 @@ type State struct {
 	// AutoWait 是「オート再生速度」（0..100，越大越快），来自引擎设置。
 	// 宿主原来用固定文本长度公式，改了这个滑块也不会生效。
 	AutoWait int
+	// BgMovie 是当前处于激活状态的循环背景影片绝对路径（如 AdvHD 的 MovieLayer 动态 CG）。
+	// 非空时宿主在帧位图下方挂载静音循环硬解视频层，并令帧位图跳过黑底填充以透明叠加。
+	BgMovie string
 }
 
 type TextUnit struct {

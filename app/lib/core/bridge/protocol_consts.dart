@@ -267,4 +267,6 @@ class KzField {
   static const int gpuTexGen = 125;
   static const int gpuTexFormat = 126;
   static const int gpuEvictions = 127;
+  // f128：底层循环背景动态 CG 视频绝对路径（静音循环，叠在透明帧位图与文字层之下）。
+  static const int bgMovie = 128;
 }

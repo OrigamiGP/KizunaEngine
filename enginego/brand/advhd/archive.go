@@ -1,0 +1,512 @@
+package advhd
+
+import (
+	"bytes"
+	"encoding/binary"
+	"fmt"
+	"image"
+	"image/draw"
+	"image/png"
+	"io"
+	"math"
+	"os"
+	"path/filepath"
+	"sort"
+	"strings"
+	"unicode/utf16"
+	"unicode/utf8"
+
+	"kizuna/enginego/core/textcodec"
+)
+
+type arcEntry struct {
+	arcPath string
+	name    string
+	offset  int64
+	size    uint32
+}
+
+type pnaLayerMeta struct {
+	Index   int
+	Kind    int32 // 0 = real image layer, 1/2 = group sentinel
+	LayerID int32
+	X       int32
+	Y       int32
+	W       int32
+	H       int32
+	Opacity float64
+	DataOff int
+	DataLen int
+}
+
+type pnaAsset struct {
+	Width  int
+	Height int
+	Layers []pnaLayerMeta
+	Raw    []byte
+	Cache  map[int]*cachedImg
+}
+
+type cachedImg struct {
+	img    *image.RGBA
+	opaque bool
+}
+
+type assetStore struct {
+	dir      string
+	cacheDir string
+
+	scripts  map[string]arcEntry // lower filename (and stem) -> entry
+	graphics map[string]arcEntry // lower filename -> entry
+	audio    map[string]arcEntry // lower filename -> entry
+	videos   map[string]string   // lower stem -> absolute path on disk
+
+	imgCache   map[string]*cachedImg
+	pnaCache   map[string]*pnaAsset
+	audioPaths map[string]string
+}
+
+func newAssetStore(dir, cacheDir string) (*assetStore, error) {
+	st := &assetStore{
+		dir:        dir,
+		cacheDir:   cacheDir,
+		scripts:    make(map[string]arcEntry),
+		graphics:   make(map[string]arcEntry),
+		audio:      make(map[string]arcEntry),
+		videos:     make(map[string]string),
+		imgCache:   make(map[string]*cachedImg),
+		pnaCache:   make(map[string]*pnaAsset),
+		audioPaths: make(map[string]string),
+	}
+	if err := st.scanDir(dir); err != nil {
+		return nil, err
+	}
+	if len(st.scripts) == 0 {
+		return nil, fmt.Errorf("advhd: no .ws2 scripts found in %s", dir)
+	}
+	return st, nil
+}
+
+// arcPriority determines mount order (lower mounts first, higher overrides).
+// Base arcs (0) < Patch P*.arc (10) < advhd.arc Chinese patch (100).
+func arcPriority(name string) int {
+	low := strings.ToLower(name)
+	if low == "advhd.arc" {
+		return 100
+	}
+	if strings.HasPrefix(low, "p") && (strings.HasPrefix(low, "prio") ||
+		strings.HasPrefix(low, "pchip") ||
+		strings.HasPrefix(low, "psys") ||
+		strings.HasPrefix(low, "pvoice") ||
+		strings.HasPrefix(low, "pse")) {
+		return 10
+	}
+	return 0
+}
+
+func (st *assetStore) scanDir(dir string) error {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return err
+	}
+	type arcFile struct {
+		name string
+		path string
+		prio int
+	}
+	var arcs []arcFile
+	for _, e := range entries {
+		if e.IsDir() {
+			continue
+		}
+		name := e.Name()
+		low := strings.ToLower(name)
+		full := filepath.Join(dir, name)
+		switch {
+		case strings.HasSuffix(low, ".arc"):
+			arcs = append(arcs, arcFile{name: name, path: full, prio: arcPriority(name)})
+		case strings.HasSuffix(low, ".mp4"):
+			stem := strings.TrimSuffix(low, ".mp4")
+			st.videos[stem] = full
+		case strings.HasSuffix(low, ".dat"):
+			stem := strings.TrimSuffix(low, ".dat")
+			// Prefer transcoded .mp4 over raw WMV3 .dat if both exist.
+			if _, exists := st.videos[stem]; !exists {
+				st.videos[stem] = full
+			}
+		}
+	}
+	sort.Slice(arcs, func(i, j int) bool {
+		if arcs[i].prio != arcs[j].prio {
+			return arcs[i].prio < arcs[j].prio
+		}
+		return strings.ToLower(arcs[i].name) < strings.ToLower(arcs[j].name)
+	})
+
+	for _, af := range arcs {
+		if err := st.indexArc(af.path); err != nil {
+			// Skip non-standard or empty arcs gracefully.
+			continue
+		}
+	}
+	return nil
+}
+
+func (st *assetStore) indexArc(path string) error {
+	f, err := os.Open(path)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+
+	var hdr [8]byte
+	if _, err := io.ReadFull(f, hdr[:]); err != nil {
+		return err
+	}
+	count := binary.LittleEndian.Uint32(hdr[0:4])
+	indexSize := binary.LittleEndian.Uint32(hdr[4:8])
+	if count == 0 || count > 200000 || indexSize == 0 || indexSize > 64*1024*1024 {
+		return fmt.Errorf("invalid arc header in %s", path)
+	}
+	idx := make([]byte, indexSize)
+	if _, err := io.ReadFull(f, idx); err != nil {
+		return err
+	}
+	dataBase := int64(8) + int64(indexSize)
+	pos := 0
+	for i := uint32(0); i < count; i++ {
+		if pos+8 > len(idx) {
+			break
+		}
+		sz := binary.LittleEndian.Uint32(idx[pos : pos+4])
+		off := binary.LittleEndian.Uint32(idx[pos+4 : pos+8])
+		pos += 8
+		end := pos
+		for end+1 < len(idx) && (idx[end] != 0 || idx[end+1] != 0) {
+			end += 2
+		}
+		if end+1 >= len(idx) {
+			break
+		}
+		name := decodeUTF16LEBytes(idx[pos:end])
+		pos = end + 2
+		if name == "" {
+			continue
+		}
+		ent := arcEntry{
+			arcPath: path,
+			name:    name,
+			offset:  dataBase + int64(off),
+			size:    sz,
+		}
+		low := strings.ToLower(name)
+		ext := filepath.Ext(low)
+		switch ext {
+		case ".ws2":
+			st.scripts[low] = ent
+			st.scripts[strings.TrimSuffix(low, ".ws2")] = ent
+		case ".png", ".pna", ".mos", ".bmp", ".jpg":
+			st.graphics[low] = ent
+		case ".ogg", ".wav", ".mp3":
+			st.audio[low] = ent
+			st.audio[strings.TrimSuffix(low, ext)] = ent
+		}
+	}
+	return nil
+}
+
+func decodeUTF16LEBytes(b []byte) string {
+	if len(b) < 2 {
+		return ""
+	}
+	u16 := make([]uint16, len(b)/2)
+	for i := range u16 {
+		u16[i] = binary.LittleEndian.Uint16(b[i*2 : i*2+2])
+	}
+	return string(utf16.Decode(u16))
+}
+
+func normalizeAssetKey(name string) string {
+	name = strings.TrimSpace(name)
+	name = strings.ReplaceAll(name, "\\", "/")
+	if idx := strings.LastIndexByte(name, '/'); idx >= 0 {
+		name = name[idx+1:]
+	}
+	return strings.ToLower(name)
+}
+
+func readArcEntry(ent arcEntry) ([]byte, error) {
+	f, err := os.Open(ent.arcPath)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	buf := make([]byte, ent.size)
+	if _, err := f.ReadAt(buf, ent.offset); err != nil {
+		return nil, err
+	}
+	return buf, nil
+}
+
+func (st *assetStore) hasScript(name string) bool {
+	key := normalizeAssetKey(name)
+	if _, ok := st.scripts[key]; ok {
+		return true
+	}
+	_, ok := st.scripts[strings.TrimSuffix(key, ".ws2")]
+	return ok
+}
+
+func (st *assetStore) readScript(name string) ([]byte, error) {
+	key := normalizeAssetKey(name)
+	ent, ok := st.scripts[key]
+	if !ok {
+		ent, ok = st.scripts[strings.TrimSuffix(key, ".ws2")]
+	}
+	if !ok {
+		return nil, fmt.Errorf("advhd: script not found: %s", name)
+	}
+	return readArcEntry(ent)
+}
+
+func (st *assetStore) readGraphic(name string) ([]byte, error) {
+	key := normalizeAssetKey(name)
+	ent, ok := st.graphics[key]
+	if !ok {
+		// Try appending .png or .pna if omitted.
+		if e2, ok2 := st.graphics[key+".png"]; ok2 {
+			ent, ok = e2, true
+		} else if e3, ok3 := st.graphics[key+".pna"]; ok3 {
+			ent, ok = e3, true
+		}
+	}
+	if !ok {
+		return nil, fmt.Errorf("advhd: graphic not found: %s", name)
+	}
+	return readArcEntry(ent)
+}
+
+func (st *assetStore) resolveVideo(name string) string {
+	key := normalizeAssetKey(name)
+	stem := strings.TrimSuffix(key, filepath.Ext(key))
+	if p, ok := st.videos[stem]; ok {
+		return p
+	}
+	return ""
+}
+
+func (st *assetStore) materializeAudio(name string) (string, error) {
+	key := normalizeAssetKey(name)
+	if p, ok := st.audioPaths[key]; ok {
+		if _, err := os.Stat(p); err == nil {
+			return p, nil
+		}
+	}
+	ent, ok := st.audio[key]
+	if !ok {
+		stem := strings.TrimSuffix(key, filepath.Ext(key))
+		ent, ok = st.audio[stem]
+	}
+	if !ok {
+		return "", fmt.Errorf("advhd: audio not found: %s", name)
+	}
+	if err := os.MkdirAll(st.cacheDir, 0o755); err != nil {
+		return "", err
+	}
+	safeName := strings.ReplaceAll(strings.ToLower(ent.name), "/", "_")
+	dst := filepath.Join(st.cacheDir, safeName)
+	if info, err := os.Stat(dst); err == nil && info.Size() == int64(ent.size) {
+		st.audioPaths[key] = dst
+		return dst, nil
+	}
+	raw, err := readArcEntry(ent)
+	if err != nil {
+		return "", err
+	}
+	tmp := dst + ".tmp"
+	if err := os.WriteFile(tmp, raw, 0o644); err != nil {
+		return "", err
+	}
+	if err := os.Rename(tmp, dst); err != nil {
+		_ = os.WriteFile(dst, raw, 0o644)
+		_ = os.Remove(tmp)
+	}
+	st.audioPaths[key] = dst
+	return dst, nil
+}
+
+func (st *assetStore) loadPNG(name string) (*cachedImg, error) {
+	key := normalizeAssetKey(name)
+	if ci, ok := st.imgCache[key]; ok {
+		return ci, nil
+	}
+	raw, err := st.readGraphic(name)
+	if err != nil {
+		return nil, err
+	}
+	img, err := decodePNGToRGBA(raw)
+	if err != nil {
+		return nil, err
+	}
+	ci := &cachedImg{img: img, opaque: isImageOpaque(img)}
+	if len(st.imgCache) > 96 {
+		clear(st.imgCache)
+	}
+	st.imgCache[key] = ci
+	return ci, nil
+}
+
+func (st *assetStore) loadPNA(name string) (*pnaAsset, error) {
+	key := normalizeAssetKey(name)
+	if pa, ok := st.pnaCache[key]; ok {
+		return pa, nil
+	}
+	raw, err := st.readGraphic(name)
+	if err != nil {
+		return nil, err
+	}
+	pa, err := parsePNA(raw)
+	if err != nil {
+		return nil, err
+	}
+	if len(st.pnaCache) > 40 {
+		clear(st.pnaCache)
+	}
+	st.pnaCache[key] = pa
+	return pa, nil
+}
+
+func parsePNA(raw []byte) (*pnaAsset, error) {
+	if len(raw) < 20 || string(raw[0:4]) != "PNAP" {
+		return nil, fmt.Errorf("advhd: invalid PNA magic")
+	}
+	w := int(int32(binary.LittleEndian.Uint32(raw[8:12])))
+	h := int(int32(binary.LittleEndian.Uint32(raw[12:16])))
+	count := int(int32(binary.LittleEndian.Uint32(raw[16:20])))
+	if count < 0 || 20+count*40 > len(raw) {
+		return nil, fmt.Errorf("advhd: truncated PNA header (count=%d)", count)
+	}
+	layers := make([]pnaLayerMeta, count)
+	dataPos := 20 + count*40
+	for i := 0; i < count; i++ {
+		off := 20 + i*40
+		kind := int32(binary.LittleEndian.Uint32(raw[off : off+4]))
+		lid := int32(binary.LittleEndian.Uint32(raw[off+4 : off+8]))
+		lx := int32(binary.LittleEndian.Uint32(raw[off+8 : off+12]))
+		ly := int32(binary.LittleEndian.Uint32(raw[off+12 : off+16]))
+		lw := int32(binary.LittleEndian.Uint32(raw[off+16 : off+20]))
+		lh := int32(binary.LittleEndian.Uint32(raw[off+20 : off+24]))
+		opBits := binary.LittleEndian.Uint64(raw[off+28 : off+36])
+		opacity := math.Float64frombits(opBits)
+		if math.IsNaN(opacity) || opacity < 0 {
+			opacity = 0
+		} else if opacity > 1 {
+			opacity = 1
+		}
+		dlen := int(binary.LittleEndian.Uint32(raw[off+36 : off+40]))
+		dOff := dataPos
+		if dlen > 0 {
+			if dataPos+dlen > len(raw) {
+				dlen = 0
+			} else {
+				dataPos += dlen
+			}
+		}
+		layers[i] = pnaLayerMeta{
+			Index:   i,
+			Kind:    kind,
+			LayerID: lid,
+			X:       lx,
+			Y:       ly,
+			W:       lw,
+			H:       lh,
+			Opacity: opacity,
+			DataOff: dOff,
+			DataLen: dlen,
+		}
+	}
+	return &pnaAsset{
+		Width:  w,
+		Height: h,
+		Layers: layers,
+		Raw:    raw,
+		Cache:  make(map[int]*cachedImg),
+	}, nil
+}
+
+func (pa *pnaAsset) decodeLayer(index int) (*cachedImg, pnaLayerMeta, bool) {
+	if index < 0 || index >= len(pa.Layers) {
+		return nil, pnaLayerMeta{}, false
+	}
+	meta := pa.Layers[index]
+	if meta.DataLen <= 0 || meta.DataOff+meta.DataLen > len(pa.Raw) {
+		return nil, meta, false
+	}
+	if ci, ok := pa.Cache[index]; ok {
+		return ci, meta, true
+	}
+	img, err := decodePNGToRGBA(pa.Raw[meta.DataOff : meta.DataOff+meta.DataLen])
+	if err != nil {
+		return nil, meta, false
+	}
+	ci := &cachedImg{img: img, opaque: isImageOpaque(img)}
+	pa.Cache[index] = ci
+	return ci, meta, true
+}
+
+func decodePNGToRGBA(raw []byte) (*image.RGBA, error) {
+	decoded, err := png.Decode(bytes.NewReader(raw))
+	if err != nil {
+		return nil, err
+	}
+	if rgba, ok := decoded.(*image.RGBA); ok {
+		return rgba, nil
+	}
+	b := decoded.Bounds()
+	rgba := image.NewRGBA(image.Rect(0, 0, b.Dx(), b.Dy()))
+	draw.Draw(rgba, rgba.Bounds(), decoded, b.Min, draw.Src)
+	return rgba, nil
+}
+
+func isImageOpaque(img *image.RGBA) bool {
+	pix := img.Pix
+	for i := 3; i < len(pix); i += 4 {
+		if pix[i] != 0xFF {
+			return false
+		}
+	}
+	return true
+}
+
+// isGreenMask checks if a UI PNA layer is a pure #00FF00 collision mask layer.
+func isGreenMask(img *image.RGBA) bool {
+	pix := img.Pix
+	if len(pix) < 4 {
+		return false
+	}
+	checked := 0
+	green := 0
+	step := len(pix) / 4 / 64
+	if step < 1 {
+		step = 1
+	}
+	for i := 0; i+3 < len(pix); i += step * 4 {
+		if pix[i+3] > 200 {
+			checked++
+			if pix[i] < 10 && pix[i+1] > 245 && pix[i+2] < 10 {
+				green++
+			}
+		}
+	}
+	return checked > 0 && green*100/checked >= 90
+}
+
+func decodeAdvString(b []byte) string {
+	if len(b) == 0 {
+		return ""
+	}
+	if utf8.Valid(b) {
+		return string(b)
+	}
+	return textcodec.DecodeCP932(b)
+}

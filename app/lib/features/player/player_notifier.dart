@@ -74,6 +74,8 @@ class PlayerState {
   /// 影片音轨增益（0..1），来自引擎的 audioVolume（KAG 的 `@movie volume=`）。
   /// 默认 1.0：原引擎的播放器初值就是满音量，缺字段不能读成静音。
   final double movieAudioGain;
+  /// 循环背景动态 CG 视频路径（如 AdvHD MovieLayer）；非空时铺在透明帧位图之下静音循环。
+  final String bgMoviePath;
   /// 引擎请求宿主执行的界面动作（settings / exit）；serial 用来判重。
   final String hostRequest;
   final int hostRequestSerial;  final bool auto;
@@ -113,6 +115,7 @@ class PlayerState {
     this.moviePath = '',
     this.movieSerial = 0,
     this.movieAudioGain = 1.0,
+    this.bgMoviePath = '',
     this.hostRequest = '',
     this.hostRequestSerial = 0,
     this.auto = false,
@@ -148,6 +151,7 @@ class PlayerState {
     String? moviePath,
     int? movieSerial,
     double? movieAudioGain,
+    String? bgMoviePath,
     String? hostRequest,
     int? hostRequestSerial,
     bool? auto,
@@ -185,6 +189,7 @@ class PlayerState {
       moviePath: moviePath ?? this.moviePath,
       movieSerial: movieSerial ?? this.movieSerial,
       movieAudioGain: movieAudioGain ?? this.movieAudioGain,
+      bgMoviePath: bgMoviePath ?? this.bgMoviePath,
       hostRequest: hostRequest ?? this.hostRequest,
       hostRequestSerial: hostRequestSerial ?? this.hostRequestSerial,
       auto: auto ?? this.auto,
@@ -1307,6 +1312,7 @@ class PlayerNotifier extends Notifier<PlayerState> {
       moviePath: moviePath,
       movieSerial: movieSerial,
       movieAudioGain: movieAudioGain,
+      bgMoviePath: st.bgMovie,
       hostRequest: st.hostRequest,
       hostRequestSerial: st.hostRequestSerial,
       speaker: text.speaker,
