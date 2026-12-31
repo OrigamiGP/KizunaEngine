@@ -515,6 +515,12 @@ def patch_lua_engine(root: pathlib.Path) -> None:
     nsrc = np.read_text(encoding="utf-8")
     nsrc = replace_once(
         nsrc,
+        '#include "script/lua_engine.h"\n',
+        '#include "script/lua_engine.h"\n#include "script/asb_parser.h"\n',
+        "lua_tags_nav.cpp include asb_parser.h",
+    )
+    nsrc = replace_once(
+        nsrc,
         "bool LuaEngine::TagNoOp(const std::string &tag, TagAttrs &m) {\n",
         "bool LuaEngine::TagMacroAdd(const std::string &tag, TagAttrs &m) {\n"
         "    (void)tag;\n"
