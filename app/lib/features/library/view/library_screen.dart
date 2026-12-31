@@ -169,11 +169,13 @@ class _LibraryScreenState extends ConsumerState<LibraryScreen> {
     if (entry.brandId == 'tyrano' ||
         entry.brandId == 'artemis' ||
         entry.brandId == 'vinos' ||
+        entry.brandId == 'nscripter' ||
         entry.brandId == 'krkr') {
       final method = switch (entry.brandId) {
         'tyrano' => 'launchTyrano',
         'artemis' => 'launchArtemis',
         'vinos' => 'launchVinos',
+        'nscripter' => 'launchNscripter',
         _ => 'launchKrkr',
       };
       try {

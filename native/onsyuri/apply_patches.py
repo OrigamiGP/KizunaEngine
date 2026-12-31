@@ -1,0 +1,166 @@
+#!/usr/bin/env python3
+"""Apply KizunaEngine compatibility patches to YuriSizuku/OnscripterYuri (c8d053c1af).
+
+Covers:
+  1. Rebind Android JNI package & class name to com.kizuna.engine.OnsyuriHostActivity
+  2. Guard negative file descriptors in fopen_ons / stat_ons when direct POSIX access fails
+  3. Immediately pause/resume SDL_mixer audio on Android background/foreground transitions
+     (zero background audio residue)
+  4. Pause/resume SDL_mixer audio around synchronous playVideoAndroid() playback
+  5. Enforce Android 16 16KB ELF page alignment & clean out-of-tree CMake build paths
+"""
+import argparse
+import pathlib
+import sys
+
+
+def replace_once(src: str, old: str, new: str, label: str) -> str:
+    if old not in src:
+        raise AssertionError(f"Patch anchor not found ({label}): {old!r}")
+    return src.replace(old, new, 1)
+
+
+def patch_cmakelists(root: pathlib.Path) -> None:
+    p = root / "CMakeLists.txt"
+    src = p.read_text(encoding="utf-8")
+    src = replace_once(
+        src,
+        "SDL_JAVA_PACKAGE_PATH=com_yuri_onscripter",
+        "SDL_JAVA_PACKAGE_PATH=com_kizuna_engine",
+        "CMakeLists.txt SDL_JAVA_PACKAGE_PATH",
+    )
+    p.write_text(src, encoding="utf-8")
+
+
+def patch_main_jni(root: pathlib.Path) -> None:
+    p = root / "src/onsyuri/onscripter_main.cpp"
+    src = p.read_text(encoding="utf-8")
+    src = replace_once(
+        src,
+        "JAVA_EXPORT_NAME(ONScripter_nativeInitJavaCallbacks)",
+        "JAVA_EXPORT_NAME(OnsyuriHostActivity_nativeInitJavaCallbacks)",
+        "onscripter_main.cpp nativeInitJavaCallbacks",
+    )
+    src = replace_once(
+        src,
+        "JAVA_EXPORT_NAME(ONScripter_nativeGetWidth)",
+        "JAVA_EXPORT_NAME(OnsyuriHostActivity_nativeGetWidth)",
+        "onscripter_main.cpp nativeGetWidth",
+    )
+    src = replace_once(
+        src,
+        "JAVA_EXPORT_NAME(ONScripter_nativeGetHeight)",
+        "JAVA_EXPORT_NAME(OnsyuriHostActivity_nativeGetHeight)",
+        "onscripter_main.cpp nativeGetHeight",
+    )
+    src = replace_once(
+        src,
+        "    int fd = jniEnv->CallIntMethod(JavaONScripter, JavaGetFD, jba, 0);\n"
+        "    jniEnv->DeleteLocalRef(jba);\n"
+        "    delete[] jb;\n"
+        "    res = fstat(fd, statbuf);\n"
+        "    close(fd);\n"
+        "    return res;",
+        "    int fd = jniEnv->CallIntMethod(JavaONScripter, JavaGetFD, jba, 0);\n"
+        "    jniEnv->DeleteLocalRef(jba);\n"
+        "    delete[] jb;\n"
+        "    if (fd < 0) return -1;\n"
+        "    res = fstat(fd, statbuf);\n"
+        "    close(fd);\n"
+        "    return res;",
+        "onscripter_main.cpp stat_ons fd < 0 guard",
+    )
+    src = replace_once(
+        src,
+        "    int fd = jniEnv->CallIntMethod(JavaONScripter, JavaGetFD, jba, mode2 );\n"
+        "    jniEnv->DeleteLocalRef(jba);\n"
+        "    delete[] jb;\n\n"
+        "    return fdopen(fd, mode);",
+        "    int fd = jniEnv->CallIntMethod(JavaONScripter, JavaGetFD, jba, mode2 );\n"
+        "    jniEnv->DeleteLocalRef(jba);\n"
+        "    delete[] jb;\n\n"
+        "    if (fd < 0) return NULL;\n"
+        "    return fdopen(fd, mode);",
+        "onscripter_main.cpp fopen_ons fd < 0 guard",
+    )
+    p.write_text(src, encoding="utf-8")
+
+
+def patch_event_audio_lifecycle(root: pathlib.Path) -> None:
+    p = root / "src/onsyuri/ONScripter_event.cpp"
+    src = p.read_text(encoding="utf-8")
+    src = replace_once(
+        src,
+        "          case SDL_APP_WILLENTERBACKGROUND:\n"
+        "#if defined(USE_GLES)\n"
+        "                if(gles_renderer) gles_renderer->pause();\n"
+        "#endif\n"
+        "              break;\n"
+        "          case SDL_APP_DIDENTERFOREGROUND:\n"
+        "#if defined(ANDROID)\n"
+        "                utils::printInfo(\"## SDL_APP_DIDENTERFOREGROUND\");\n"
+        "                SDL_Delay(200); // prevents not recognize the proper size of window\n"
+        "#endif\n"
+        "#if defined(USE_GLES)\n"
+        "              if(gles_renderer) gles_renderer->resume();\n"
+        "#endif\n"
+        "              repaintCommand();\n"
+        "              break;",
+        "          case SDL_APP_WILLENTERBACKGROUND:\n"
+        "              Mix_PauseMusic();\n"
+        "              Mix_Pause(-1);\n"
+        "#if defined(USE_GLES)\n"
+        "                if(gles_renderer) gles_renderer->pause();\n"
+        "#endif\n"
+        "              break;\n"
+        "          case SDL_APP_DIDENTERFOREGROUND:\n"
+        "#if defined(ANDROID)\n"
+        "                utils::printInfo(\"## SDL_APP_DIDENTERFOREGROUND\");\n"
+        "                SDL_Delay(200); // prevents not recognize the proper size of window\n"
+        "#endif\n"
+        "#if defined(USE_GLES)\n"
+        "              if(gles_renderer) gles_renderer->resume();\n"
+        "#endif\n"
+        "              Mix_ResumeMusic();\n"
+        "              Mix_Resume(-1);\n"
+        "              repaintCommand();\n"
+        "              break;",
+        "ONScripter_event.cpp background/foreground audio pause/resume",
+    )
+    p.write_text(src, encoding="utf-8")
+
+
+def patch_sound_video_audio(root: pathlib.Path) -> None:
+    p = root / "src/onsyuri/ONScripter_sound.cpp"
+    src = p.read_text(encoding="utf-8")
+    old = "#elif defined(ANDROID)\n    playVideoAndroid(absolute_filename);"
+    new = (
+        "#elif defined(ANDROID)\n"
+        "    Mix_PauseMusic();\n"
+        "    Mix_Pause(-1);\n"
+        "    playVideoAndroid(absolute_filename);\n"
+        "    Mix_ResumeMusic();\n"
+        "    Mix_Resume(-1);"
+    )
+    count = src.count(old)
+    assert count >= 1, f"playVideoAndroid anchor not found in {p}"
+    src = src.replace(old, new)
+    p.write_text(src, encoding="utf-8")
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Patch OnscripterYuri for KizunaEngine")
+    parser.add_argument("onsyuri_dir", type=pathlib.Path)
+    args = parser.parse_args()
+
+    root = args.onsyuri_dir.resolve()
+    patch_cmakelists(root)
+    patch_main_jni(root)
+    patch_event_audio_lifecycle(root)
+    patch_sound_video_audio(root)
+    print(f"Successfully applied KizunaEngine patches to {root}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

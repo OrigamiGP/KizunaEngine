@@ -170,3 +170,43 @@ func TestScanAdvHDDiscovered(t *testing.T) {
 		t.Fatal("expected cover.png to be detected for AdvHD")
 	}
 }
+
+func TestScanNscripterDiscovered(t *testing.T) {
+	root := t.TempDir()
+	gameDir := filepath.Join(root, "sgedo")
+	if err := os.MkdirAll(gameDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	_ = os.WriteFile(filepath.Join(gameDir, "0.txt"), []byte(";mode800\n*define\ngame\n*start\nend\n"), 0o644)
+	_ = os.WriteFile(filepath.Join(gameDir, "arc.nsa"), []byte{0, 0, 0, 0}, 0o644)
+	_ = os.WriteFile(filepath.Join(gameDir, "cover.png"), []byte("png"), 0o644)
+
+	entries := Scan(root)
+	if len(entries) != 1 {
+		t.Fatalf("expected 1 entry, got %d", len(entries))
+	}
+	if entries[0].BrandID != "nscripter" {
+		t.Fatalf("BrandID = %q, want nscripter", entries[0].BrandID)
+	}
+	if entries[0].CoverPath == "" {
+		t.Fatal("expected cover.png to be detected for NScripter")
+	}
+}
+
+func TestScanNscripterDatDiscovered(t *testing.T) {
+	root := t.TempDir()
+	gameDir := filepath.Join(root, "ons_dat")
+	if err := os.MkdirAll(gameDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	_ = os.WriteFile(filepath.Join(gameDir, "nscript.dat"), []byte{0x84, 0x84}, 0o644)
+	_ = os.WriteFile(filepath.Join(gameDir, "arc.nsa"), []byte{0, 0, 0, 0}, 0o644)
+
+	entries := Scan(root)
+	if len(entries) != 1 {
+		t.Fatalf("expected 1 entry, got %d", len(entries))
+	}
+	if entries[0].BrandID != "nscripter" {
+		t.Fatalf("BrandID = %q, want nscripter", entries[0].BrandID)
+	}
+}

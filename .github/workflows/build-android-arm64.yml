@@ -140,6 +140,81 @@ jobs:
           done
           echo "All 19 C ABI + JNI symbols verified!"
 
+      - name: Cache OnscripterYuri thirdparty ports
+        uses: actions/cache@v4
+        with:
+          path: /tmp/onsyuri-ports
+          key: onsyuri-ports-sdl2-2.26.3-v1
+
+      - name: L3.5 Build Android ARM64 OnscripterYuri (NDK 27) & verify 16KB ELF + JNI
+        run: |
+          set -e
+          NDK="$ANDROID_HOME/ndk/27.3.13750724"
+          mkdir -p /tmp/onsyuri-ports
+          fetch_port() {
+            local base="$1" name="$2"
+            if [ ! -d "/tmp/onsyuri-ports/$name" ]; then
+              curl -fL --retry 3 --retry-delay 2 "$base/$name.tar.gz" -o "/tmp/onsyuri-ports/$name.tar.gz"
+              tar -xzf "/tmp/onsyuri-ports/$name.tar.gz" -C /tmp/onsyuri-ports
+              rm -f "/tmp/onsyuri-ports/$name.tar.gz"
+              if [ -f "/tmp/onsyuri-ports/$name/external/download.sh" ]; then
+                (cd "/tmp/onsyuri-ports/$name" && chmod +x external/download.sh && bash external/download.sh)
+              fi
+            fi
+          }
+          fetch_port "https://sourceware.org/pub/bzip2" "bzip2-1.0.8"
+          fetch_port "https://www.lua.org/ftp" "lua-5.4.4"
+          fetch_port "https://github.com/libsdl-org/SDL/releases/download/release-2.26.3" "SDL2-2.26.3"
+          fetch_port "https://github.com/libsdl-org/SDL_image/releases/download/release-2.6.3" "SDL2_image-2.6.3"
+          fetch_port "https://github.com/libsdl-org/SDL_ttf/releases/download/release-2.20.2" "SDL2_ttf-2.20.2"
+          fetch_port "https://github.com/libsdl-org/SDL_mixer/releases/download/release-2.6.3" "SDL2_mixer-2.6.3"
+          rm -rf /tmp/onsyuri-src /tmp/onsyuri-android-arm64
+          git clone https://github.com/YuriSizuku/OnscripterYuri.git /tmp/onsyuri-src
+          git -C /tmp/onsyuri-src checkout c8d053c1af1e80900974ee184d645b1bdf03bc74
+          mkdir -p /tmp/onsyuri-src/thirdparty
+          ln -sfn /tmp/onsyuri-ports /tmp/onsyuri-src/thirdparty/port
+          python3 native/onsyuri/apply_patches.py /tmp/onsyuri-src
+          cmake -S /tmp/onsyuri-src/src/onsyuri_android/app/cpp -B /tmp/onsyuri-android-arm64 \
+            -DCMAKE_TOOLCHAIN_FILE="$NDK/build/cmake/android.toolchain.cmake" \
+            -DANDROID_ABI=arm64-v8a \
+            -DANDROID_PLATFORM=android-23 \
+            -DANDROID_STL=c++_static \
+            -DANDROID_ARM_NEON=TRUE \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_SHARED_LINKER_FLAGS="-Wl,-z,max-page-size=16384" \
+            -Wno-dev
+          cmake --build /tmp/onsyuri-android-arm64 -j"$(nproc)"
+          READELF="$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-readelf"
+          NM="$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-nm"
+          mkdir -p /tmp/onsyuri-out
+          for lib in libSDL2.so libSDL2_image.so libSDL2_ttf.so libSDL2_mixer.so libjpeg.so liblua.so libbz2.so libonsyuri.so; do
+            FOUND="$(find /tmp/onsyuri-android-arm64 /tmp/onsyuri-src/build_android -name "$lib" -type f | head -n 1)"
+            test -n "$FOUND" || { echo "MISSING $lib" >&2; exit 1; }
+            cp "$FOUND" "/tmp/onsyuri-out/$lib"
+            if "$READELF" -d "/tmp/onsyuri-out/$lib" | grep -q "libc++_shared.so"; then
+              echo "ERROR: $lib links libc++_shared.so" >&2
+              exit 1
+            fi
+            python3 - "$READELF" "/tmp/onsyuri-out/$lib" <<'PYEOF'
+          import subprocess, sys
+          out = subprocess.check_output([sys.argv[1], "-l", sys.argv[2]], text=True)
+          loads = [line for line in out.splitlines() if line.strip().startswith("LOAD")]
+          assert loads, f"No LOAD segments in {sys.argv[2]}"
+          for line in loads:
+              align = line.split()[-1]
+              assert int(align, 16) >= 0x4000, f"LOAD alignment < 16KB in {sys.argv[2]}: {line}"
+          print(f"Verified {sys.argv[2]}: {len(loads)} LOAD segments >= 16KB")
+          PYEOF
+          done
+          SYMS="$("$NM" -D --defined-only /tmp/onsyuri-out/libonsyuri.so)"
+          for sym in \
+            Java_com_kizuna_engine_OnsyuriHostActivity_nativeInitJavaCallbacks \
+            SDL_main; do
+            echo "$SYMS" | grep -qw "$sym" || { echo "MISSING SYMBOL in libonsyuri.so: $sym" >&2; exit 1; }
+          done
+          ls -lh /tmp/onsyuri-out/
+          echo "All 8 OnscripterYuri ARM64 .so libs & JNI symbols verified!"
+
   build-android-arm64:
     needs: go-and-native-tests
     if: github.event_name == 'workflow_dispatch' || !contains(github.event.head_commit.message, '[tests-only]')
@@ -246,6 +321,60 @@ jobs:
           cp /tmp/artemis-build/libartemis.so app/android/app/src/main/jniLibs/arm64-v8a/libartemis.so
           "$ANDROID_NDK_ROOT/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-readelf" -d app/android/app/src/main/jniLibs/arm64-v8a/libartemis.so | grep NEEDED
           ls -lh app/android/app/src/main/jniLibs/arm64-v8a/libartemis.so
+
+      - name: Cache OnscripterYuri thirdparty ports (APK)
+        uses: actions/cache@v4
+        with:
+          path: /tmp/onsyuri-ports
+          key: onsyuri-ports-sdl2-2.26.3-v1
+
+      - name: Build OnscripterYuri native runtime (android-arm64 + SDL2 Java)
+        run: |
+          set -e
+          mkdir -p /tmp/onsyuri-ports
+          fetch_port() {
+            local base="$1" name="$2"
+            if [ ! -d "/tmp/onsyuri-ports/$name" ]; then
+              curl -fL --retry 3 --retry-delay 2 "$base/$name.tar.gz" -o "/tmp/onsyuri-ports/$name.tar.gz"
+              tar -xzf "/tmp/onsyuri-ports/$name.tar.gz" -C /tmp/onsyuri-ports
+              rm -f "/tmp/onsyuri-ports/$name.tar.gz"
+              if [ -f "/tmp/onsyuri-ports/$name/external/download.sh" ]; then
+                (cd "/tmp/onsyuri-ports/$name" && chmod +x external/download.sh && bash external/download.sh)
+              fi
+            fi
+          }
+          fetch_port "https://sourceware.org/pub/bzip2" "bzip2-1.0.8"
+          fetch_port "https://www.lua.org/ftp" "lua-5.4.4"
+          fetch_port "https://github.com/libsdl-org/SDL/releases/download/release-2.26.3" "SDL2-2.26.3"
+          fetch_port "https://github.com/libsdl-org/SDL_image/releases/download/release-2.6.3" "SDL2_image-2.6.3"
+          fetch_port "https://github.com/libsdl-org/SDL_ttf/releases/download/release-2.20.2" "SDL2_ttf-2.20.2"
+          fetch_port "https://github.com/libsdl-org/SDL_mixer/releases/download/release-2.6.3" "SDL2_mixer-2.6.3"
+          rm -rf /tmp/onsyuri-src /tmp/onsyuri-apk-build
+          git clone https://github.com/YuriSizuku/OnscripterYuri.git /tmp/onsyuri-src
+          git -C /tmp/onsyuri-src checkout c8d053c1af1e80900974ee184d645b1bdf03bc74
+          mkdir -p /tmp/onsyuri-src/thirdparty
+          ln -sfn /tmp/onsyuri-ports /tmp/onsyuri-src/thirdparty/port
+          python3 native/onsyuri/apply_patches.py /tmp/onsyuri-src
+          cmake -S /tmp/onsyuri-src/src/onsyuri_android/app/cpp -B /tmp/onsyuri-apk-build \
+            -DCMAKE_TOOLCHAIN_FILE="$ANDROID_NDK_ROOT/build/cmake/android.toolchain.cmake" \
+            -DANDROID_ABI=arm64-v8a \
+            -DANDROID_PLATFORM=android-23 \
+            -DANDROID_STL=c++_static \
+            -DANDROID_ARM_NEON=TRUE \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_SHARED_LINKER_FLAGS="-Wl,-z,max-page-size=16384" \
+            -Wno-dev
+          cmake --build /tmp/onsyuri-apk-build -j"$(nproc)"
+          mkdir -p app/android/app/src/main/jniLibs/arm64-v8a
+          for lib in libSDL2.so libSDL2_image.so libSDL2_ttf.so libSDL2_mixer.so libjpeg.so liblua.so libbz2.so libonsyuri.so; do
+            FOUND="$(find /tmp/onsyuri-apk-build /tmp/onsyuri-src/build_android -name "$lib" -type f | head -n 1)"
+            test -n "$FOUND" || { echo "MISSING $lib" >&2; exit 1; }
+            cp "$FOUND" "app/android/app/src/main/jniLibs/arm64-v8a/$lib"
+          done
+          mkdir -p app/android/app/src/main/java/org/libsdl/app
+          cp /tmp/onsyuri-ports/SDL2-2.26.3/android-project/app/src/main/java/org/libsdl/app/*.java \
+            app/android/app/src/main/java/org/libsdl/app/
+          ls -lh app/android/app/src/main/jniLibs/arm64-v8a/lib* app/android/app/src/main/java/org/libsdl/app/
 
       - name: Build Go native libraries (android-arm64)
         run: |

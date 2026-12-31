@@ -210,6 +210,30 @@ func isVinosRoot(directory string) bool {
 		core.FileExists(filepath.Join(directory, "js", "vinos-viewer.min.js"))
 }
 
+func isNscripterRoot(directory string) bool {
+	if hasFile(directory, "nscript.dat") ||
+		hasFile(directory, "nscript.___") ||
+		hasFile(directory, "nscr_sec.dat") ||
+		hasFile(directory, "onscript.nt2") ||
+		hasFile(directory, "onscript.nt3") {
+		return true
+	}
+	if (hasFile(directory, "0.txt") || hasFile(directory, "00.txt")) &&
+		(hasFile(directory, "arc.nsa") || hasFile(directory, "arc1.nsa") || hasFile(directory, "arc.sar") || hasFile(directory, "00.ns2")) {
+		return true
+	}
+	return false
+}
+
+func nscripterScriptPath(directory string) string {
+	for _, candidate := range []string{"0.txt", "00.txt", "nscript.dat", "nscript.___", "nscr_sec.dat", "onscript.nt2", "onscript.nt3"} {
+		if hasFile(directory, candidate) {
+			return filepath.Join(directory, candidate)
+		}
+	}
+	return filepath.Join(directory, "0.txt")
+}
+
 func isTyranoDirectory(directory string) bool {
 	return isTyranoRoot(directory) || isTyranoRoot(filepath.Dir(directory))
 }
@@ -221,7 +245,7 @@ func isVinosDirectory(directory string) bool {
 }
 
 func isKrkrDirectory(directory string) bool {
-	if isTyranoDirectory(directory) || isVinosDirectory(directory) {
+	if isTyranoDirectory(directory) || isVinosDirectory(directory) || isNscripterRoot(directory) {
 		return false
 	}
 	if hasXP3(directory) {
