@@ -694,15 +694,15 @@ func TestClassic1024ShirabeProfile(t *testing.T) {
 	if buf[0] != 0xF8 || buf[1] != 0xC8 || buf[2] != 0xA8 || buf[3] != 0xFF {
 		t.Fatalf("Shirabe Compose skin pixel = #%02X%02X%02X%02X, want #F8C8A8FF", buf[0], buf[1], buf[2], buf[3])
 	}
-	if len(s.textRuns) < 2 || s.textRuns[0].Size != 26 || s.textRuns[1].Size != 27 {
-		t.Fatalf("Shirabe dialogue font sizes = %+v, want speaker=26 body=27", s.textRuns)
+	if len(s.textRuns) < 2 || s.textRuns[0].Size != 33 || s.textRuns[1].Size != 34 {
+		t.Fatalf("Shirabe dialogue font sizes = %+v, want speaker=33 body=34", s.textRuns)
 	}
-	// Verify long >63-char dialogue auto-steps down cleanly without clipping.
+	// Verify long >69-char dialogue auto-steps down cleanly without clipping.
 	s.curText = "看到她展现出宛如可爱宠物般的动作，我想起了去年学园祭时，她听了我们弦乐部的演奏，表达了一起演奏的愿望，然后来到了清莲并向我们打招呼的那一天……。"
 	s.dirty = true
 	_, _ = s.Compose(unsafe.Pointer(&buf[0]), len(buf))
-	if len(s.textRuns) != 4 || s.textRuns[1].Size != 23 {
-		t.Fatalf("Shirabe long dialogue auto-fit runs = %+v, want 1 speaker + 3 lines at Size=23", s.textRuns)
+	if len(s.textRuns) != 4 || s.textRuns[1].Size != 30 {
+		t.Fatalf("Shirabe long dialogue auto-fit runs = %+v, want 1 speaker + 3 lines at Size=30", s.textRuns)
 	}
 	cgFrame, ok := s.ComposeImages([]string{"EVA001AM.PNG"})
 	if !ok || cgFrame.Pixels[0] != 0xA8 || cgFrame.Pixels[1] != 0xC8 || cgFrame.Pixels[2] != 0xF8 {

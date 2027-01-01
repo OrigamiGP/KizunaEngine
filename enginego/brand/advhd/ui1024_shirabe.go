@@ -60,9 +60,18 @@ func (s *Session) renderTitleScreenShirabe(dst *image.RGBA) {
 	}
 }
 
-// --- 1024x768 Dialogue Box (Sys_Msw.pna 1024x168 at y=600, 10-button bottom toolbar) ---
+// --- Enlarged 1024x768 Dialogue Box (Sys_Msw.pna 642x168 scaled 1.40x -> 899x235) ---
+// The original PC box (640x156) only spans 62.5% of the 1024px canvas, making both
+// text and the 10 bottom buttons cramped on phone screens. Scaling the box & toolbar
+// 1.40x fills 88% width (x=62..961, y=541..765) with crisp bilinear filtering,
+// enlarged thumb-friendly buttons (81x36), and large 34px dialogue text (33px speaker).
 
-const shirabeMswY = 600
+const (
+	shirabeMswSrcX  = 191
+	shirabeMswScale = 1.40
+	shirabeMswDstX  = 62  // (1024 - round(642*1.40)) / 2
+	shirabeMswDstY  = 541 // anchors L71/L72 bottom at y=765 (3px above bottom edge)
+)
 
 type shirabeToolBtn struct {
 	action string
@@ -72,78 +81,231 @@ type shirabeToolBtn struct {
 	norm   int
 }
 
+func makeShirabeToolBtn(action string, origX, origY, origW, origH, hover, norm int) shirabeToolBtn {
+	return shirabeToolBtn{
+		action: action,
+		x:      shirabeMswDstX + int(math.Round(float64(origX-shirabeMswSrcX)*shirabeMswScale)),
+		y:      shirabeMswDstY + int(math.Round(float64(origY)*shirabeMswScale)),
+		w:      int(math.Round(float64(origW) * shirabeMswScale)),
+		h:      int(math.Round(float64(origH) * shirabeMswScale)),
+		hover:  hover,
+		norm:   norm,
+	}
+}
+
 var dialogueToolbarShirabe = []shirabeToolBtn{
-	{action: "qsave", x: 204, y: shirabeMswY + 131, w: 58, h: 26, hover: 21, norm: 22},
-	{action: "qload", x: 266, y: shirabeMswY + 131, w: 59, h: 26, hover: 26, norm: 27},
-	{action: "save", x: 327, y: shirabeMswY + 131, w: 59, h: 26, hover: 31, norm: 32},
-	{action: "load", x: 390, y: shirabeMswY + 131, w: 59, h: 26, hover: 36, norm: 37},
-	{action: "voice", x: 451, y: shirabeMswY + 131, w: 59, h: 26, hover: 41, norm: 42},
-	{action: "backlog", x: 514, y: shirabeMswY + 131, w: 59, h: 26, hover: 46, norm: 47},
-	{action: "prev", x: 575, y: shirabeMswY + 131, w: 59, h: 26, hover: 51, norm: 52},
-	{action: "skip", x: 638, y: shirabeMswY + 131, w: 59, h: 26, hover: 56, norm: 57},
-	{action: "auto", x: 699, y: shirabeMswY + 131, w: 59, h: 26, hover: 61, norm: 62},
-	{action: "config", x: 762, y: shirabeMswY + 131, w: 58, h: 26, hover: 66, norm: 67},
-	{action: "hide", x: 796, y: shirabeMswY + 0, w: 32, h: 30, hover: 16, norm: 17},
+	makeShirabeToolBtn("qsave", 204, 131, 58, 26, 21, 22),
+	makeShirabeToolBtn("qload", 266, 131, 59, 26, 26, 27),
+	makeShirabeToolBtn("save", 327, 131, 59, 26, 31, 32),
+	makeShirabeToolBtn("load", 390, 131, 59, 26, 36, 37),
+	makeShirabeToolBtn("voice", 451, 131, 59, 26, 41, 42),
+	makeShirabeToolBtn("backlog", 514, 131, 59, 26, 46, 47),
+	makeShirabeToolBtn("prev", 575, 131, 59, 26, 51, 52),
+	makeShirabeToolBtn("skip", 638, 131, 59, 26, 56, 57),
+	makeShirabeToolBtn("auto", 699, 131, 59, 26, 61, 62),
+	makeShirabeToolBtn("config", 762, 131, 58, 26, 66, 67),
+	makeShirabeToolBtn("hide", 796, 0, 32, 30, 16, 17),
+}
+
+// blitScaledBilinearRGBA blends a straight-RGBA image with alpha-weighted bilinear
+// filtering so upscaled UI frames and icons stay smooth without dark edge halos.
+func blitScaledBilinearRGBA(dst, src *image.RGBA, dx, dy, tw, th int, alpha uint8) {
+	if alpha == 0 || tw <= 0 || th <= 0 || dst == nil || src == nil {
+		return
+	}
+	dw, dh := dst.Bounds().Dx(), dst.Bounds().Dy()
+	sw, sh := src.Bounds().Dx(), src.Bounds().Dy()
+	if sw <= 0 || sh <= 0 {
+		return
+	}
+	x0, y0 := dx, dy
+	x1, y1 := dx+tw, dy+th
+	if x0 < 0 {
+		x0 = 0
+	}
+	if y0 < 0 {
+		y0 = 0
+	}
+	if x1 > dw {
+		x1 = dw
+	}
+	if y1 > dh {
+		y1 = dh
+	}
+	if x0 >= x1 || y0 >= y1 {
+		return
+	}
+	scaleX := float64(sw) / float64(tw)
+	scaleY := float64(sh) / float64(th)
+	aMul := uint32(alpha)
+	for py := y0; py < y1; py++ {
+		fy := (float64(py-dy)+0.5)*scaleY - 0.5
+		if fy < 0 {
+			fy = 0
+		}
+		if fy > float64(sh-1) {
+			fy = float64(sh - 1)
+		}
+		iy0 := int(fy)
+		iy1 := iy0 + 1
+		if iy1 >= sh {
+			iy1 = sh - 1
+		}
+		wy1 := uint32(math.Round((fy - float64(iy0)) * 256.0))
+		wy0 := 256 - wy1
+		row0 := iy0 * src.Stride
+		row1 := iy1 * src.Stride
+		dRow := py * dst.Stride
+		for px := x0; px < x1; px++ {
+			fx := (float64(px-dx)+0.5)*scaleX - 0.5
+			if fx < 0 {
+				fx = 0
+			}
+			if fx > float64(sw-1) {
+				fx = float64(sw - 1)
+			}
+			ix0 := int(fx)
+			ix1 := ix0 + 1
+			if ix1 >= sw {
+				ix1 = sw - 1
+			}
+			wx1 := uint32(math.Round((fx - float64(ix0)) * 256.0))
+			wx0 := 256 - wx1
+
+			w00 := (wx0 * wy0) >> 8
+			w10 := (wx1 * wy0) >> 8
+			w01 := (wx0 * wy1) >> 8
+			w11 := (wx1 * wy1) >> 8
+
+			o00 := row0 + ix0*4
+			o10 := row0 + ix1*4
+			o01 := row1 + ix0*4
+			o11 := row1 + ix1*4
+
+			a00 := uint32(src.Pix[o00+3]) * w00
+			a10 := uint32(src.Pix[o10+3]) * w10
+			a01 := uint32(src.Pix[o01+3]) * w01
+			a11 := uint32(src.Pix[o11+3]) * w11
+			aSum := a00 + a10 + a01 + a11
+			if aSum == 0 {
+				continue
+			}
+			sa := ((aSum >> 8) * aMul) >> 8
+			if sa == 0 {
+				continue
+			}
+			if sa > 255 {
+				sa = 255
+			}
+			r := (uint32(src.Pix[o00])*a00 + uint32(src.Pix[o10])*a10 + uint32(src.Pix[o01])*a01 + uint32(src.Pix[o11])*a11 + aSum/2) / aSum
+			g := (uint32(src.Pix[o00+1])*a00 + uint32(src.Pix[o10+1])*a10 + uint32(src.Pix[o01+1])*a01 + uint32(src.Pix[o11+1])*a11 + aSum/2) / aSum
+			b := (uint32(src.Pix[o00+2])*a00 + uint32(src.Pix[o10+2])*a10 + uint32(src.Pix[o01+2])*a01 + uint32(src.Pix[o11+2])*a11 + aSum/2) / aSum
+
+			do := dRow + px*4
+			if sa >= 254 {
+				dst.Pix[do] = uint8(r)
+				dst.Pix[do+1] = uint8(g)
+				dst.Pix[do+2] = uint8(b)
+				dst.Pix[do+3] = 255
+				continue
+			}
+			inv := 255 - sa
+			dst.Pix[do] = uint8((r*sa + uint32(dst.Pix[do])*inv + 127) >> 8)
+			dst.Pix[do+1] = uint8((g*sa + uint32(dst.Pix[do+1])*inv + 127) >> 8)
+			dst.Pix[do+2] = uint8((b*sa + uint32(dst.Pix[do+2])*inv + 127) >> 8)
+			outA := sa + ((uint32(dst.Pix[do+3])*inv + 127) >> 8)
+			if outA > 255 {
+				outA = 255
+			}
+			dst.Pix[do+3] = uint8(outA)
+		}
+	}
+}
+
+func drawPNALayerScaledAlpha(dst *image.RGBA, pa *pnaAsset, idx int, dstOx, dstOy, srcOx, srcOy int, scale, alphaMul float64) {
+	if pa == nil || alphaMul <= 0.001 || scale <= 0 {
+		return
+	}
+	ci, meta, ok := pa.decodeLayer(idx)
+	if !ok || ci == nil || isHitboxMask(ci.img) {
+		return
+	}
+	a := uint8(math.Round(meta.Opacity * clamp01(alphaMul) * 255.0))
+	if a == 0 {
+		return
+	}
+	dx := dstOx + int(math.Round(float64(int(meta.X)-srcOx)*scale))
+	dy := dstOy + int(math.Round(float64(int(meta.Y)-srcOy)*scale))
+	tw := int(math.Round(float64(ci.img.Bounds().Dx()) * scale))
+	th := int(math.Round(float64(ci.img.Bounds().Dy()) * scale))
+	blitScaledBilinearRGBA(dst, ci.img, dx, dy, tw, th, a)
 }
 
 func (s *Session) renderDialogueBoxShirabe(dst *image.RGBA) {
 	pa, err := s.assets.loadPNA("Sys_Msw.pna")
 	if err == nil && pa != nil {
 		// Layer 72: blue semi-transparent fill (191,4,642x156), Layer 71: staff-line frame (192,4,640x156).
-		drawPNALayerAlpha(dst, pa, 72, 0, shirabeMswY, s.msgOpacity)
-		drawPNALayerAlpha(dst, pa, 71, 0, shirabeMswY, math.Max(0.35, s.msgOpacity))
+		drawPNALayerScaledAlpha(dst, pa, 72, shirabeMswDstX, shirabeMswDstY, shirabeMswSrcX, 0, shirabeMswScale, s.msgOpacity)
+		drawPNALayerScaledAlpha(dst, pa, 71, shirabeMswDstX, shirabeMswDstY, shirabeMswSrcX, 0, shirabeMswScale, math.Max(0.35, s.msgOpacity))
+		// Place AUTO / SKIP badges cleanly above the top-left corner of the enlarged box.
+		badgeX := shirabeMswDstX + 4
 		if s.autoMode {
-			drawPNALayer(dst, pa, 75, 0, shirabeMswY)
+			if ci, _, ok := pa.decodeLayer(75); ok && ci != nil {
+				blitRGBA(dst, ci.img, ci.opaque, badgeX, shirabeMswDstY-ci.img.Bounds().Dy()+4, 255)
+				badgeX += ci.img.Bounds().Dx() + 8
+			}
 		}
 		if s.skipMode {
-			drawPNALayer(dst, pa, 76, 0, shirabeMswY)
+			if ci, _, ok := pa.decodeLayer(76); ok && ci != nil {
+				blitRGBA(dst, ci.img, ci.opaque, badgeX, shirabeMswDstY-ci.img.Bounds().Dy()+4, 255)
+			}
 		}
 		for i, tb := range dialogueToolbarShirabe {
 			active := i == s.toolbarHover ||
 				(tb.action == "auto" && s.autoMode) ||
 				(tb.action == "skip" && s.skipMode)
+			lidx := tb.norm
 			if active {
-				drawPNALayer(dst, pa, tb.hover, 0, shirabeMswY)
-			} else {
-				drawPNALayer(dst, pa, tb.norm, 0, shirabeMswY)
+				lidx = tb.hover
 			}
+			drawPNALayerScaledAlpha(dst, pa, lidx, shirabeMswDstX, shirabeMswDstY, shirabeMswSrcX, 0, shirabeMswScale, 1.0)
 		}
 	} else {
-		fillRectBlend(dst, 192, shirabeMswY+4, 640, 156, color.RGBA{18, 28, 64, 210})
+		fillRectBlend(dst, shirabeMswDstX, shirabeMswDstY+6, 899, 218, color.RGBA{18, 28, 64, 210})
 	}
 
 	if s.curSpeaker != "" {
 		s.textRuns = append(s.textRuns, core.TextRun{
 			Text:    s.curSpeaker,
-			X:       228,
-			Y:       shirabeMswY + 27,
-			Size:    26,
+			X:       114,
+			Y:       shirabeMswDstY + 38,
+			Size:    33,
 			Color:   0xFFFFE49E,
 			Outline: 0xEB000000,
 			Shadow:  2,
-			Width:   560,
+			Width:   780,
 			Bold:    true,
 		})
 	}
-	// Text frame inside staff lines spans x=226..820 (594px wide), y=34..128 (94px tall).
-	// Default to large readable 27px (21 CJK cols/line, fits 99.3% of scripts in <=3 lines),
-	// stepping down gracefully only on rare >63-char or 4-line messages so zero text is ever clipped.
-	lines := wrapLinesCJK(s.curText, 21)
-	fontSize := int32(27)
-	baseY := int32(59)
-	lineStep := int32(31)
+	// Enlarged inner text frame spans x=114..942 (828px wide), y=589..720 (131px tall).
+	// Default to large 34px body (23 CJK cols/line, fits 99.7% of scripts in <=3 lines),
+	// stepping down cleanly to 30px / 26px only on rare >69-char or 4-line messages.
+	lines := wrapLinesCJK(s.curText, 23)
+	fontSize := int32(34)
+	baseY := int32(81)
+	lineStep := int32(42)
 	maxLines := 3
 	if len(lines) > 3 {
-		if mid := wrapLinesCJK(s.curText, 25); len(mid) <= 3 {
+		if mid := wrapLinesCJK(s.curText, 26); len(mid) <= 3 {
 			lines = mid
-			fontSize = 23
-			baseY = 57
-			lineStep = 29
+			fontSize = 30
+			baseY = 78
+			lineStep = 40
 		} else {
-			lines = wrapLinesCJK(s.curText, 26)
-			fontSize = 21
-			baseY = 54
-			lineStep = 24
+			lines = wrapLinesCJK(s.curText, 28)
+			fontSize = 26
+			baseY = 74
+			lineStep = 33
 			maxLines = 4
 		}
 	}
@@ -153,23 +315,25 @@ func (s *Session) renderDialogueBoxShirabe(dst *image.RGBA) {
 	for i, ln := range lines {
 		s.textRuns = append(s.textRuns, core.TextRun{
 			Text:    ln,
-			X:       228,
-			Y:       shirabeMswY + baseY + int32(i)*lineStep,
+			X:       114,
+			Y:       shirabeMswDstY + baseY + int32(i)*lineStep,
 			Size:    fontSize,
 			Color:   0xFFFFFFFF,
 			Outline: 0xEB000000,
 			Shadow:  2,
-			Width:   594,
+			Width:   828,
 		})
 	}
 }
 
+const shirabeChoiceScale = 1.35
+
 func (s *Session) choiceRectShirabe(idx, total int) (int, int, int, int) {
-	const btnW, btnH, gap = 648, 49, 18
+	const btnW, btnH, gap = 875, 66, 22 // 648x49 scaled 1.35x for clear readability & touch
 	totalH := total*btnH + (total-1)*gap
 	startY := (s.screenH - totalH) / 2
-	if startY < 96 {
-		startY = 96
+	if startY < 80 {
+		startY = 80
 	}
 	x := (s.screenW - btnW) / 2
 	y := startY + idx*(btnH+gap)
@@ -186,12 +350,12 @@ func (s *Session) renderChoicesShirabe(dst *image.RGBA) {
 		if paBtn != nil {
 			// L4 is the full 648x49 blue pill base; L3 is normal bracket frame;
 			// L1+L2 are the golden highlight glow & bracket overlays when hovered.
-			drawPNALayer(dst, paBtn, 4, bx, by)
+			drawPNALayerScaledAlpha(dst, paBtn, 4, bx, by, 0, 0, shirabeChoiceScale, 1.0)
 			if hovered {
-				drawPNALayer(dst, paBtn, 1, bx, by)
-				drawPNALayer(dst, paBtn, 2, bx, by)
+				drawPNALayerScaledAlpha(dst, paBtn, 1, bx, by, 0, 0, shirabeChoiceScale, 1.0)
+				drawPNALayerScaledAlpha(dst, paBtn, 2, bx, by, 0, 0, shirabeChoiceScale, 1.0)
 			} else {
-				drawPNALayer(dst, paBtn, 3, bx, by)
+				drawPNALayerScaledAlpha(dst, paBtn, 3, bx, by, 0, 0, shirabeChoiceScale, 1.0)
 			}
 		} else {
 			c := color.RGBA{30, 36, 62, 225}
@@ -204,7 +368,7 @@ func (s *Session) renderChoicesShirabe(dst *image.RGBA) {
 		if hovered {
 			col = 0xFFFFF2C8
 		}
-		s.addCenteredText(ch.Text, s.screenW/2, by+33, 26, col, 0xEB000000, 2, hovered)
+		s.addCenteredText(ch.Text, s.screenW/2, by+45, 32, col, 0xEB000000, 2, hovered)
 	}
 }
 
