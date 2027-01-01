@@ -384,8 +384,8 @@ func TestUIProfileIsolation(t *testing.T) {
 	s := New()
 	s.assets = &assetStore{}
 	s.dir = "/games/majutai"
-	if got := s.detectUIProfile(); got != uiProfileMajutai640 {
-		t.Fatalf("majutai detectUIProfile() = %d, want uiProfileMajutai640", got)
+	if got := s.detectUIProfile(); got != uiProfileMajutai800 {
+		t.Fatalf("majutai detectUIProfile() = %d, want uiProfileMajutai800", got)
 	}
 	s.dir = "/games/other_ail_title"
 	if got := s.detectUIProfile(); got != uiProfileGeneric {

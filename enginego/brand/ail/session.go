@@ -52,7 +52,7 @@ type ailUIProfile int
 
 const (
 	uiProfileGeneric ailUIProfile = iota
-	uiProfileMajutai640
+	uiProfileMajutai800
 )
 
 type Session struct {
@@ -219,19 +219,19 @@ func (s *Session) Close() error {
 }
 
 func (s *Session) detectUIProfile() ailUIProfile {
-	if screenWidth != 640 || screenHeight != 480 || s.assets == nil {
+	if screenWidth != 800 || screenHeight != 600 || s.assets == nil {
 		return uiProfileGeneric
 	}
 	if strings.EqualFold(filepath.Base(s.dir), "majutai") ||
 		(s.assets.sall != nil && s.assets.sall.Count() >= 200 && len(s.assets.gall) >= 4) {
-		return uiProfileMajutai640
+		return uiProfileMajutai800
 	}
 	return uiProfileGeneric
 }
 
 func (s *Session) Info() core.Info {
 	title := filepath.Base(s.dir)
-	if s.uiProfile == uiProfileMajutai640 && (title == "" || title == "." || strings.EqualFold(title, "majutai")) {
+	if s.uiProfile == uiProfileMajutai800 && (title == "" || title == "." || strings.EqualFold(title, "majutai")) {
 		title = "魔ヲ受胎セシ処女ノ苦悦"
 	}
 	return core.Info{
