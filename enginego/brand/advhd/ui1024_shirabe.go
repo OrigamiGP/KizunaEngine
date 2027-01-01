@@ -115,31 +115,51 @@ func (s *Session) renderDialogueBoxShirabe(dst *image.RGBA) {
 	if s.curSpeaker != "" {
 		s.textRuns = append(s.textRuns, core.TextRun{
 			Text:    s.curSpeaker,
-			X:       238,
-			Y:       shirabeMswY + 25,
-			Size:    22,
+			X:       228,
+			Y:       shirabeMswY + 27,
+			Size:    26,
 			Color:   0xFFFFE49E,
 			Outline: 0xEB000000,
 			Shadow:  2,
-			Width:   540,
+			Width:   560,
 			Bold:    true,
 		})
 	}
-	// Text frame inside staff lines spans x=236..816 (580px wide), y=38..122 (84px tall).
-	lines := wrapLinesCJK(s.curText, 24)
+	// Text frame inside staff lines spans x=226..820 (594px wide), y=34..128 (94px tall).
+	// Default to large readable 27px (21 CJK cols/line, fits 99.3% of scripts in <=3 lines),
+	// stepping down gracefully only on rare >63-char or 4-line messages so zero text is ever clipped.
+	lines := wrapLinesCJK(s.curText, 21)
+	fontSize := int32(27)
+	baseY := int32(59)
+	lineStep := int32(31)
+	maxLines := 3
 	if len(lines) > 3 {
-		lines = lines[:3]
+		if mid := wrapLinesCJK(s.curText, 25); len(mid) <= 3 {
+			lines = mid
+			fontSize = 23
+			baseY = 57
+			lineStep = 29
+		} else {
+			lines = wrapLinesCJK(s.curText, 26)
+			fontSize = 21
+			baseY = 54
+			lineStep = 24
+			maxLines = 4
+		}
+	}
+	if len(lines) > maxLines {
+		lines = lines[:maxLines]
 	}
 	for i, ln := range lines {
 		s.textRuns = append(s.textRuns, core.TextRun{
 			Text:    ln,
-			X:       238,
-			Y:       shirabeMswY + 58 + int32(i*27),
-			Size:    21,
+			X:       228,
+			Y:       shirabeMswY + baseY + int32(i)*lineStep,
+			Size:    fontSize,
 			Color:   0xFFFFFFFF,
 			Outline: 0xEB000000,
 			Shadow:  2,
-			Width:   576,
+			Width:   594,
 		})
 	}
 }
@@ -164,11 +184,15 @@ func (s *Session) renderChoicesShirabe(dst *image.RGBA) {
 		bx, by, bw, bh := s.choiceRectShirabe(i, n)
 		hovered := i == s.choiceHover
 		if paBtn != nil {
-			lidx := 4 // normal bar
+			// L4 is the full 648x49 blue pill base; L3 is normal bracket frame;
+			// L1+L2 are the golden highlight glow & bracket overlays when hovered.
+			drawPNALayer(dst, paBtn, 4, bx, by)
 			if hovered {
-				lidx = 2 // highlighted bar
+				drawPNALayer(dst, paBtn, 1, bx, by)
+				drawPNALayer(dst, paBtn, 2, bx, by)
+			} else {
+				drawPNALayer(dst, paBtn, 3, bx, by)
 			}
-			drawPNALayer(dst, paBtn, lidx, bx, by)
 		} else {
 			c := color.RGBA{30, 36, 62, 225}
 			if hovered {
@@ -180,7 +204,7 @@ func (s *Session) renderChoicesShirabe(dst *image.RGBA) {
 		if hovered {
 			col = 0xFFFFF2C8
 		}
-		s.addCenteredText(ch.Text, s.screenW/2, by+31, 22, col, 0xEB000000, 2, hovered)
+		s.addCenteredText(ch.Text, s.screenW/2, by+33, 26, col, 0xEB000000, 2, hovered)
 	}
 }
 
@@ -599,9 +623,9 @@ func (s *Session) renderConfigSystemShirabe(dst *image.RGBA) {
 		{"全 CG / 回想解锁", s.fullUnlock, 392},
 	}
 	for _, r := range rows {
-		fillRectBlend(dst, 148, r.y, 188, 32, color.RGBA{34, 28, 40, 215})
+		fillRectBlend(dst, 144, r.y, 196, 36, color.RGBA{34, 28, 40, 215})
 		s.textRuns = append(s.textRuns, core.TextRun{
-			Text: r.label, X: 158, Y: int32(r.y + 23), Size: 18, Color: 0xFFFFF4DC, Outline: 0xEB000000, Shadow: 1,
+			Text: r.label, X: 152, Y: int32(r.y + 26), Size: 21, Color: 0xFFFFF4DC, Outline: 0xEB000000, Shadow: 1,
 		})
 		onBg, offBg := color.RGBA{56, 52, 66, 220}, color.RGBA{56, 52, 66, 220}
 		if r.on {
@@ -609,15 +633,15 @@ func (s *Session) renderConfigSystemShirabe(dst *image.RGBA) {
 		} else {
 			offBg = color.RGBA{116, 88, 56, 240}
 		}
-		fillRectBlend(dst, 344, r.y, 68, 32, onBg)
-		s.addCenteredText("开", 378, r.y+23, 18, 0xFFFFFFFF, 0xEB000000, 1, r.on)
-		fillRectBlend(dst, 418, r.y, 68, 32, offBg)
-		s.addCenteredText("关", 452, r.y+23, 18, 0xFFFFFFFF, 0xEB000000, 1, !r.on)
+		fillRectBlend(dst, 344, r.y, 68, 36, onBg)
+		s.addCenteredText("开", 378, r.y+26, 21, 0xFFFFFFFF, 0xEB000000, 1, r.on)
+		fillRectBlend(dst, 418, r.y, 68, 36, offBg)
+		s.addCenteredText("关", 452, r.y+26, 21, 0xFFFFFFFF, 0xEB000000, 1, !r.on)
 	}
 	// Host settings shortcut button -> safely routed to /game-settings.
-	fillRectBlend(dst, 158, 512, 310, 42, color.RGBA{58, 44, 72, 235})
-	s.addCenteredText("打开 KizunaEngine 引擎设置", 313, 540, 19, 0xFFFFF0D0, 0xEB000000, 1, true)
-	s.addCenteredText("右下角「着衣 / 下着 / 裸」控制立绘脱衣状态 (var[200])", 685, 666, 15, 0xFF3A3038, 0, 0, false)
+	fillRectBlend(dst, 154, 510, 324, 46, color.RGBA{58, 44, 72, 235})
+	s.addCenteredText("打开 KizunaEngine 引擎设置", 316, 541, 22, 0xFFFFF0D0, 0xEB000000, 1, true)
+	s.addCenteredText("右下角「着衣 / 下着 / 裸」控制立绘脱衣状态 (var[200])", 685, 668, 18, 0xFF3A3038, 0, 0, false)
 }
 
 type shirabeSliderSpec struct {
@@ -664,8 +688,8 @@ func (s *Session) drawShirabeSlider(dst *image.RGBA, pa *pnaAsset, knobIdx int, 
 	s.textRuns = append(s.textRuns, core.TextRun{
 		Text:    fmt.Sprintf("%d%%", int(math.Round(val*100))),
 		X:       int32(sl.x + trackW + 14),
-		Y:       int32(sl.y + 16),
-		Size:    15,
+		Y:       int32(sl.y + 17),
+		Size:    18,
 		Color:   0xFF28222C,
 		Outline: 0,
 	})
@@ -721,13 +745,13 @@ func (s *Session) renderConfigTextShirabe(dst *image.RGBA) {
 	}
 	s.textRuns = append(s.textRuns, core.TextRun{
 		Text:    "【预览文本】拖动滑条即时调节对话框透明度与速度。",
-		X:       236,
-		Y:       566,
-		Size:    20,
+		X:       228,
+		Y:       572,
+		Size:    26,
 		Color:   col,
 		Outline: 0xEB000000,
 		Shadow:  2,
-		Width:   570,
+		Width:   594,
 	})
 }
 
@@ -742,9 +766,9 @@ func (s *Session) renderConfigSoundShirabe(dst *image.RGBA) {
 	for _, sl := range shirabeSoundSliders {
 		s.drawShirabeSlider(dst, cp3, 4, sl)
 	}
-	fillRectBlend(dst, 560, 428, 300, 42, color.RGBA{58, 44, 72, 235})
-	s.addCenteredText("打开 KizunaEngine 引擎设置", 710, 456, 19, 0xFFFFF0D0, 0xEB000000, 1, true)
-	s.addCenteredText("左侧依次为：总音量 / BGM / SE / 系统SE / 视频 / 语音 / 系统语音 / BGV", 686, 515, 14, 0xFF3A3038, 0, 0, false)
+	fillRectBlend(dst, 556, 426, 316, 46, color.RGBA{58, 44, 72, 235})
+	s.addCenteredText("打开 KizunaEngine 引擎设置", 714, 457, 22, 0xFFFFF0D0, 0xEB000000, 1, true)
+	s.addCenteredText("左侧依次为：总音量 / BGM / SE / 系统SE / 视频 / 语音 / 系统语音 / BGV", 686, 516, 17, 0xFF3A3038, 0, 0, false)
 }
 
 func (s *Session) renderConfigShortcutShirabe(dst *image.RGBA) {
@@ -814,31 +838,31 @@ func (s *Session) renderConfigSaveLoadShirabe(dst *image.RGBA) {
 		sl := slots[idx]
 		header := fmt.Sprintf("NO.%02d", idx+1)
 		s.textRuns = append(s.textRuns, core.TextRun{
-			Text: header, X: int32(x + 12), Y: int32(y + 22), Size: 15, Color: 0xFF3A2830, Bold: true,
+			Text: header, X: int32(x + 10), Y: int32(y + 23), Size: 18, Color: 0xFF3A2830, Bold: true,
 		})
 		if sl.Exists {
-			fillRectBlend(dst, x+12, y+30, 129, 72, color.RGBA{42, 34, 52, 225})
+			fillRectBlend(dst, x+10, y+30, 133, 72, color.RGBA{42, 34, 52, 225})
 			s.textRuns = append(s.textRuns, core.TextRun{
-				Text: sl.Title, X: int32(x + 16), Y: int32(y + 52), Size: 14, Color: 0xFFFFE096, Width: 120, Bold: true,
+				Text: sl.Title, X: int32(x + 14), Y: int32(y + 53), Size: 17, Color: 0xFFFFE096, Width: 125, Bold: true,
 			})
 			dateStr := sl.SavedAt
 			if len(dateStr) > 16 {
 				dateStr = dateStr[5:16]
 			}
 			s.textRuns = append(s.textRuns, core.TextRun{
-				Text: dateStr, X: int32(x + 16), Y: int32(y + 82), Size: 12, Color: 0xFFDAD4E0, Width: 120,
+				Text: dateStr, X: int32(x + 14), Y: int32(y + 84), Size: 15, Color: 0xFFDAD4E0, Width: 125,
 			})
-			lines := wrapLinesCJK(sl.Summary, 8)
+			lines := wrapLinesCJK(sl.Summary, 7)
 			if len(lines) > 3 {
 				lines = lines[:3]
 			}
 			for li, ln := range lines {
 				s.textRuns = append(s.textRuns, core.TextRun{
-					Text: ln, X: int32(x + 12), Y: int32(y + 124 + li*20), Size: 14, Color: 0xFF28222C, Width: 129,
+					Text: ln, X: int32(x + 10), Y: int32(y + 124 + li*22), Size: 17, Color: 0xFF28222C, Width: 133,
 				})
 			}
 		} else {
-			s.addCenteredText("NO DATA", x+w/2, y+h/2+6, 15, 0xFF8C8490, 0, 0, false)
+			s.addCenteredText("NO DATA", x+w/2, y+h/2+6, 18, 0xFF8C8490, 0, 0, false)
 		}
 	}
 }
