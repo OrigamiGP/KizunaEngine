@@ -840,9 +840,9 @@ func buildMultiLayerTestPNA(w, h, totalLayers, bgLayer int, bgPNG []byte) []byte
 func TestUIProfileIsolationAcrossAdvHDTitles(t *testing.T) {
 	// Case 1: 1280x720 Kizuna with real-world overlapping assets (CastOffCall + sys_config_P2/P6).
 	kizunaDir := t.TempDir()
-	kizunaBG := makeSolidPNG(1280, 720, color.RGBA{0xF8, 0xC8, 0xA8, 0xFF})
+	kizunaBG := encodeTestPNG(1280, 720, color.RGBA{0xF8, 0xC8, 0xA8, 0xFF})
 	kizunaTitle := buildMultiLayerTestPNA(1280, 720, 86, 85, kizunaBG)
-	dummyPNA := buildMultiLayerTestPNA(1280, 720, 1, 0, makeSolidPNG(8, 8, color.RGBA{1, 2, 3, 255}))
+	dummyPNA := buildMultiLayerTestPNA(1280, 720, 1, 0, encodeTestPNG(8, 8, color.RGBA{1, 2, 3, 255}))
 	emptyWS2 := rol2Bytes(append([]byte{0xFF}, make([]byte, 8)...))
 
 	if err := os.WriteFile(filepath.Join(kizunaDir, "Rio.arc"), buildTestArc(map[string][]byte{

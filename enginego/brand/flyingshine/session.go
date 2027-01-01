@@ -1359,7 +1359,7 @@ func (s *Session) Compose(dst unsafe.Pointer, n int) (bool, error) {
 					bg = color.RGBA{64, 72, 118, 240}
 				}
 				s.drawPanel(b.r, bg)
-				s.addText(b.label, b.r.x+16, b.r.y+22, 16, 0xFFFFFFFF, hov)
+				s.addText(b.fallback, b.r.x+16, b.r.y+22, 16, 0xFFFFFFFF, hov)
 			}
 		}
 	case uiSystem:
