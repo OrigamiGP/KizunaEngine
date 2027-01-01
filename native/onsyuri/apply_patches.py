@@ -145,6 +145,12 @@ def patch_sound_video_audio(root: pathlib.Path) -> None:
     count = src.count(old)
     assert count >= 1, f"playVideoAndroid anchor not found in {p}"
     src = src.replace(old, new)
+    src = replace_once(
+        src,
+        "        Mix_VolumeMusic( music_volume );",
+        "        Mix_VolumeMusic( music_volume * MIX_MAX_VOLUME / 100 );",
+        "ONScripter_sound.cpp playSound Mix_VolumeMusic 0..100 -> 0..128 scaling",
+    )
     p.write_text(src, encoding="utf-8")
 
 
