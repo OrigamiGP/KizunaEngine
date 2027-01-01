@@ -279,7 +279,7 @@ func (s *Session) renderDialogueBoxShirabe(dst *image.RGBA) {
 			Text:    s.curSpeaker,
 			X:       114,
 			Y:       shirabeMswDstY + 38,
-			Size:    33,
+			Size:    32,
 			Color:   0xFFFFE49E,
 			Outline: 0xEB000000,
 			Shadow:  2,
@@ -287,37 +287,19 @@ func (s *Session) renderDialogueBoxShirabe(dst *image.RGBA) {
 			Bold:    true,
 		})
 	}
-	// Enlarged inner text frame spans x=114..942 (828px wide), y=589..720 (131px tall).
-	// Default to large 34px body (23 CJK cols/line, fits 99.7% of scripts in <=3 lines),
-	// stepping down cleanly to 30px / 26px only on rare >69-char or 4-line messages.
-	lines := wrapLinesCJK(s.curText, 23)
-	fontSize := int32(34)
-	baseY := int32(81)
-	lineStep := int32(42)
-	maxLines := 3
-	if len(lines) > 3 {
-		if mid := wrapLinesCJK(s.curText, 26); len(mid) <= 3 {
-			lines = mid
-			fontSize = 30
-			baseY = 78
-			lineStep = 40
-		} else {
-			lines = wrapLinesCJK(s.curText, 28)
-			fontSize = 26
-			baseY = 74
-			lineStep = 33
-			maxLines = 4
-		}
-	}
-	if len(lines) > maxLines {
-		lines = lines[:maxLines]
+	// Enlarged inner text frame spans x=114..942 (828px wide), y=589..722 (133px tall).
+	// Single fixed 30px body font (27 CJK cols/line, up to 4 lines at dy=33) ensures
+	// uniform typography across every sentence with zero font-size jumping or clipping.
+	lines := wrapLinesCJK(s.curText, 27)
+	if len(lines) > 4 {
+		lines = lines[:4]
 	}
 	for i, ln := range lines {
 		s.textRuns = append(s.textRuns, core.TextRun{
 			Text:    ln,
 			X:       114,
-			Y:       shirabeMswDstY + baseY + int32(i)*lineStep,
-			Size:    fontSize,
+			Y:       shirabeMswDstY + 76 + int32(i*33),
+			Size:    30,
 			Color:   0xFFFFFFFF,
 			Outline: 0xEB000000,
 			Shadow:  2,
