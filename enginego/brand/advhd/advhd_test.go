@@ -922,3 +922,84 @@ func TestUIProfileIsolationAcrossAdvHDTitles(t *testing.T) {
 		t.Fatalf("future AdvHD fallback title pixel = #%02X%02X%02X%02X, want #F8C8A8FF (auto-found Layer 10)", buf[0], buf[1], buf[2], buf[3])
 	}
 }
+
+func TestGalleryCGViewSyncsBgMovieBeforeCompose(t *testing.T) {
+	dir := t.TempDir()
+	mp4A := filepath.Join(dir, "MEVA001_A.mp4")
+	mp4B := filepath.Join(dir, "MEVA001_B.mp4")
+	if err := os.WriteFile(mp4A, []byte("fake-mp4-a"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(mp4B, []byte("fake-mp4-b"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	s := New()
+	s.shirabe1024 = true
+	s.uiProfile = uiProfileShirabe1024
+	s.assets = &assetStore{
+		dir: dir,
+		videos: map[string]string{
+			"meva001_a": mp4A,
+			"meva001_b": mp4B,
+		},
+	}
+	s.cgMetas = []cgGroupMeta{
+		{
+			groupID: 1,
+			name:    "CG 01",
+			variants: []cgVariantMeta{
+				{pna: "EVA001AM.PNG"},
+				{movie: "MEVA001_A.DAT"},
+				{movie: "MEVA001_B.DAT"},
+				{pna: "EVA001BM.PNG"},
+			},
+		},
+	}
+	s.inTitle = false
+	s.uiMode = uiGalleryCG
+
+	// Click slot 0 thumbnail -> enters uiGalleryCGView on static variant 0.
+	tx, ty := s.shirabeCGSlotXY(0)
+	if _, err := s.Pointer(ptrTap, int32(tx+20), int32(ty+20)); err != nil {
+		t.Fatal(err)
+	}
+	if s.uiMode != uiGalleryCGView || s.galleryVarIdx != 0 {
+		t.Fatalf("after entering gallery CG: mode=%d varIdx=%d, want %d/0", s.uiMode, s.galleryVarIdx, uiGalleryCGView)
+	}
+	if got := s.State().BgMovie; got != "" {
+		t.Fatalf("static variant 0 BgMovie = %q, want empty before Compose", got)
+	}
+
+	// Tap -> dynamic variant 1 (MEVA001_A): BgMovie must be synced IMMEDIATELY before Compose!
+	if _, err := s.Pointer(ptrTap, 500, 380); err != nil {
+		t.Fatal(err)
+	}
+	if got := s.State().BgMovie; got != mp4A {
+		t.Fatalf("dynamic variant 1 BgMovie = %q, want %q before Compose", got, mp4A)
+	}
+
+	// Tap -> dynamic variant 2 (MEVA001_B): BgMovie must switch immediately before Compose!
+	if _, err := s.Pointer(ptrTap, 500, 380); err != nil {
+		t.Fatal(err)
+	}
+	if got := s.State().BgMovie; got != mp4B {
+		t.Fatalf("dynamic variant 2 BgMovie = %q, want %q before Compose", got, mp4B)
+	}
+
+	// Tap -> static variant 3: BgMovie must clear immediately before Compose!
+	if _, err := s.Pointer(ptrTap, 500, 380); err != nil {
+		t.Fatal(err)
+	}
+	if got := s.State().BgMovie; got != "" {
+		t.Fatalf("static variant 3 BgMovie = %q, want empty before Compose", got)
+	}
+
+	// Tap -> exits back to uiGalleryCG cleanly.
+	if _, err := s.Pointer(ptrTap, 500, 380); err != nil {
+		t.Fatal(err)
+	}
+	if s.uiMode != uiGalleryCG || s.State().BgMovie != "" {
+		t.Fatalf("after exiting CG view: mode=%d BgMovie=%q, want %d/empty", s.uiMode, s.State().BgMovie, uiGalleryCG)
+	}
+}

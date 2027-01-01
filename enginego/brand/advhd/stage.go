@@ -989,6 +989,27 @@ func (s *Session) getOrBuildCGThumb(gi int) *image.RGBA {
 	return thumb
 }
 
+// syncGalleryCGMovie updates s.bgMoviePath immediately when entering or stepping
+// through uiGalleryCGView so State().BgMovie is already accurate on the host's
+// _sync() before Compose() runs.
+func (s *Session) syncGalleryCGMovie() {
+	if s.uiMode != uiGalleryCGView || s.galleryGroupIdx < 0 || s.galleryGroupIdx >= len(s.cgMetas) {
+		s.bgMoviePath = ""
+		return
+	}
+	g := s.cgMetas[s.galleryGroupIdx]
+	if s.galleryVarIdx < 0 || s.galleryVarIdx >= len(g.variants) {
+		s.bgMoviePath = ""
+		return
+	}
+	v := g.variants[s.galleryVarIdx]
+	if v.movie != "" {
+		s.bgMoviePath = s.assets.resolveVideo(v.movie)
+	} else {
+		s.bgMoviePath = ""
+	}
+}
+
 func (s *Session) renderGalleryCGView(dst *image.RGBA) {
 	fillRGBA(dst, color.RGBA{0, 0, 0, 255})
 	if s.galleryGroupIdx < 0 || s.galleryGroupIdx >= len(s.cgMetas) {

@@ -672,9 +672,9 @@ func (s *Session) handleUIClick1024(px, py int) (core.Step, error) {
 				s.playUIOkSE()
 			} else {
 				s.uiMode = uiGalleryCG
-				s.bgMoviePath = ""
 				s.playUICancelSE()
 			}
+			s.syncGalleryCGMovie()
 			s.dirty = true
 		}
 		return s.step, nil
@@ -712,6 +712,7 @@ func (s *Session) handleUIClick1024(px, py int) (core.Step, error) {
 						s.galleryGroupIdx = gi
 						s.galleryVarIdx = 0
 						s.uiMode = uiGalleryCGView
+						s.syncGalleryCGMovie()
 						s.dirty = true
 					}
 					return s.step, nil

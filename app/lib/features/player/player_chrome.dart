@@ -35,8 +35,6 @@ class PlayerStage extends ConsumerWidget {
         ref.watch(playerProvider.select((value) => value.height));
     final backlogActive =
         ref.watch(playerProvider.select((value) => value.backlogActive));
-    final hasBgMovie =
-        ref.watch(playerProvider.select((value) => value.bgMoviePath.isNotEmpty));
     // 有覆盖层时，舞台层不处理点击：这些层自己会接管命中。
     // 主界面（titleMenu）和影片也在这里面——标题按钮有自己的热区，
     // 影片只有"跳过"一个按钮；让舞台层同时响应会变成一次点击两处生效
@@ -238,14 +236,13 @@ class PlayerStage extends ConsumerWidget {
                       : 16 / 9,
                   child: Stack(
                     children: <Widget>[
-                      const BgMovieGate(),
+                      BgMovieGate(bus: notifier.frameBus),
                       // 帧位图走 FrameBus（ValueNotifier），不走 playerProvider：
                       // 30fps 的帧更新只重建 FrameSourceView 这一个 widget，
                       // 不会像以前那样每次合成都在全局 state 上惊动所有订阅者。
                       Positioned.fill(
                         child: FrameSourceView(
                           bus: notifier.frameBus,
-                          transparentBackground: hasBgMovie,
                         ),
                       ),
                       MapLayer(notifier: notifier),

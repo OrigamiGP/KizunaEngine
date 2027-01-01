@@ -1001,8 +1001,8 @@ func (s *Session) handleUIClick(px, py int) (core.Step, error) {
 				s.galleryVarIdx++
 			} else {
 				s.uiMode = uiGalleryCG
-				s.bgMoviePath = ""
 			}
+			s.syncGalleryCGMovie()
 			s.dirty = true
 		}
 		return s.step, nil
@@ -1075,6 +1075,7 @@ func (s *Session) handleUIClick(px, py int) (core.Step, error) {
 						s.galleryGroupIdx = gi
 						s.galleryVarIdx = 0
 						s.uiMode = uiGalleryCGView
+						s.syncGalleryCGMovie()
 						s.dirty = true
 					}
 					return s.step, nil

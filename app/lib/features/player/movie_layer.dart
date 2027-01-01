@@ -10,6 +10,7 @@ import 'package:kizuna_engine/l10n/app_localizations.dart';
 // 解码器换成 libmdk 以支持 MPEG-1。
 import 'package:video_player/video_player.dart';
 
+import 'frame_channel.dart';
 import 'player_notifier.dart';
 
 /// 影片播放层。
@@ -354,8 +355,13 @@ class MovieGate extends ConsumerWidget {
 ///  - 监听应用前后台生命周期，切后台立即暂停、回前台恢复，销毁时完整释放解码器。
 class BgMovieLayer extends StatefulWidget {
   final String path;
+  final VoidCallback? onFirstFrameReady;
 
-  const BgMovieLayer({super.key, required this.path});
+  const BgMovieLayer({
+    super.key,
+    required this.path,
+    this.onFirstFrameReady,
+  });
 
   @override
   State<BgMovieLayer> createState() => _BgMovieLayerState();
@@ -363,11 +369,17 @@ class BgMovieLayer extends StatefulWidget {
 
 class _BgMovieLayerState extends State<BgMovieLayer>
     with WidgetsBindingObserver {
+  // Poll ExoPlayer/libmdk playback position briefly after play() so we only
+  // swap textures once frame 0 has actually been rendered onto the surface.
+  static const Duration _firstFramePollStep = Duration(milliseconds: 16);
+  static const int _firstFrameMaxPolls = 16; // ~256ms upper bound
+
   VideoPlayerController? _controller;
-  VideoPlayerController? _pendingController;
+  VideoPlayerController? _incomingController;
   int _loadSeq = 0;
   bool _disposed = false;
   bool _appPaused = false;
+  bool _notifiedFirstFrame = false;
 
   @override
   void initState() {
@@ -384,13 +396,53 @@ class _BgMovieLayerState extends State<BgMovieLayer>
     }
   }
 
+  void _notifyReadyOnce() {
+    if (_disposed || _notifiedFirstFrame) {
+      return;
+    }
+    _notifiedFirstFrame = true;
+    widget.onFirstFrameReady?.call();
+  }
+
+  void _disposeLater(VideoPlayerController controller) {
+    // Wait until after the current frame finishes painting so Flutter never
+    // samples a Texture whose native controller was torn down mid-frame.
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      unawaited(controller.dispose().then<void>((_) {}, onError: (_) {}));
+    });
+  }
+
+  Future<void> _waitForFirstFrame(
+      VideoPlayerController controller, int seq) async {
+    for (var i = 0; i < _firstFrameMaxPolls; i++) {
+      if (_disposed || seq != _loadSeq) {
+        return;
+      }
+      try {
+        final pos = await controller.position;
+        if (pos != null && pos > Duration.zero) {
+          break;
+        }
+      } catch (_) {
+        break;
+      }
+      await Future<void>.delayed(_firstFramePollStep);
+    }
+    if (_disposed || seq != _loadSeq || !mounted) {
+      return;
+    }
+    try {
+      await WidgetsBinding.instance.endOfFrame;
+    } catch (_) {}
+  }
+
   Future<void> _open(String path) async {
     final seq = ++_loadSeq;
     // Cancel any earlier in-flight controller load without dropping the currently visible frame.
-    final prevPending = _pendingController;
-    _pendingController = null;
-    if (prevPending != null) {
-      unawaited(prevPending.dispose().then<void>((_) {}, onError: (_) {}));
+    final prevIncoming = _incomingController;
+    _incomingController = null;
+    if (prevIncoming != null) {
+      _disposeLater(prevIncoming);
     }
     VideoPlayerController? next;
     try {
@@ -398,11 +450,11 @@ class _BgMovieLayerState extends State<BgMovieLayer>
         File(path),
         videoPlayerOptions: VideoPlayerOptions(mixWithOthers: true),
       );
-      _pendingController = next;
+      _incomingController = next;
       await next.initialize();
       if (_disposed || seq != _loadSeq) {
-        if (identical(_pendingController, next)) {
-          _pendingController = null;
+        if (identical(_incomingController, next)) {
+          _incomingController = null;
         }
         await next.dispose();
         return;
@@ -412,26 +464,50 @@ class _BgMovieLayerState extends State<BgMovieLayer>
       if (!_appPaused) {
         await next.play();
       }
+      if (_disposed || seq != _loadSeq) {
+        if (identical(_incomingController, next)) {
+          _incomingController = null;
+        }
+        await next.dispose();
+        return;
+      }
+      // Mount incoming VideoPlayer underneath _controller so its Texture is
+      // attached and receives frame 0 before we uncover it.
+      if (mounted) {
+        setState(() {});
+      }
+      await _waitForFirstFrame(next, seq);
+      if (_disposed || seq != _loadSeq) {
+        if (identical(_incomingController, next)) {
+          _incomingController = null;
+        }
+        _disposeLater(next);
+        return;
+      }
       final old = _controller;
       _controller = next;
-      if (identical(_pendingController, next)) {
-        _pendingController = null;
+      if (identical(_incomingController, next)) {
+        _incomingController = null;
       }
       if (mounted) {
         setState(() {});
       }
+      _notifyReadyOnce();
       if (old != null) {
-        unawaited(old.dispose().then<void>((_) {}, onError: (_) {}));
+        _disposeLater(old);
       }
     } catch (error) {
       debugPrint('bgmovie: failed to play $path: $error');
-      if (identical(_pendingController, next)) {
-        _pendingController = null;
+      if (identical(_incomingController, next)) {
+        _incomingController = null;
       }
       if (next != null) {
         try {
           await next.dispose();
         } catch (_) {}
+      }
+      if (_controller == null && seq == _loadSeq) {
+        _notifyReadyOnce();
       }
     }
   }
@@ -443,14 +519,18 @@ class _BgMovieLayerState extends State<BgMovieLayer>
       return;
     }
     _appPaused = paused;
-    final controller = _controller;
-    if (controller == null || !controller.value.isInitialized) {
-      return;
-    }
-    if (paused) {
-      unawaited(controller.pause().then<void>((_) {}, onError: (_) {}));
-    } else {
-      unawaited(controller.play().then<void>((_) {}, onError: (_) {}));
+    for (final controller in <VideoPlayerController?>[
+      _controller,
+      _incomingController,
+    ]) {
+      if (controller == null || !controller.value.isInitialized) {
+        continue;
+      }
+      if (paused) {
+        unawaited(controller.pause().then<void>((_) {}, onError: (_) {}));
+      } else {
+        unawaited(controller.play().then<void>((_) {}, onError: (_) {}));
+      }
     }
   }
 
@@ -459,10 +539,10 @@ class _BgMovieLayerState extends State<BgMovieLayer>
     _disposed = true;
     _loadSeq++;
     WidgetsBinding.instance.removeObserver(this);
-    final pending = _pendingController;
-    _pendingController = null;
-    if (pending != null) {
-      unawaited(pending.dispose().then<void>((_) {}, onError: (_) {}));
+    final incoming = _incomingController;
+    _incomingController = null;
+    if (incoming != null) {
+      unawaited(incoming.dispose().then<void>((_) {}, onError: (_) {}));
     }
     final controller = _controller;
     _controller = null;
@@ -472,38 +552,176 @@ class _BgMovieLayerState extends State<BgMovieLayer>
     super.dispose();
   }
 
+  Widget _buildVideo(VideoPlayerController controller) {
+    return Center(
+      key: ObjectKey(controller),
+      child: AspectRatio(
+        aspectRatio: controller.value.aspectRatio > 0
+            ? controller.value.aspectRatio
+            : 16 / 9,
+        child: VideoPlayer(controller),
+      ),
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
-    final controller = _controller;
-    if (controller == null || !controller.value.isInitialized) {
+    final current = _controller;
+    final incoming = _incomingController;
+    final hasCurrent = current != null && current.value.isInitialized;
+    final hasIncoming = incoming != null && incoming.value.isInitialized;
+    if (!hasCurrent && !hasIncoming) {
       return const ColoredBox(color: Color(0xFF000000));
     }
+    // Render incoming video underneath current video so dynamic->dynamic
+    // switches never expose an uninitialized black texture frame.
     return ColoredBox(
       color: const Color(0xFF000000),
-      child: Center(
-        child: AspectRatio(
-          aspectRatio: controller.value.aspectRatio > 0
-              ? controller.value.aspectRatio
-              : 16 / 9,
-          child: VideoPlayer(controller),
-        ),
+      child: Stack(
+        fit: StackFit.expand,
+        children: <Widget>[
+          if (hasIncoming) _buildVideo(incoming),
+          if (hasCurrent) _buildVideo(current),
+        ],
       ),
     );
   }
 }
 
 /// 底层循环动态 CG 视频层的挂载点。
-class BgMovieGate extends ConsumerWidget {
-  const BgMovieGate({super.key});
+///
+/// 与 [FrameBus] 协同消除三类切换黑闪：
+/// - 静态 CG → 动态 CG：挂载期间先由前景保留旧静态帧垫底，等首帧就绪再揭开；
+/// - 动态 CG → 动态 CG：[BgMovieLayer] 双控制器叠层等新视频首帧就绪后再释放旧视频；
+/// - 动态 CG → 静态 CG：`bgMoviePath` 置空后暂留旧视频最后一帧，等前景新不透明静态帧
+///   实际绘制上屏（[FrameBus.opaqueFrameSeq] 递增）后再卸载视频层。
+class BgMovieGate extends ConsumerStatefulWidget {
+  final FrameBus bus;
+
+  const BgMovieGate({super.key, required this.bus});
 
   @override
-  Widget build(BuildContext context, WidgetRef ref) {
-    final path = ref.watch(playerProvider.select((value) => value.bgMoviePath));
-    if (path.isEmpty) {
+  ConsumerState<BgMovieGate> createState() => _BgMovieGateState();
+}
+
+class _BgMovieGateState extends ConsumerState<BgMovieGate> {
+  static const Duration _releaseFallbackDelay = Duration(milliseconds: 250);
+
+  String _mountedPath = '';
+  bool _waitingForOpaqueRelease = false;
+  int _releaseStartOpaqueSeq = 0;
+  Timer? _releaseTimer;
+
+  @override
+  void initState() {
+    super.initState();
+    widget.bus.opaqueFrameSeq.addListener(_onOpaqueFramePainted);
+    final initial = ref.read(playerProvider).bgMoviePath;
+    if (initial.isNotEmpty) {
+      _mountedPath = initial;
+      widget.bus.bgMovieFirstFrameReady.value = false;
+      widget.bus.bgMovieMounted.value = true;
+    }
+  }
+
+  @override
+  void didUpdateWidget(covariant BgMovieGate oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.bus != widget.bus) {
+      oldWidget.bus.opaqueFrameSeq.removeListener(_onOpaqueFramePainted);
+      widget.bus.opaqueFrameSeq.addListener(_onOpaqueFramePainted);
+    }
+  }
+
+  @override
+  void dispose() {
+    _releaseTimer?.cancel();
+    _releaseTimer = null;
+    widget.bus.opaqueFrameSeq.removeListener(_onOpaqueFramePainted);
+    super.dispose();
+  }
+
+  void _onPathChanged(String next) {
+    if (!mounted) {
+      return;
+    }
+    if (next.isNotEmpty) {
+      _releaseTimer?.cancel();
+      _releaseTimer = null;
+      _waitingForOpaqueRelease = false;
+      final wasEmpty = _mountedPath.isEmpty;
+      if (wasEmpty) {
+        widget.bus.bgMovieFirstFrameReady.value = false;
+      }
+      widget.bus.bgMovieMounted.value = true;
+      if (_mountedPath != next) {
+        setState(() {
+          _mountedPath = next;
+        });
+      }
+      return;
+    }
+    if (_mountedPath.isEmpty) {
+      return;
+    }
+    // Hold the last video frame underneath until FrameSourceView paints the
+    // replacement opaque static CG (or safety timeout elapses).
+    _waitingForOpaqueRelease = true;
+    _releaseStartOpaqueSeq = widget.bus.opaqueFrameSeq.value;
+    _releaseTimer?.cancel();
+    _releaseTimer = Timer(_releaseFallbackDelay, _finishRelease);
+  }
+
+  void _onOpaqueFramePainted() {
+    if (!_waitingForOpaqueRelease) {
+      return;
+    }
+    if (widget.bus.opaqueFrameSeq.value > _releaseStartOpaqueSeq) {
+      _finishRelease();
+    }
+  }
+
+  void _finishRelease() {
+    _releaseTimer?.cancel();
+    _releaseTimer = null;
+    _waitingForOpaqueRelease = false;
+    if (!mounted) {
+      return;
+    }
+    widget.bus.bgMovieMounted.value = false;
+    widget.bus.bgMovieFirstFrameReady.value = false;
+    if (_mountedPath.isNotEmpty) {
+      setState(() {
+        _mountedPath = '';
+      });
+    }
+  }
+
+  void _onFirstFrameReady() {
+    if (!mounted || _mountedPath.isEmpty) {
+      return;
+    }
+    widget.bus.bgMovieFirstFrameReady.value = true;
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    ref.listen<String>(
+      playerProvider.select((value) => value.bgMoviePath),
+      (previous, next) {
+        if (next != previous) {
+          _onPathChanged(next);
+        }
+      },
+    );
+    if (_mountedPath.isEmpty) {
       return const SizedBox.shrink();
     }
     return Positioned.fill(
-      child: BgMovieLayer(path: path),
+      child: BgMovieLayer(
+        path: _mountedPath,
+        onFirstFrameReady: _onFirstFrameReady,
+      ),
     );
   }
 }

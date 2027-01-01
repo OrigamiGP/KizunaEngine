@@ -114,6 +114,10 @@ void clearTextLayoutCache() => _textLayoutCache.dispose();
 class FramePainter extends CustomPainter {
   final ui.Image? image;
 
+  /// 静态 CG → 动态 CG 过渡期间的临时静态底图：底层视频首帧尚未解码就绪时
+  /// 先画在当前透明前景帧之下，彻底消除黑闪。
+  final ui.Image? coverImage;
+
   /// 与 [image] 或底层 GPU 表面配套的文字覆盖层（引擎坐标系）。
   final List<TextRun> runs;
 
@@ -121,11 +125,12 @@ class FramePainter extends CustomPainter {
   final int canvasWidth;
   final int canvasHeight;
 
-  /// 为 true 时不填充黑底，供叠加在底层 GPU Texture(textureId) 之上使用。
+  /// 为 true 时不填充黑底，供叠加在底层 GPU Texture(textureId) 或 BgMovieLayer 之上使用。
   final bool transparentBackground;
 
   const FramePainter(
     this.image, {
+    this.coverImage,
     this.runs = const <TextRun>[],
     this.canvasWidth = 0,
     this.canvasHeight = 0,
@@ -134,9 +139,19 @@ class FramePainter extends CustomPainter {
 
   @override
   void paint(Canvas canvas, Size size) {
-    if (!transparentBackground) {
+    if (!transparentBackground && coverImage == null) {
       canvas.drawRect(
           Offset.zero & size, Paint()..color = const Color(0xFF000000));
+    }
+    final cover = coverImage;
+    if (cover != null) {
+      paintImage(
+        canvas: canvas,
+        rect: Offset.zero & size,
+        image: cover,
+        fit: BoxFit.contain,
+        filterQuality: FilterQuality.medium,
+      );
     }
     final img = image;
     var logicalWidth = canvasWidth;
@@ -259,6 +274,7 @@ class FramePainter extends CustomPainter {
   @override
   bool shouldRepaint(FramePainter oldDelegate) =>
       oldDelegate.image != image ||
+      oldDelegate.coverImage != coverImage ||
       oldDelegate.canvasWidth != canvasWidth ||
       oldDelegate.canvasHeight != canvasHeight ||
       oldDelegate.transparentBackground != transparentBackground ||
@@ -454,8 +470,22 @@ class FrameSourceView extends StatefulWidget {
   State<FrameSourceView> createState() => _FrameSourceViewState();
 }
 
+bool _isOpaqueSceneFrame(Uint8List bytes, int width, int height) {
+  if (width <= 0 || height <= 0 || bytes.length < width * 4) {
+    return true;
+  }
+  // bgMovie 透明前景帧会把整张画布 clear 为 alpha=0（仅底部绘制对话框/提示栏），
+  // 静态场景帧始终以 alpha=255 铺底；抽检顶行左/中/右 3 像素即可 O(1) 精确区分。
+  final aLeft = bytes[3];
+  final aMid = bytes[((width ~/ 2) * 4) + 3];
+  final aRight = bytes[((width - 1) * 4) + 3];
+  return aLeft >= 250 && aMid >= 250 && aRight >= 250;
+}
+
 class _FrameSourceViewState extends State<FrameSourceView> {
   ui.Image? _image;
+  ui.Image? _holdOpaqueImage;
+  bool _isCurrentOpaque = true;
   int? _decodedBitmap;
   Uint8List? _pending;
   int _pendingWidth = 0;
@@ -490,13 +520,35 @@ class _FrameSourceViewState extends State<FrameSourceView> {
     _onFrame();
   }
 
+  void _replaceFrame(ui.Image? nextImg, {required bool isOpaque}) {
+    final oldImage = _image;
+    final oldHold = _holdOpaqueImage;
+    _image = nextImg;
+    _isCurrentOpaque = isOpaque;
+    if (nextImg == null) {
+      _holdOpaqueImage = null;
+    } else if (isOpaque) {
+      _holdOpaqueImage = nextImg;
+    }
+    if (oldImage != null &&
+        !identical(oldImage, _image) &&
+        !identical(oldImage, _holdOpaqueImage)) {
+      oldImage.dispose();
+    }
+    if (oldHold != null &&
+        !identical(oldHold, oldImage) &&
+        !identical(oldHold, _image) &&
+        !identical(oldHold, _holdOpaqueImage)) {
+      oldHold.dispose();
+    }
+  }
+
   @override
   void dispose() {
     widget.bus.frame.removeListener(_onFrame);
     _report(false);
     _bus = null;
-    _image?.dispose();
-    _image = null;
+    _replaceFrame(null, isOpaque: true);
     super.dispose();
   }
 
@@ -556,9 +608,7 @@ class _FrameSourceViewState extends State<FrameSourceView> {
           _decodedBitmap = _pendingBitmap;
           _pending = null;
           _imageRuns = _pendingRuns;
-          final old = _image;
-          _image = null;
-          old?.dispose();
+          _replaceFrame(null, isOpaque: true);
           if (mounted) {
             setState(() {});
           }
@@ -566,6 +616,7 @@ class _FrameSourceViewState extends State<FrameSourceView> {
         }
         final decodedBitmap = _pendingBitmap;
         final decodedRuns = _pendingRuns;
+        final isOpaque = _isOpaqueSceneFrame(bytes, width, height);
         final ui.Image img;
         _bus?.setDecodingBuffer(bytes);
         try {
@@ -581,12 +632,20 @@ class _FrameSourceViewState extends State<FrameSourceView> {
           return;
         }
         // 总是立即上屏刚解码完成的帧，不丢弃已完成工作，杜绝 60fps 流水线饥饿掉帧。
-        final old = _image;
-        _image = img;
+        _replaceFrame(img, isOpaque: isOpaque);
         _imageRuns = (_pendingBitmap == decodedBitmap) ? _pendingRuns : decodedRuns;
         _decodedBitmap = decodedBitmap;
-        old?.dispose();
         setState(() {});
+        if (isOpaque) {
+          final bus = _bus;
+          if (bus != null) {
+            WidgetsBinding.instance.addPostFrameCallback((_) {
+              if (mounted && identical(_bus, bus)) {
+                bus.opaqueFrameSeq.value = bus.opaqueFrameSeq.value + 1;
+              }
+            });
+          }
+        }
         if (_pendingBitmap == decodedBitmap && identical(_pendingRuns, _imageRuns)) {
           _pending = null;
           return;
@@ -633,14 +692,32 @@ class _FrameSourceViewState extends State<FrameSourceView> {
             ],
           );
         }
-        return RepaintBoundary(
-          child: CustomPaint(
-            painter: FramePainter(
-              _image,
-              runs: _imageRuns,
-              transparentBackground: widget.transparentBackground,
-            ),
-          ),
+        return ValueListenableBuilder<bool>(
+          valueListenable: widget.bus.bgMovieMounted,
+          builder: (context, bgMounted, _) {
+            return ValueListenableBuilder<bool>(
+              valueListenable: widget.bus.bgMovieFirstFrameReady,
+              builder: (context, movieReady, _) {
+                final hasBg = widget.transparentBackground || bgMounted;
+                final cover = (hasBg &&
+                        !movieReady &&
+                        !_isCurrentOpaque &&
+                        _holdOpaqueImage != null)
+                    ? _holdOpaqueImage
+                    : null;
+                return RepaintBoundary(
+                  child: CustomPaint(
+                    painter: FramePainter(
+                      _image,
+                      coverImage: cover,
+                      runs: _imageRuns,
+                      transparentBackground: hasBg,
+                    ),
+                  ),
+                );
+              },
+            );
+          },
         );
       },
     );

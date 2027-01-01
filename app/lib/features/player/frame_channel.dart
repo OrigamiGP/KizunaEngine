@@ -113,6 +113,16 @@ class FrameBus {
   final ValueNotifier<List<TextRun>> gpuRuns =
       ValueNotifier<List<TextRun>>(const <TextRun>[]);
 
+  /// 底层循环动态 CG 视频层当前是否挂载在舞台下层（含退出到静态 CG 的交接期）。
+  final ValueNotifier<bool> bgMovieMounted = ValueNotifier<bool>(false);
+
+  /// 底层循环动态 CG 视频层是否已真正产出首帧（未就绪前由前景静态帧垫底，避免黑闪）。
+  final ValueNotifier<bool> bgMovieFirstFrameReady = ValueNotifier<bool>(false);
+
+  /// 前景 FrameSourceView 每次把一张新的不透明静态帧绘制上屏后递增，
+  /// 通知 BgMovieGate 可以安全卸载底层视频而不会露出黑底。
+  final ValueNotifier<int> opaqueFrameSeq = ValueNotifier<int>(0);
+
   void attachGpuSurface({
     required int textureId,
     required int canvasWidth,
@@ -215,5 +225,8 @@ class FrameBus {
     frame.dispose();
     gpuSurface.dispose();
     gpuRuns.dispose();
+    bgMovieMounted.dispose();
+    bgMovieFirstFrameReady.dispose();
+    opaqueFrameSeq.dispose();
   }
 }
