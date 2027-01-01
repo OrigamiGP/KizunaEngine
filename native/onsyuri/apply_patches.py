@@ -148,6 +148,52 @@ def patch_sound_video_audio(root: pathlib.Path) -> None:
     p.write_text(src, encoding="utf-8")
 
 
+def patch_gloval_savedir(root: pathlib.Path) -> None:
+    """Ensure gloval.sav is loaded from save_dir once savedir + globalon are active.
+
+    Upstream defineresetCommand() tries to read gloval.sav before *define executes
+    `savedir "savedata"`, so on first launch save_dir is still NULL and
+    savedata/gloval.sav is skipped (and then overwritten by *firstsetting on exit).
+    """
+    p = root / "src/onsyuri/ScriptParser_command.cpp"
+    src = p.read_text(encoding="utf-8")
+    src = replace_once(
+        src,
+        "int ScriptParser::globalonCommand()\n"
+        "{\n"
+        "    if ( current_mode != DEFINE_MODE )\n"
+        "        errorAndExit( \"globalon: not in the define section\" );\n"
+        "    globalon_flag = true;\n"
+        "    \n"
+        "    return RET_CONTINUE;\n"
+        "}",
+        "int ScriptParser::globalonCommand()\n"
+        "{\n"
+        "    if ( current_mode != DEFINE_MODE )\n"
+        "        errorAndExit( \"globalon: not in the define section\" );\n"
+        "    globalon_flag = true;\n"
+        "    if ( loadFileIOBuf( \"gloval.sav\" ) > 0 )\n"
+        "        readVariables( script_h.global_variable_border, script_h.variable_range );\n"
+        "    \n"
+        "    return RET_CONTINUE;\n"
+        "}",
+        "ScriptParser_command.cpp globalonCommand load gloval.sav",
+    )
+    src = replace_once(
+        src,
+        "        script_h.setSaveDir(save_dir);\n"
+        "        setStr(&save_dir_envdata, path);\n"
+        "    }",
+        "        script_h.setSaveDir(save_dir);\n"
+        "        setStr(&save_dir_envdata, path);\n"
+        "        if ( globalon_flag && loadFileIOBuf( \"gloval.sav\" ) > 0 )\n"
+        "            readVariables( script_h.global_variable_border, script_h.variable_range );\n"
+        "    }",
+        "ScriptParser_command.cpp savedirCommand reload gloval.sav if globalon",
+    )
+    p.write_text(src, encoding="utf-8")
+
+
 def patch_sdl2_ndk27(root: pathlib.Path) -> None:
     p = root / "thirdparty/port/SDL2-2.26.3/src/sensor/android/SDL_androidsensor.c"
     if not p.is_file():
@@ -168,6 +214,7 @@ def main() -> int:
     patch_main_jni(root)
     patch_event_audio_lifecycle(root)
     patch_sound_video_audio(root)
+    patch_gloval_savedir(root)
     patch_sdl2_ndk27(root)
     print(f"Successfully applied KizunaEngine patches to {root}")
     return 0
