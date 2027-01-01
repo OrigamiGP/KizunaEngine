@@ -9,6 +9,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"unicode/utf16"
 	"unsafe"
@@ -650,6 +651,19 @@ func TestClassic1024ShirabeProfile(t *testing.T) {
 	}), 0o644); err != nil {
 		t.Fatal(err)
 	}
+	if err := os.WriteFile(filepath.Join(dir, "Se.arc"), buildTestArc(map[string][]byte{
+		"SYS01.ogg": []byte("OggS-ok"),
+		"SYS02.ogg": []byte("OggS-cancel"),
+		"SYS03.ogg": []byte("OggS-cursor"),
+	}), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "SysVoice.arc"), buildTestArc(map[string][]byte{
+		"title_a.ogg":  []byte("OggS-title"),
+		"config_a.ogg": []byte("OggS-config"),
+	}), 0o644); err != nil {
+		t.Fatal(err)
+	}
 
 	s := New()
 	defer s.Close()
@@ -709,11 +723,47 @@ func TestClassic1024ShirabeProfile(t *testing.T) {
 		t.Fatalf("Shirabe ComposeImages R/B pre-swap failed")
 	}
 
-	// Exercise multi-page config (System/Text/Sound/Shortcut/Save/Load) and CastOff var[200] persistence.
+	// Exercise multi-page config (System/Text/Sound/Shortcut/Save/Load), UI SEs, SysVoice, and CastOff var[200] persistence.
 	s.enterTitle()
+	titleEvs := s.Audio()
+	hasTitleVoice := false
+	for _, ev := range titleEvs {
+		if ev.Kind == audioKindVoice && ev.Channel == audioChVoice && strings.HasSuffix(ev.Path, "title_a.ogg") {
+			hasTitleVoice = true
+		}
+	}
+	if !hasTitleVoice {
+		t.Fatalf("expected title_a.ogg system voice on enterTitle(), got %+v", titleEvs)
+	}
+
+	// ptrMove over first title button triggers cursor SE (SYS03.ogg) on isolated UI SE ring;
+	// ptrPress must NOT double-trigger cursor SE.
+	_, _ = s.Pointer(ptrMove, 800, 60)
+	hoverEvs := s.Audio()
+	if len(hoverEvs) != 1 || hoverEvs[0].Channel < audioChUISERingBase || !strings.HasSuffix(hoverEvs[0].Path, "sys03.ogg") {
+		t.Fatalf("expected SYS03.ogg hover SE on isolated ring, got %+v", hoverEvs)
+	}
+	_, _ = s.Pointer(ptrPress, 800, 110)
+	if pressEvs := s.Audio(); len(pressEvs) != 0 {
+		t.Fatalf("ptrPress must not emit hover SE, got %+v", pressEvs)
+	}
+
 	_, _ = s.SelectTitleItem("config")
 	if s.uiMode != uiConfigSystem {
 		t.Fatalf("expected uiConfigSystem, got %d", s.uiMode)
+	}
+	cfgEvs := s.Audio()
+	var hasOkSE, hasCfgVoice bool
+	for _, ev := range cfgEvs {
+		if ev.Kind == audioKindSE && ev.Channel >= audioChUISERingBase && strings.HasSuffix(ev.Path, "sys01.ogg") {
+			hasOkSE = true
+		}
+		if ev.Kind == audioKindVoice && ev.Channel == audioChVoice && strings.HasSuffix(ev.Path, "config_a.ogg") {
+			hasCfgVoice = true
+		}
+	}
+	if !hasOkSE || !hasCfgVoice {
+		t.Fatalf("expected SYS01.ogg click SE + config_a.ogg voice on config open, got %+v", cfgEvs)
 	}
 	_, _ = s.Pointer(ptrTap, 820, 626) // 裸 -> var[200]=1
 	if s.castoffState != 1 || s.vars[200] != 1 {
@@ -734,6 +784,12 @@ func TestClassic1024ShirabeProfile(t *testing.T) {
 	_, _ = s.Pointer(ptrTap, 680, 20) // Load tab
 	if s.uiMode != uiLoad {
 		t.Fatalf("expected uiLoad, got %d", s.uiMode)
+	}
+	_ = s.Audio()
+	_, _ = s.Pointer(ptrTap, 180, 200) // Empty load slot -> cancel/error SYS02.ogg
+	emptyEvs := s.Audio()
+	if len(emptyEvs) != 1 || emptyEvs[0].Channel < audioChUISERingBase || !strings.HasSuffix(emptyEvs[0].Path, "sys02.ogg") {
+		t.Fatalf("expected SYS02.ogg error SE on empty load slot, got %+v", emptyEvs)
 	}
 	_, _ = s.Compose(unsafe.Pointer(&buf[0]), len(buf))
 	// Ensure startNewGame keeps persisted castoffState in var[200]!

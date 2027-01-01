@@ -614,7 +614,7 @@ func (s *Session) renderConfigSaveLoad1024(dst *image.RGBA) {
 
 // --- 1024x768 Pointer Hover & Click Dispatch ---
 
-func (s *Session) updateUIHover1024(px, py int) {
+func (s *Session) updateUIHover1024(px, py int, playHover bool) {
 	hov := -1
 	switch s.uiMode {
 	case uiGalleryCG:
@@ -656,6 +656,9 @@ func (s *Session) updateUIHover1024(px, py int) {
 	if hov != s.uiHover {
 		s.uiHover = hov
 		s.dirty = true
+		if playHover && hov >= 0 {
+			s.playUICursorSE()
+		}
 	}
 }
 
@@ -666,9 +669,11 @@ func (s *Session) handleUIClick1024(px, py int) (core.Step, error) {
 			g := s.cgMetas[s.galleryGroupIdx]
 			if s.galleryVarIdx+1 < len(g.variants) {
 				s.galleryVarIdx++
+				s.playUIOkSE()
 			} else {
 				s.uiMode = uiGalleryCG
 				s.bgMoviePath = ""
+				s.playUICancelSE()
 			}
 			s.dirty = true
 		}
@@ -679,6 +684,7 @@ func (s *Session) handleUIClick1024(px, py int) (core.Step, error) {
 	if s.uiMode == uiGalleryCG || s.uiMode == uiGalleryReplay || s.uiMode == uiGalleryBGM {
 		// Top-right 戻る at (854, 21, 124x37)
 		if px >= 845 && px <= 990 && py >= 12 && py <= 66 {
+			s.playUICancelSE()
 			s.closeUI()
 			return s.step, nil
 		}

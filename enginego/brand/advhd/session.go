@@ -33,12 +33,14 @@ const (
 	optSkipOverlay      = uint32(1)
 	optAutoMode         = uint32(2)
 
-	audioNoTarget     = uint32(0xFFFFFFFF)
-	audioChBGM        = uint32(1)
-	audioChVoice      = uint32(2)
-	audioChSELoopBase = uint32(50)
-	audioChSEBase     = uint32(100)
-	audioChSEMax      = uint32(8)
+	audioNoTarget       = uint32(0xFFFFFFFF)
+	audioChBGM          = uint32(1)
+	audioChVoice        = uint32(2)
+	audioChSELoopBase   = uint32(50)
+	audioChSEBase       = uint32(100)
+	audioChSEMax        = uint32(8)
+	audioChUISERingBase = uint32(150)
+	audioChUISERingMax  = uint32(8)
 
 	maxBacklogEntries = 400
 )
@@ -133,6 +135,14 @@ type Session struct {
 	nextLoopCh        uint32
 	seSlot            uint32
 	audioQueue        []core.AudioEvent
+	sysOkSE           string
+	sysCancelSE       string
+	sysCursorSE       string
+	sysQuickSE        string
+	sysTitleVoices    []string
+	sysConfigVoices   []string
+	uiSERing          uint32
+	sysVoiceSeq       uint64
 	masterVol         float64
 	bgmVol            float64
 	seVol             float64
@@ -220,6 +230,8 @@ func (s *Session) OpenExtras(dir string, _ []string, cacheDir string) (core.Info
 	s.classic1024 = s.screenW == 1024 && s.screenH == 768 && !s.shirabe1024
 	s.gameTitle = st.detectGameTitle()
 	s.titleBGM = st.detectTitleBGM()
+	s.sysOkSE, s.sysCancelSE, s.sysCursorSE, s.sysQuickSE, s.sysTitleVoices, s.sysConfigVoices = st.detectSystemAudio()
+	s.sysVoiceSeq = uint64(time.Now().UnixNano())
 	s.loadGlobalState()
 	s.loadConfig()
 	s.buildCatalogs()
@@ -298,6 +310,7 @@ func (s *Session) enterTitle() {
 	if s.titleBGM != "" {
 		s.playBGM(s.titleBGM)
 	}
+	s.playSysVoice(s.sysTitleVoices)
 }
 
 func (s *Session) returnToReplayGallery() {
@@ -334,6 +347,8 @@ func (s *Session) returnToTitle() {
 }
 
 func (s *Session) openUI(mode int, returnToTitle bool) {
+	wasConfig := s.uiMode == uiConfigSystem || s.uiMode == uiConfigText || s.uiMode == uiConfigSound || s.uiMode == uiConfigShortcut
+	isConfig := mode == uiConfigSystem || mode == uiConfigText || mode == uiConfigSound || mode == uiConfigShortcut
 	s.uiReturnToTitle = returnToTitle
 	s.inTitle = false
 	s.uiMode = mode
@@ -344,6 +359,9 @@ func (s *Session) openUI(mode int, returnToTitle bool) {
 	}
 	s.step = core.StepAwaitInput
 	s.dirty = true
+	if isConfig && !wasConfig {
+		s.playSysVoice(s.sysConfigVoices)
+	}
 }
 
 func (s *Session) closeUI() {
@@ -374,6 +392,7 @@ func (s *Session) closeUI() {
 
 func (s *Session) startNewGame() (core.Step, error) {
 	s.stopAudioAll()
+	s.playUIOkSE()
 	s.clearAnimations()
 	s.clearLayers()
 	clear(s.vars)
@@ -420,6 +439,7 @@ func (s *Session) startReplay(idx int) (core.Step, error) {
 	}
 	rep := s.replays[idx]
 	s.stopAudioAll()
+	s.playUIOkSE()
 	s.clearAnimations()
 	s.clearLayers()
 	clear(s.vars)
@@ -503,6 +523,7 @@ func (s *Session) Choose(index uint32) (core.Step, error) {
 	s.choices = nil
 	s.choiceHover = -1
 	s.dirty = true
+	s.playUIOkSE()
 	if ch.JumpInside {
 		s.jumpTo(ch.JumpOff)
 	} else if ch.TargetFile != "" {
@@ -540,6 +561,7 @@ func (s *Session) SelectTitleItem(key string) (core.Step, error) {
 	case "start":
 		return s.startNewGame()
 	case "load":
+		s.playUIOkSE()
 		s.openUI(uiLoad, true)
 		return s.step, nil
 	case "continue":
@@ -553,10 +575,15 @@ func (s *Session) SelectTitleItem(key string) (core.Step, error) {
 			}
 		}
 		if best >= 0 {
-			return s.Load(uint32(best))
+			step, err := s.Load(uint32(best))
+			if err == nil {
+				s.playUIOkSE()
+			}
+			return step, err
 		}
 		return s.startNewGame()
 	case "config":
+		s.playUIOkSE()
 		if s.classic1024 || s.shirabe1024 {
 			s.openUI(uiConfigSystem, true)
 		} else {
@@ -566,6 +593,7 @@ func (s *Session) SelectTitleItem(key string) (core.Step, error) {
 	case "patch01", "patch02":
 		if s.assets.hasScript(key) {
 			s.stopAudioAll()
+			s.playUIOkSE()
 			s.clearAnimations()
 			s.clearLayers()
 			clear(s.vars)
@@ -592,23 +620,29 @@ func (s *Session) SelectTitleItem(key string) (core.Step, error) {
 		return s.step, nil
 	case "museum":
 		// 1:1 original Title -> GALLERY 5-button submenu in place!
+		s.playUIOkSE()
 		s.titleSubmenu = true
 		s.titleHover = -1
 		s.dirty = true
 		return s.step, nil
 	case "gallery_cg":
+		s.playUIOkSE()
 		s.openUI(uiGalleryCG, true)
 		return s.step, nil
 	case "gallery_replay":
+		s.playUIOkSE()
 		s.openUI(uiGalleryReplay, true)
 		return s.step, nil
 	case "gallery_bgm":
+		s.playUIOkSE()
 		s.openUI(uiGalleryBGM, true)
 		return s.step, nil
 	case "gallery_nms":
+		s.playUIOkSE()
 		s.openUI(uiGalleryReplay, true)
 		return s.step, nil
 	case "gallery_back":
+		s.playUICancelSE()
 		s.titleSubmenu = false
 		s.titleHover = -1
 		s.dirty = true
@@ -626,22 +660,26 @@ func (s *Session) Pointer(op uint32, x, y int32) (core.Step, error) {
 
 	if op == ptrRightClick {
 		if s.uiMode == uiGalleryCGView {
+			s.playUICancelSE()
 			s.uiMode = uiGalleryCG
 			s.bgMoviePath = ""
 			s.dirty = true
 			return s.step, nil
 		}
 		if s.uiMode != uiNone {
+			s.playUICancelSE()
 			s.closeUI()
 			return s.step, nil
 		}
 		if s.inTitle && s.titleSubmenu {
+			s.playUICancelSE()
 			s.titleSubmenu = false
 			s.titleHover = -1
 			s.dirty = true
 			return s.step, nil
 		}
 		if !s.inTitle && s.msgVisible {
+			s.playUICancelSE()
 			s.hideMsgBox = !s.hideMsgBox
 			s.dirty = true
 		}
@@ -676,8 +714,9 @@ func (s *Session) Pointer(op uint32, x, y int32) (core.Step, error) {
 		}
 	}
 
-	// Hover tracking
+	// Hover tracking (emit cursor SE only on ptrMove, never ptrPress, to avoid double click+hover audio on touch)
 	if op == ptrMove || op == ptrPress {
+		playHover := op == ptrMove
 		if s.inTitle {
 			btns := s.activeTitleButtons()
 			hov := -1
@@ -690,11 +729,14 @@ func (s *Session) Pointer(op uint32, x, y int32) (core.Step, error) {
 			if hov != s.titleHover {
 				s.titleHover = hov
 				s.dirty = true
+				if playHover && hov >= 0 {
+					s.playUICursorSE()
+				}
 			}
 			return s.step, nil
 		}
 		if s.uiMode != uiNone {
-			s.updateUIHover(px, py)
+			s.updateUIHover(px, py, playHover)
 			if op == ptrPress {
 				if s.shirabe1024 {
 					if s.uiMode == uiConfigText {
@@ -726,6 +768,9 @@ func (s *Session) Pointer(op uint32, x, y int32) (core.Step, error) {
 			if hov != s.choiceHover {
 				s.choiceHover = hov
 				s.dirty = true
+				if playHover && hov >= 0 {
+					s.playUICursorSE()
+				}
 			}
 			return s.step, nil
 		}
@@ -756,6 +801,9 @@ func (s *Session) Pointer(op uint32, x, y int32) (core.Step, error) {
 			if hov != s.toolbarHover {
 				s.toolbarHover = hov
 				s.dirty = true
+				if playHover && hov >= 0 {
+					s.playUICursorSE()
+				}
 			}
 		}
 		return s.step, nil
@@ -808,31 +856,50 @@ func (s *Session) handleToolbarAction(act string) (core.Step, error) {
 	switch act {
 	case "qsave":
 		_ = s.Save(0, "快速存档")
+		s.playUIQuickSE()
 	case "qload":
-		return s.Load(0)
+		step, err := s.Load(0)
+		if err == nil {
+			s.playUIQuickSE()
+		} else {
+			s.playUICancelSE()
+		}
+		return step, err
 	case "save":
+		s.playUIOkSE()
 		s.openUI(uiSave, false)
 	case "load":
+		s.playUIOkSE()
 		s.openUI(uiLoad, false)
 	case "lock":
+		s.playUIOkSE()
 		s.msgLocked = !s.msgLocked
 		s.dirty = true
 	case "auto":
+		s.playUIOkSE()
 		s.requestHost("auto")
 	case "skip":
+		s.playUIOkSE()
 		s.requestHost("skip")
 	case "backlog", "prev":
+		s.playUIOkSE()
 		s.requestHost("backlog")
 	case "voice":
 		if s.lastVoice != "" {
 			s.playVoice(s.lastVoice)
+		} else {
+			s.playUICancelSE()
 		}
 	case "hide":
 		if !s.msgLocked {
+			s.playUICancelSE()
 			s.hideMsgBox = true
 			s.dirty = true
+		} else {
+			s.playUICancelSE()
 		}
 	case "config":
+		s.playUIOkSE()
 		if s.classic1024 || s.shirabe1024 {
 			s.openUI(uiConfigSystem, false)
 		} else {
@@ -844,13 +911,13 @@ func (s *Session) handleToolbarAction(act string) (core.Step, error) {
 	return s.step, nil
 }
 
-func (s *Session) updateUIHover(px, py int) {
+func (s *Session) updateUIHover(px, py int, playHover bool) {
 	if s.shirabe1024 {
-		s.updateUIHoverShirabe(px, py)
+		s.updateUIHoverShirabe(px, py, playHover)
 		return
 	}
 	if s.classic1024 {
-		s.updateUIHover1024(px, py)
+		s.updateUIHover1024(px, py, playHover)
 		return
 	}
 	hov := -1
@@ -884,6 +951,9 @@ func (s *Session) updateUIHover(px, py int) {
 	if hov != s.uiHover {
 		s.uiHover = hov
 		s.dirty = true
+		if playHover && hov >= 0 {
+			s.playUICursorSE()
+		}
 	}
 }
 
@@ -1324,6 +1394,53 @@ func (s *Session) playSE(slot, name string, loop bool) {
 		Volume:  s.masterVol * s.seVol,
 		Loop:    loop,
 		Channel: ch,
+		Group:   audioNoTarget,
+	})
+}
+
+func (s *Session) playUISE(name string) {
+	if s.assets == nil || name == "" {
+		return
+	}
+	p, err := s.assets.materializeAudio(name)
+	if err != nil {
+		return
+	}
+	ch := audioChUISERingBase + (s.uiSERing % audioChUISERingMax)
+	s.uiSERing++
+	s.audioQueue = append(s.audioQueue, core.AudioEvent{
+		Kind:    audioKindSE,
+		Path:    p,
+		Volume:  s.masterVol * s.seVol,
+		Loop:    false,
+		Channel: ch,
+		Group:   audioNoTarget,
+	})
+}
+
+func (s *Session) playUIOkSE()     { s.playUISE(s.sysOkSE) }
+func (s *Session) playUICancelSE() { s.playUISE(s.sysCancelSE) }
+func (s *Session) playUICursorSE() { s.playUISE(s.sysCursorSE) }
+func (s *Session) playUIQuickSE()  { s.playUISE(s.sysQuickSE) }
+
+// playSysVoice plays a random heroine system voice (SysVoice.arc title_*/config_*)
+// without overwriting s.lastVoice used by dialogue voice replay.
+func (s *Session) playSysVoice(list []string) {
+	if s.assets == nil || len(list) == 0 {
+		return
+	}
+	s.sysVoiceSeq = s.sysVoiceSeq*6364136223846793005 + 1442695040888963407
+	name := list[int((s.sysVoiceSeq>>32)%uint64(len(list)))]
+	p, err := s.assets.materializeAudio(name)
+	if err != nil {
+		return
+	}
+	s.audioQueue = append(s.audioQueue, core.AudioEvent{
+		Kind:    audioKindVoice,
+		Path:    p,
+		Volume:  s.masterVol * s.voiceVol,
+		Loop:    false,
+		Channel: audioChVoice,
 		Group:   audioNoTarget,
 	})
 }

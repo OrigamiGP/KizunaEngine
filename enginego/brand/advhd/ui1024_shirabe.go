@@ -1059,7 +1059,7 @@ func (s *Session) handleShirabeSliderAt(px, py int, list []shirabeSliderSpec) bo
 	return false
 }
 
-func (s *Session) updateUIHoverShirabe(px, py int) {
+func (s *Session) updateUIHoverShirabe(px, py int, playHover bool) {
 	hov := -1
 	switch s.uiMode {
 	case uiGalleryCG, uiGalleryReplay:
@@ -1090,6 +1090,9 @@ func (s *Session) updateUIHoverShirabe(px, py int) {
 	if hov != s.uiHover {
 		s.uiHover = hov
 		s.dirty = true
+		if playHover && hov >= 0 {
+			s.playUICursorSE()
+		}
 	}
 }
 
@@ -1100,9 +1103,11 @@ func (s *Session) handleUIClickShirabe(px, py int) (core.Step, error) {
 			g := s.cgMetas[s.galleryGroupIdx]
 			if s.galleryVarIdx+1 < len(g.variants) {
 				s.galleryVarIdx++
+				s.playUIOkSE()
 			} else {
 				s.uiMode = uiGalleryCG
 				s.bgMoviePath = ""
+				s.playUICancelSE()
 			}
 			s.dirty = true
 		}
@@ -1114,29 +1119,34 @@ func (s *Session) handleUIClickShirabe(px, py int) (core.Step, error) {
 		// Top bar tabs (y=0..42)
 		if py >= 0 && py <= 44 {
 			if px >= 25 && px < 129 {
+				s.playUIOkSE()
 				s.uiMode = uiGalleryReplay
 				s.galleryPage = 0
 				s.dirty = true
 				return s.step, nil
 			}
 			if px >= 129 && px < 230 {
+				s.playUIOkSE()
 				s.uiMode = uiGalleryCG
 				s.galleryPage = 0
 				s.dirty = true
 				return s.step, nil
 			}
 			if px >= 230 && px < 333 {
+				s.playUIOkSE()
 				s.uiMode = uiGalleryReplay
 				s.galleryPage = 0
 				s.dirty = true
 				return s.step, nil
 			}
 			if px >= 333 && px < 435 {
+				s.playUIOkSE()
 				s.uiMode = uiGalleryBGM
 				s.dirty = true
 				return s.step, nil
 			}
 			if px >= 906 && px < 960 {
+				s.playUICancelSE()
 				s.closeUI()
 				return s.step, nil
 			}
@@ -1152,17 +1162,20 @@ func (s *Session) handleUIClickShirabe(px, py int) (core.Step, error) {
 				for p := 0; p < 6; p++ {
 					bx := 419 + p*32
 					if px >= bx-2 && px < bx+30 {
+						s.playUIOkSE()
 						s.galleryPage = p
 						s.dirty = true
 						return s.step, nil
 					}
 				}
 				if px >= 611 && px <= 729 {
+					s.playUIOkSE()
 					s.galleryPage = 6
 					s.dirty = true
 					return s.step, nil
 				}
 				if px >= 735 && px <= 853 {
+					s.playUIOkSE()
 					s.galleryPage = 7
 					s.dirty = true
 					return s.step, nil
@@ -1172,6 +1185,7 @@ func (s *Session) handleUIClickShirabe(px, py int) (core.Step, error) {
 			for slot, gi := range idxs {
 				tx, ty := s.shirabeCGSlotXY(slot)
 				if px >= tx-15 && px < tx+185 && py >= ty-4 && py < ty+130 {
+					s.playUIOkSE()
 					s.galleryGroupIdx = gi
 					s.galleryVarIdx = 0
 					s.uiMode = uiGalleryCGView
@@ -1184,17 +1198,20 @@ func (s *Session) handleUIClickShirabe(px, py int) (core.Step, error) {
 				for p := 0; p < 4; p++ {
 					bx := 419 + p*32
 					if px >= bx-2 && px < bx+30 {
+						s.playUIOkSE()
 						s.galleryPage = p
 						s.dirty = true
 						return s.step, nil
 					}
 				}
 				if px >= 547 && px <= 665 {
+					s.playUIOkSE()
 					s.galleryPage = 4
 					s.dirty = true
 					return s.step, nil
 				}
 				if px >= 671 && px <= 789 {
+					s.playUIOkSE()
 					s.galleryPage = 5
 					s.dirty = true
 					return s.step, nil
@@ -1217,6 +1234,7 @@ func (s *Session) handleUIClickShirabe(px, py int) (core.Step, error) {
 				}
 			}
 			if px >= 474 && px <= 550 && py >= 668 && py <= 722 {
+				s.playUICancelSE()
 				s.stopBGM("*")
 				s.dirty = true
 				return s.step, nil
@@ -1229,26 +1247,36 @@ func (s *Session) handleUIClickShirabe(px, py int) (core.Step, error) {
 	if py >= 0 && py <= 44 {
 		switch {
 		case px >= 25 && px < 129:
+			s.playUIOkSE()
 			s.uiMode = uiConfigSystem
 			s.dirty = true
 			return s.step, nil
 		case px >= 129 && px < 230:
+			s.playUIOkSE()
 			s.uiMode = uiConfigText
 			s.dirty = true
 			return s.step, nil
 		case px >= 230 && px < 333:
+			s.playUIOkSE()
 			s.uiMode = uiConfigSound
 			s.dirty = true
 			return s.step, nil
 		case px >= 333 && px < 435:
+			s.playUIOkSE()
 			s.uiMode = uiConfigShortcut
 			s.dirty = true
 			return s.step, nil
-		case px >= 538 && px < 639 && !s.uiReturnToTitle:
+		case px >= 538 && px < 639:
+			if s.uiReturnToTitle {
+				s.playUICancelSE()
+				return s.step, nil
+			}
+			s.playUIOkSE()
 			s.uiMode = uiSave
 			s.dirty = true
 			return s.step, nil
 		case px >= 639 && px < 743:
+			s.playUIOkSE()
 			s.uiMode = uiLoad
 			s.dirty = true
 			return s.step, nil
@@ -1266,8 +1294,10 @@ func (s *Session) handleUIClickShirabe(px, py int) (core.Step, error) {
 			s.ceaseAutoOnChoice = false
 			s.applyAudioVolumes()
 			s.applyCastOffState(0)
+			s.playUICancelSE()
 			return s.step, nil
 		case px >= 858 && px < 908: // Return
+			s.playUICancelSE()
 			s.closeUI()
 			return s.step, nil
 		case px >= 908 && px < 960: // D.C. Title
@@ -1284,38 +1314,45 @@ func (s *Session) handleUIClickShirabe(px, py int) (core.Step, error) {
 	switch s.uiMode {
 	case uiConfigSystem:
 		if px >= 344 && px <= 412 {
-			if py >= 148 && py <= 180 {
+			if py >= 148 && py <= 184 {
+				s.playUIOkSE()
 				s.showMessageFrame = true
 				s.dirty = true
 				return s.step, nil
 			}
-			if py >= 252 && py <= 284 && !s.autoMode {
+			if py >= 252 && py <= 288 && !s.autoMode {
+				s.playUIOkSE()
 				s.requestHost("auto")
 				return s.step, nil
 			}
-			if py >= 392 && py <= 424 {
+			if py >= 392 && py <= 428 {
+				s.playUIOkSE()
 				s.fullUnlock = true
 				s.dirty = true
 				return s.step, nil
 			}
 		}
 		if px >= 418 && px <= 486 {
-			if py >= 148 && py <= 180 {
+			if py >= 148 && py <= 184 {
+				s.playUIOkSE()
 				s.showMessageFrame = false
 				s.dirty = true
 				return s.step, nil
 			}
-			if py >= 252 && py <= 284 && s.autoMode {
+			if py >= 252 && py <= 288 && s.autoMode {
+				s.playUIOkSE()
 				s.requestHost("auto")
 				return s.step, nil
 			}
-			if py >= 392 && py <= 424 {
+			if py >= 392 && py <= 428 {
+				s.playUIOkSE()
 				s.fullUnlock = false
 				s.dirty = true
 				return s.step, nil
 			}
 		}
-		if px >= 158 && px <= 468 && py >= 512 && py <= 554 {
+		if px >= 154 && px <= 478 && py >= 510 && py <= 556 {
+			s.playUIOkSE()
 			s.saveConfig()
 			s.requestHost("settings")
 			return s.step, nil
@@ -1323,51 +1360,61 @@ func (s *Session) handleUIClickShirabe(px, py int) (core.Step, error) {
 		// 着衣切り替え buttons (y=608..646): 着衣 (0), 下着 (2), 裸 (1)
 		if py >= 608 && py <= 646 {
 			if px >= 560 && px < 668 {
+				s.playUIOkSE()
 				s.applyCastOffState(0)
 				return s.step, nil
 			}
 			if px >= 668 && px < 778 {
+				s.playUIOkSE()
 				s.applyCastOffState(2)
 				return s.step, nil
 			}
 			if px >= 778 && px < 890 {
+				s.playUIOkSE()
 				s.applyCastOffState(1)
 				return s.step, nil
 			}
 		}
 	case uiConfigText:
 		if s.handleShirabeSliderAt(px, py, shirabeTextSliders) {
+			s.playUIOkSE()
 			return s.step, nil
 		}
 		if py >= 142 && py <= 180 {
 			if px >= 610 && px <= 746 {
+				s.playUIOkSE()
 				s.skipAll = true
 				s.dirty = true
 				return s.step, nil
 			}
 			if px >= 752 && px <= 888 {
+				s.playUIOkSE()
 				s.skipAll = false
 				s.dirty = true
 				return s.step, nil
 			}
 		}
 		if px >= 640 && px <= 850 && py >= 182 && py <= 218 {
+			s.playUIOkSE()
 			s.ceaseSkipOnChoice = !s.ceaseSkipOnChoice
 			s.dirty = true
 			return s.step, nil
 		}
 		if px >= 640 && px <= 850 && py >= 316 && py <= 352 {
+			s.playUIOkSE()
 			s.ceaseAutoOnChoice = !s.ceaseAutoOnChoice
 			s.dirty = true
 			return s.step, nil
 		}
 		if py >= 412 && py <= 450 {
 			if px >= 610 && px <= 746 {
+				s.playUIOkSE()
 				s.readMsgColor = true
 				s.dirty = true
 				return s.step, nil
 			}
 			if px >= 752 && px <= 888 {
+				s.playUIOkSE()
 				s.readMsgColor = false
 				s.dirty = true
 				return s.step, nil
@@ -1375,9 +1422,11 @@ func (s *Session) handleUIClickShirabe(px, py int) (core.Step, error) {
 		}
 	case uiConfigSound:
 		if s.handleShirabeSliderAt(px, py, shirabeSoundSliders) {
+			s.playUIOkSE()
 			return s.step, nil
 		}
-		if px >= 560 && px <= 860 && py >= 428 && py <= 470 {
+		if px >= 556 && px <= 872 && py >= 426 && py <= 472 {
+			s.playUIOkSE()
 			s.saveConfig()
 			s.requestHost("settings")
 			return s.step, nil
@@ -1387,6 +1436,7 @@ func (s *Session) handleUIClickShirabe(px, py int) (core.Step, error) {
 			for p := 0; p < 10; p++ {
 				bx := 353 + p*32
 				if px >= bx-2 && px < bx+30 {
+					s.playUIOkSE()
 					s.savePage = p
 					s.dirty = true
 					return s.step, nil
@@ -1399,12 +1449,15 @@ func (s *Session) handleUIClickShirabe(px, py int) (core.Step, error) {
 				slot := uint32(s.savePage*10 + i)
 				if s.uiMode == uiSave {
 					_ = s.Save(slot, "")
+					s.playUIOkSE()
 					s.closeUI()
 					return s.step, nil
 				}
 				if step, err := s.Load(slot); err == nil {
+					s.playUIOkSE()
 					return step, nil
 				}
+				s.playUICancelSE()
 				return s.step, nil
 			}
 		}

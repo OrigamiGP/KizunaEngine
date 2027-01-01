@@ -717,6 +717,48 @@ func isHitboxMask(img *image.RGBA) bool {
 	return isGreenMask(img) || isRedMask(img)
 }
 
+func (st *assetStore) hasAudio(name string) bool {
+	if st == nil || name == "" {
+		return false
+	}
+	key := normalizeAssetKey(name)
+	if _, ok := st.audio[key]; ok {
+		return true
+	}
+	stem := strings.TrimSuffix(key, filepath.Ext(key))
+	_, ok := st.audio[stem]
+	return ok
+}
+
+// detectSystemAudio resolves UI button feedback SEs (matching LegacyGame.lua g_SysSEName:
+// ok=SYS01.ogg, cancel/error=SYS02.ogg, cursor/qsave/qload=SYS03.ogg) and optional
+// SysVoice.arc greetings (title_a..g.ogg, config_a..g.ogg).
+func (st *assetStore) detectSystemAudio() (okSE, cancelSE, cursorSE, quickSE string, titleVoices, configVoices []string) {
+	pickFirst := func(cands ...string) string {
+		for _, c := range cands {
+			if st.hasAudio(c) {
+				return c
+			}
+		}
+		return ""
+	}
+	okSE = pickFirst("SYS01.ogg", "sys_ok.ogg", "se_sys_ok.ogg")
+	cancelSE = pickFirst("SYS02.ogg", "sys_cancel.ogg", "se_sys_cancel.ogg")
+	cursorSE = pickFirst("SYS03.ogg", "sys_cursor.ogg", "se_sys_cursor.ogg")
+	quickSE = pickFirst("SYS03.ogg", "SYS01.ogg", "sys_ok.ogg")
+	for _, suf := range []string{"a", "b", "c", "d", "e", "f", "g"} {
+		tn := "title_" + suf + ".ogg"
+		if st.hasAudio(tn) {
+			titleVoices = append(titleVoices, tn)
+		}
+		cn := "config_" + suf + ".ogg"
+		if st.hasAudio(cn) {
+			configVoices = append(configVoices, cn)
+		}
+	}
+	return
+}
+
 func decodeAdvString(b []byte) string {
 	if len(b) == 0 {
 		return ""
