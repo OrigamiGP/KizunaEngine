@@ -217,6 +217,95 @@ jobs:
           ls -lh /tmp/onsyuri-out/
           echo "All 8 OnscripterYuri ARM64 .so libs & JNI symbols verified!"
 
+      - name: Cache yuris-kernel built ARM64 .so (16KB ELF)
+        id: cache-yuris-so
+        uses: actions/cache@v4
+        with:
+          path: /tmp/yuris-built-so
+          key: yuris-kernel-so-arm64-2d2ae678-ndk27-16kb-v1
+
+      - name: Cache yuris-kernel FFmpeg 7.1.1 static libs (ARM64)
+        id: cache-yuris-ffmpeg
+        if: steps.cache-yuris-so.outputs.cache-hit != 'true'
+        uses: actions/cache@v4
+        with:
+          path: /tmp/yuris-ffmpeg-android
+          key: yuris-ffmpeg-7.1.1-arm64-ndk27-v1
+
+      - name: Setup Rust toolchain for yuris-kernel (ARM64)
+        if: steps.cache-yuris-so.outputs.cache-hit != 'true'
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+
+      - name: L3.6 Build Android ARM64 yuris-kernel (NDK 27, 16KB ELF) & verify JNI
+        run: |
+          set -e
+          NDK="$ANDROID_HOME/ndk/27.3.13750724"
+          if [ ! -f /tmp/yuris-built-so/arm64-v8a/libyu_host_android.so ] || [ ! -f /tmp/yuris-built-so/arm64-v8a/libc++_shared.so ]; then
+            command -v ninja >/dev/null 2>&1 || (sudo apt-get update -qq && sudo apt-get install -y -qq ninja-build)
+            rm -rf /tmp/yuris-src
+            git clone https://github.com/NotFaceGUI/yuris-kernel.git /tmp/yuris-src
+            git -C /tmp/yuris-src checkout 2d2ae678b747928debbbb794792d2c242bb6afae
+            git -C /tmp/yuris-src submodule update --init --recursive
+            mkdir -p /tmp/yuris-ffmpeg-android /tmp/yuris-src/third_party/ffmpeg
+            rm -rf /tmp/yuris-src/third_party/ffmpeg/android
+            ln -sfn /tmp/yuris-ffmpeg-android /tmp/yuris-src/third_party/ffmpeg/android
+            if [ ! -f /tmp/yuris-ffmpeg-android/arm64-v8a/lib/libavcodec.a ]; then
+              ANDROID_NDK_HOME="$NDK" ANDROID_NDK_ROOT="$NDK" \
+                bash /tmp/yuris-src/tools/android/build-ffmpeg.sh arm64-v8a
+            fi
+            ANDROID_HOME="$ANDROID_HOME" \
+            ANDROID_NDK_HOME="$NDK" \
+            ANDROID_NDK_ROOT="$NDK" \
+            YURIS_FFMPEG_ANDROID_DIR="/tmp/yuris-ffmpeg-android" \
+            YURIS_SO_ONLY=1 \
+            RUSTFLAGS="-C link-arg=-Wl,-z,max-page-size=16384" \
+              bash /tmp/yuris-src/tools/android/build.sh arm64-v8a
+            mkdir -p /tmp/yuris-built-so/arm64-v8a
+            cp /tmp/yuris-src/android/app/src/main/jniLibs/arm64-v8a/libyu_host_android.so /tmp/yuris-built-so/arm64-v8a/
+            cp /tmp/yuris-src/android/app/src/main/jniLibs/arm64-v8a/libc++_shared.so /tmp/yuris-built-so/arm64-v8a/
+          fi
+          READELF="$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-readelf"
+          NM="$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-nm"
+          for lib in libyu_host_android.so libc++_shared.so; do
+            SO="/tmp/yuris-built-so/arm64-v8a/$lib"
+            test -f "$SO" || { echo "MISSING $SO" >&2; exit 1; }
+            python3 - "$READELF" "$SO" <<'PYEOF'
+          import subprocess, sys
+          out = subprocess.check_output([sys.argv[1], "-l", sys.argv[2]], text=True)
+          loads = [line for line in out.splitlines() if line.strip().startswith("LOAD")]
+          assert loads, f"No LOAD segments in {sys.argv[2]}"
+          for line in loads:
+              align = line.split()[-1]
+              assert int(align, 16) >= 0x4000, f"LOAD alignment < 16KB in {sys.argv[2]}: {line}"
+          print(f"Verified {sys.argv[2]}: {len(loads)} LOAD segments >= 16KB (0x4000)")
+          PYEOF
+          done
+          SYMS="$("$NM" -D --defined-only /tmp/yuris-built-so/arm64-v8a/libyu_host_android.so)"
+          for sym in \
+            Java_org_yuris_kernel_NativeHost_nativeInitJson \
+            Java_org_yuris_kernel_NativeHost_nativeInitAndroidContext \
+            Java_org_yuris_kernel_NativeHost_nativeAttachSurface \
+            Java_org_yuris_kernel_NativeHost_nativeResizeSurface \
+            Java_org_yuris_kernel_NativeHost_nativeTick \
+            Java_org_yuris_kernel_NativeHost_nativeFrameSize \
+            Java_org_yuris_kernel_NativeHost_nativeCopyFrame \
+            Java_org_yuris_kernel_NativeHost_nativeSetInput \
+            Java_org_yuris_kernel_NativeHost_nativeSetCursor \
+            Java_org_yuris_kernel_NativeHost_nativeStatus \
+            Java_org_yuris_kernel_NativeHost_nativeSuspend \
+            Java_org_yuris_kernel_NativeHost_nativeResume \
+            Java_org_yuris_kernel_NativeHost_nativeShutdown \
+            Java_org_yuris_kernel_NativeHost_nativeTakeShutdownRequest \
+            Java_org_yuris_kernel_NativeHost_nativePendingDialogs \
+            Java_org_yuris_kernel_NativeHost_nativeAnswerDialog \
+            Java_org_yuris_kernel_NativeHost_nativeBootProgress; do
+            echo "$SYMS" | grep -qw "$sym" || { echo "MISSING SYMBOL in libyu_host_android.so: $sym" >&2; exit 1; }
+          done
+          ls -lh /tmp/yuris-built-so/arm64-v8a/
+          echo "yuris-kernel ARM64 .so 16KB ELF + 17 JNI symbols verified!"
+
   build-android-arm64:
     needs: go-and-native-tests
     if: github.event_name == 'workflow_dispatch' || !contains(github.event.head_commit.message, '[tests-only]')
@@ -461,6 +550,29 @@ jobs:
           mkdir -p app/android/app/src/main/jniLibs/arm64-v8a
           cp "$SO" app/android/app/src/main/jniLibs/arm64-v8a/libkrkrwgpu3.so
           ls -lh app/android/app/src/main/jniLibs/arm64-v8a/libkrkrwgpu3.so
+
+      - name: Cache yuris-kernel built ARM64 .so (APK)
+        id: cache-yuris-so-apk
+        uses: actions/cache@v4
+        with:
+          path: /tmp/yuris-built-so
+          key: yuris-kernel-so-arm64-2d2ae678-ndk27-16kb-v1
+
+      - name: Install yuris-kernel ARM64 native runtime (16KB ELF)
+        run: |
+          set -e
+          test -f /tmp/yuris-built-so/arm64-v8a/libyu_host_android.so || {
+            echo "ERROR: yuris-kernel ARM64 .so missing from cache (should be produced by go-and-native-tests L3.6)" >&2
+            exit 1
+          }
+          test -f /tmp/yuris-built-so/arm64-v8a/libc++_shared.so || {
+            echo "ERROR: libc++_shared.so missing from yuris-kernel cache" >&2
+            exit 1
+          }
+          mkdir -p app/android/app/src/main/jniLibs/arm64-v8a
+          cp /tmp/yuris-built-so/arm64-v8a/libyu_host_android.so app/android/app/src/main/jniLibs/arm64-v8a/
+          cp /tmp/yuris-built-so/arm64-v8a/libc++_shared.so app/android/app/src/main/jniLibs/arm64-v8a/
+          ls -lh app/android/app/src/main/jniLibs/arm64-v8a/libyu_host_android.so app/android/app/src/main/jniLibs/arm64-v8a/libc++_shared.so
 
       - name: Download Bundled Chinese VN Font (LXGW WenKai Lite Medium)
         run: |

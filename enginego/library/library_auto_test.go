@@ -210,3 +210,57 @@ func TestScanNscripterDatDiscovered(t *testing.T) {
 		t.Fatalf("BrandID = %q, want nscripter", entries[0].BrandID)
 	}
 }
+
+func TestScanYurisYpfDiscovered(t *testing.T) {
+	root := t.TempDir()
+	gameDir := filepath.Join(root, "konya")
+	if err := os.MkdirAll(filepath.Join(gameDir, "ysbin"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	_ = os.WriteFile(filepath.Join(gameDir, "data.ypf"), []byte{'Y', 'P', 'F', 0, 0xdd, 0x01, 0, 0}, 0o644)
+	_ = os.WriteFile(filepath.Join(gameDir, "ysbin", "ysc.ybn"), []byte{'Y', 'S', 'C', 'M'}, 0o644)
+	_ = os.WriteFile(filepath.Join(gameDir, "cover.png"), []byte("png"), 0o644)
+
+	entries := Scan(root)
+	if len(entries) != 1 {
+		t.Fatalf("expected 1 entry, got %d", len(entries))
+	}
+	if entries[0].BrandID != "yuris" {
+		t.Fatalf("BrandID = %q, want yuris", entries[0].BrandID)
+	}
+	if entries[0].CoverPath == "" {
+		t.Fatal("expected cover.png to be detected for YU-RIS")
+	}
+}
+
+func TestScanYurisPacYpfDiscovered(t *testing.T) {
+	root := t.TempDir()
+	gameDir := filepath.Join(root, "yuris_pac")
+	if err := os.MkdirAll(filepath.Join(gameDir, "pac"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	_ = os.WriteFile(filepath.Join(gameDir, "pac", "bn00.ypf"), []byte{'Y', 'P', 'F', 0, 0xef, 0x01, 0, 0}, 0o644)
+
+	entries := Scan(root)
+	if len(entries) != 1 {
+		t.Fatalf("expected 1 entry, got %d", len(entries))
+	}
+	if entries[0].BrandID != "yuris" {
+		t.Fatalf("BrandID = %q, want yuris", entries[0].BrandID)
+	}
+}
+
+func TestScanYurisFakeYpfNotMatched(t *testing.T) {
+	root := t.TempDir()
+	gameDir := filepath.Join(root, "fake_ypf")
+	if err := os.MkdirAll(gameDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	// MPEG-PS movie disguised as .ypf must not match YU-RIS without real YPF magic or ysbin/ysc.ybn.
+	_ = os.WriteFile(filepath.Join(gameDir, "movie.ypf"), []byte{0x00, 0x00, 0x01, 0xba}, 0o644)
+
+	entries := Scan(root)
+	if len(entries) != 0 {
+		t.Fatalf("expected 0 entries for fake .ypf, got %d (%+v)", len(entries), entries)
+	}
+}

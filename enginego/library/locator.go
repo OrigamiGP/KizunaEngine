@@ -234,6 +234,66 @@ func nscripterScriptPath(directory string) string {
 	return filepath.Join(directory, "0.txt")
 }
 
+func isYurisRoot(directory string) bool {
+	if hasYurisYsc(directory) || hasYurisYsc(filepath.Join(directory, "data")) {
+		return true
+	}
+	if hasYpfArchive(directory) || hasYpfArchive(filepath.Join(directory, "pac")) {
+		return true
+	}
+	return false
+}
+
+func hasYurisYsc(directory string) bool {
+	ysbin := filepath.Join(directory, "ysbin")
+	if !core.DirExists(ysbin) {
+		return false
+	}
+	return hasFile(ysbin, "ysc.ybn")
+}
+
+func hasYpfArchive(directory string) bool {
+	names, err := core.ListFilesTop(directory)
+	if err != nil {
+		return false
+	}
+	for _, name := range names {
+		if !core.HasFoldSuffix(name, ".ypf") {
+			continue
+		}
+		if hasYpfMagic(filepath.Join(directory, name)) {
+			return true
+		}
+	}
+	return false
+}
+
+func hasYpfMagic(path string) bool {
+	f, err := os.Open(path)
+	if err != nil {
+		return false
+	}
+	defer f.Close()
+	var magic [4]byte
+	if _, err := f.Read(magic[:]); err != nil {
+		return false
+	}
+	return magic == [4]byte{'Y', 'P', 'F', 0}
+}
+
+func yurisScriptPath(directory string) string {
+	if hasYurisYsc(directory) {
+		return filepath.Join(directory, "ysbin", "ysc.ybn")
+	}
+	if hasYurisYsc(filepath.Join(directory, "data")) {
+		return filepath.Join(directory, "data", "ysbin", "ysc.ybn")
+	}
+	if hasFile(directory, "data.ypf") {
+		return filepath.Join(directory, "data.ypf")
+	}
+	return filepath.Join(directory, "ysbin", "ysc.ybn")
+}
+
 func isTyranoDirectory(directory string) bool {
 	return isTyranoRoot(directory) || isTyranoRoot(filepath.Dir(directory))
 }
@@ -245,7 +305,7 @@ func isVinosDirectory(directory string) bool {
 }
 
 func isKrkrDirectory(directory string) bool {
-	if isTyranoDirectory(directory) || isVinosDirectory(directory) || isNscripterRoot(directory) {
+	if isTyranoDirectory(directory) || isVinosDirectory(directory) || isNscripterRoot(directory) || isYurisRoot(directory) {
 		return false
 	}
 	if hasXP3(directory) {

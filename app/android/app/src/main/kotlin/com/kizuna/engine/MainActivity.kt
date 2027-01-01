@@ -132,6 +132,24 @@ class MainActivity : FlutterActivity() {
                         result.error("LAUNCH_FAILED", e.message ?: e.toString(), null)
                     }
                 }
+                "launchYuris" -> {
+                    val dir = call.argument<String>("dir")
+                    val title = call.argument<String>("title") ?: ""
+                    if (dir.isNullOrBlank()) {
+                        result.error("BAD_ARGS", "Missing dir", null)
+                        return@setMethodCallHandler
+                    }
+                    try {
+                        val intent = Intent(this, YurisHostActivity::class.java).apply {
+                            putExtra(YurisHostActivity.EXTRA_GAME_DIR, dir)
+                            putExtra(YurisHostActivity.EXTRA_GAME_TITLE, title)
+                        }
+                        startActivity(intent)
+                        result.success(null)
+                    } catch (e: Exception) {
+                        result.error("LAUNCH_FAILED", e.message ?: e.toString(), null)
+                    }
+                }
                 "launchKrkr" -> {
                     val dir = call.argument<String>("dir")
                     val title = call.argument<String>("title") ?: ""

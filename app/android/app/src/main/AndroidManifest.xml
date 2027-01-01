@@ -69,6 +69,14 @@
               android:theme="@android:style/Theme.NoTitleBar.Fullscreen"
               android:configChanges="orientation|keyboardHidden|keyboard|screenSize|screenLayout|smallestScreenSize|density|uiMode|fontScale|touchscreen|locale|layoutDirection"
               android:hardwareAccelerated="true" />
+    <activity android:name=".YurisHostActivity"
+              android:exported="false"
+              android:process=":yuris"
+              android:screenOrientation="sensorLandscape"
+              android:theme="@android:style/Theme.NoTitleBar.Fullscreen"
+              android:configChanges="orientation|keyboardHidden|keyboard|screenSize|screenLayout|smallestScreenSize|density|uiMode|fontScale|touchscreen|locale|layoutDirection"
+              android:hardwareAccelerated="true"
+              android:windowSoftInputMode="adjustResize" />
     <activity android:name="org.tvp.nativehost.NativeEngineActivity"
               android:exported="false"
               android:process=":krkr"
