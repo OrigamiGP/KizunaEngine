@@ -211,3 +211,17 @@ func TestLegacyPdAndNativeUIFlow(t *testing.T) {
 		t.Fatalf("Expected native NVL TextRuns when showMessageFrame=true")
 	}
 }
+
+func TestUIProfileIsolation(t *testing.T) {
+	s := New()
+	s.dir = "/games/yumi"
+	if got := s.detectUIProfile(); got != uiProfileYumi640 {
+		t.Fatalf("yumi detectUIProfile() = %d, want uiProfileYumi640", got)
+	}
+	s.dir = "/games/other_dsf_title"
+	s.scripts = map[string]*scriptFile{}
+	s.cgArc = nil
+	if got := s.detectUIProfile(); got != uiProfileGeneric {
+		t.Fatalf("unknown DSF title detectUIProfile() = %d, want uiProfileGeneric", got)
+	}
+}

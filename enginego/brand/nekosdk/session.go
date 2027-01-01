@@ -136,11 +136,21 @@ var choiceTranslations = map[string][2]string{
 	"obj/n001_012.bmp": {"射在里面", "射在外面"},
 }
 
+// nekosdkUIProfile explicitly isolates each 1:1 ported NekoSDK title's native UI
+// from day one so future Waffle/NekoSDK titles never misroute into Rinjin's layout.
+type nekosdkUIProfile int
+
+const (
+	uiProfileGeneric nekosdkUIProfile = iota
+	uiProfileRinjin1280
+)
+
 type Session struct {
-	dir      string
-	cacheDir string
-	store    *AssetStore
-	cfg      gameConfig
+	dir       string
+	cacheDir  string
+	store     *AssetStore
+	cfg       gameConfig
+	uiProfile nekosdkUIProfile
 
 	width  int
 	height int
@@ -368,6 +378,7 @@ func New() *Session {
 		gpuNextTexID:       gpuFirstAssetTexID,
 		gpuTexByKey:        make(map[string]uint32, 64),
 		gpuTexMeta:         make(map[uint32]gpuTexAsset, 64),
+		uiProfile:          uiProfileRinjin1280,
 		showMessageFrame:   true,
 		kodawari:           true,
 		gtMode:             true,
@@ -413,6 +424,7 @@ func (s *Session) OpenExtras(dir string, _ []string, cacheDir string) (core.Info
 		s.height = s.cfg.Height
 		s.frame = image.NewRGBA(image.Rect(0, 0, s.width, s.height))
 	}
+	s.uiProfile = s.detectUIProfile()
 
 	s.hasExFlow = s.cfg.ExFlow != "" && st.Has(s.cfg.ExFlow)
 	s.hasExFlow2 = s.cfg.ExFlow2 != "" && st.Has(s.cfg.ExFlow2)
@@ -467,6 +479,20 @@ func (s *Session) OpenExtras(dir string, _ []string, cacheDir string) (core.Info
 
 	s.enterTitle()
 	return s.Info(), nil
+}
+
+func (s *Session) detectUIProfile() nekosdkUIProfile {
+	if s.width != 1280 || s.height != 720 {
+		return uiProfileGeneric
+	}
+	app := strings.ToLower(s.cfg.AppName)
+	if strings.Contains(s.cfg.AppName, "隣人") || strings.Contains(app, "rinjin") {
+		return uiProfileRinjin1280
+	}
+	if s.store != nil && (s.store.Has("obj/d000_000.bmp") || s.store.Has("obj/h000_000.bmp") || s.store.Has("cfg/change_texture_list.ini")) {
+		return uiProfileRinjin1280
+	}
+	return uiProfileGeneric
 }
 
 func (s *Session) Close() error {
@@ -2536,6 +2562,42 @@ func titleGallerySubRect(i int) rect {
 }
 
 func (s *Session) renderTitle() {
+	if s.uiProfile != uiProfileRinjin1280 {
+		fillRectAlpha(s.frame, rect{0, 0, s.width, s.height}, color.RGBA{14, 12, 22, 255})
+		title := s.cfg.AppName
+		if title == "" {
+			title = filepath.Base(s.dir)
+		}
+		s.textRuns = append(s.textRuns, core.TextRun{
+			Text:    title,
+			X:       int32(s.width / 8),
+			Y:       int32(s.height / 4),
+			Size:    34,
+			Color:   0xFFFFFFFF,
+			Outline: 0xEB000000,
+			Shadow:  2,
+			Bold:    true,
+		})
+		for _, item := range s.TitleMenu() {
+			r := rect{int(item.X), int(item.Y), int(item.Width), int(item.Height)}
+			bgCol := color.RGBA{26, 22, 38, 220}
+			if s.isHovered(r) {
+				bgCol = color.RGBA{78, 52, 92, 240}
+			}
+			fillRectAlpha(s.frame, r, bgCol)
+			s.textRuns = append(s.textRuns, core.TextRun{
+				Text:    item.Label,
+				X:       int32(r.x + 18),
+				Y:       int32(r.y + r.h/2 + 8),
+				Size:    22,
+				Color:   0xFFFFFFFF,
+				Outline: 0xEB000000,
+				Shadow:  1,
+				Bold:    s.isHovered(r),
+			})
+		}
+		return
+	}
 	if bg := s.loadImage("obj/d000_000.bmp"); bg != nil {
 		blitScaledAlpha(s.frame, bg, 0, 0, s.width, s.height, 255)
 	}

@@ -1168,3 +1168,21 @@ func TestConfigCameraWorkEffectOnAndMobileDrag(t *testing.T) {
 		t.Fatalf("op=19 bounce and op=25 zoom must stay active simultaneously! anim=%v tweens=%d", s2.spriteAnims[102] != nil, len(s2.spriteTweens[102]))
 	}
 }
+
+func TestUIProfileIsolation(t *testing.T) {
+	s := New()
+	s.width, s.height = 1280, 720
+	s.cfg = parseInitINI(nil)
+	if got := s.detectUIProfile(); got != uiProfileRinjin1280 {
+		t.Fatalf("rinjin detectUIProfile() = %d, want uiProfileRinjin1280", got)
+	}
+	s.cfg.AppName = "OtherWaffleTitle"
+	if got := s.detectUIProfile(); got != uiProfileGeneric {
+		t.Fatalf("unknown 1280x720 NekoSDK title detectUIProfile() = %d, want uiProfileGeneric", got)
+	}
+	s.width, s.height = 1024, 768
+	s.cfg = parseInitINI(nil)
+	if got := s.detectUIProfile(); got != uiProfileGeneric {
+		t.Fatalf("non-1280x720 NekoSDK title detectUIProfile() = %d, want uiProfileGeneric", got)
+	}
+}

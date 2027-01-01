@@ -563,9 +563,37 @@ func (s *Session) renderTitleScreen(dst *image.RGBA) {
 	fillRGBA(dst, color.RGBA{0, 0, 0, 255})
 	btns := s.activeTitleButtons()
 	pa, err := s.assets.loadPNA("SYS_Title.pna")
-	if err != nil || pa == nil {
-		s.addCenteredText("虜ノ絆", 640, 260, 48, 0xFFFFFFFF, 0xEB000000, 2, true)
+	if err != nil || pa == nil || s.uiProfile == uiProfileGeneric {
+		// Anti-black-screen fallback for unported AdvHD titles: auto-locate the largest
+		// non-mask layer in SYS_Title.pna instead of drawing a hardcoded Kizuna layer index.
+		if pa != nil {
+			bestIdx, bestArea := -1, 0
+			for i := len(pa.Layers) - 1; i >= 0; i-- {
+				m := pa.Layers[i]
+				if m.DataLen == 0 || m.W <= 0 || m.H <= 0 {
+					continue
+				}
+				area := int(m.W) * int(m.H)
+				if area <= bestArea {
+					continue
+				}
+				if ci, _, ok := pa.decodeLayer(i); ok && ci != nil && !isHitboxMask(ci.img) {
+					bestIdx = i
+					bestArea = area
+				}
+			}
+			if bestIdx >= 0 {
+				drawPNALayer(dst, pa, bestIdx, 0, 0)
+			}
+		} else {
+			title := s.gameTitle
+			if title == "" {
+				title = "虜ノ絆"
+			}
+			s.addCenteredText(title, s.screenW/2, s.screenH/3, 44, 0xFFFFFFFF, 0xEB000000, 2, true)
+		}
 		for i, b := range btns {
+			fillRectBlend(dst, b.x, b.y, b.w, b.h, color.RGBA{12, 10, 18, 185})
 			col := uint32(0xFFE0E0E0)
 			if i == s.titleHover {
 				col = 0xFFFFE082

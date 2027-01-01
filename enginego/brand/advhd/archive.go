@@ -392,21 +392,77 @@ func (st *assetStore) detectWS2V13() bool {
 	return st.hasScript("cg_page01") && !st.hasScript("cg_page")
 }
 
-// detectShirabe1024 reports whether this title uses the Toriko no Shirabe multi-page
-// 1024x768 UI profile (sys_config_base + P1..P6, SYS_GalleryTHCG/1/2, CastOffCall).
-func (st *assetStore) detectShirabe1024() bool {
+// advhdUIProfile explicitly isolates each 1:1 ported AdvHD title's UI layout
+// so sibling titles can never misroute into another title's hardcoded PNA layers.
+type advhdUIProfile int
+
+const (
+	uiProfileGeneric advhdUIProfile = iota
+	uiProfileKizuna1280
+	uiProfileChigiri1024
+	uiProfileShirabe1024
+)
+
+// hasFullscreenTitleLayer reports whether SYS_Title.pna has a non-mask fullscreen layer at idx.
+func (st *assetStore) hasFullscreenTitleLayer(idx, w, h int) bool {
+	pa, err := st.loadPNA("SYS_Title.pna")
+	if err != nil || pa == nil || idx < 0 || idx >= len(pa.Layers) {
+		return false
+	}
+	m := pa.Layers[idx]
+	if m.DataLen == 0 || int(m.W) != w || int(m.H) != h {
+		return false
+	}
+	ci, _, ok := pa.decodeLayer(idx)
+	return ok && ci != nil && !isHitboxMask(ci.img)
+}
+
+// detectUIProfile selects the explicit 1:1 UI profile by GameInfo.lua product ID + resolution
+// first, falling back only to resolution-locked title-layer checks and uiProfileGeneric
+// (anti-black-screen fallback) for unported AdvHD titles.
+func (st *assetStore) detectUIProfile(w, h int) advhdUIProfile {
+	// 1. Exact GameInfo.lua product ID + resolution (100% collision-free across sibling titles).
 	if ent, ok := st.luas["gameinfo.lua"]; ok {
-		if raw, err := readArcEntry(ent); err == nil && bytes.Contains(raw, []byte("torikonosirabe_motion")) {
-			return true
+		if raw, err := readArcEntry(ent); err == nil {
+			switch {
+			case bytes.Contains(raw, []byte("TorikoNoKizuna")) && w == 1280 && h == 720:
+				return uiProfileKizuna1280
+			case bytes.Contains(raw, []byte("TorikoTheMotion")) && w == 1024 && h == 768:
+				return uiProfileChigiri1024
+			case bytes.Contains(raw, []byte("torikonosirabe_motion")) && w == 1024 && h == 768:
+				return uiProfileShirabe1024
+			}
 		}
 	}
-	return st.hasGraphic("SYS_GalleryTHCG1.pna") || (st.hasScript("CastOffCall") && st.hasGraphic("sys_config_P2.pna"))
+
+	// 2. Resolution-locked structural verification (never use loose CastOffCall/sys_config_P2
+	// heuristics that collide across 1280x720 and 1024x768 sibling titles).
+	hasTitlePNA := st.hasGraphic("SYS_Title.pna")
+	if w == 1024 && h == 768 {
+		if st.hasGraphic("SYS_GalleryTHCG1.pna") && (!hasTitlePNA || st.hasFullscreenTitleLayer(66, 1024, 768)) {
+			return uiProfileShirabe1024
+		}
+		if !st.hasGraphic("sys_config_P2.pna") && (!hasTitlePNA || st.hasFullscreenTitleLayer(63, 1024, 768)) {
+			return uiProfileChigiri1024
+		}
+		return uiProfileGeneric
+	}
+	if w == 1280 && h == 720 {
+		if !hasTitlePNA || st.hasFullscreenTitleLayer(85, 1280, 720) || st.hasScript("S00_001") || st.hasAudio("kizuna18.ogg") {
+			return uiProfileKizuna1280
+		}
+		return uiProfileGeneric
+	}
+	return uiProfileGeneric
 }
 
 // detectGameTitle inspects GameInfo.lua for known AdvHD titles.
 func (st *assetStore) detectGameTitle() string {
 	if ent, ok := st.luas["gameinfo.lua"]; ok {
 		if raw, err := readArcEntry(ent); err == nil {
+			if bytes.Contains(raw, []byte("TorikoNoKizuna")) {
+				return "虜ノ絆 ～奪われた学園に響く処女の喘ぎ～"
+			}
 			if bytes.Contains(raw, []byte("TorikoTheMotion")) {
 				return "虜ノ契 The Motion"
 			}

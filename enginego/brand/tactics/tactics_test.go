@@ -456,3 +456,23 @@ func TestOp93Op95Op97SmoothTweensAndOp139VariableArgs(t *testing.T) {
 		t.Fatal("State().Animating must become false after tweens finish")
 	}
 }
+
+func TestUIProfileIsolation(t *testing.T) {
+	s := New()
+	s.dir = "/games/inraku"
+	if got := s.detectUIProfile(); got != uiProfileInraku800 {
+		t.Fatalf("inraku detectUIProfile() = %d, want uiProfileInraku800", got)
+	}
+	s.dir = "/games/other_tactics_title"
+	s.binArc = nil
+	s.resArc = nil
+	if got := s.detectUIProfile(); got != uiProfileGeneric {
+		t.Fatalf("unknown tactics title detectUIProfile() = %d, want uiProfileGeneric", got)
+	}
+	s.uiProfile = uiProfileGeneric
+	s.ui = uiTitle
+	s.renderTitle()
+	if len(s.textRuns) != 6 {
+		t.Fatalf("generic tactics title fallback expected 6 button runs, got %d", len(s.textRuns))
+	}
+}

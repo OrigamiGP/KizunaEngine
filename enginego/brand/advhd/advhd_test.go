@@ -798,3 +798,127 @@ func TestClassic1024ShirabeProfile(t *testing.T) {
 		t.Fatalf("expected var[200]=1 preserved after startNewGame, got %v", s.vars[200])
 	}
 }
+
+// buildMultiLayerTestPNA builds a minimal PNAP container with totalLayers layers where
+// only bgLayer carries a fullscreen PNG (w x h) and all other layers are empty sentinels.
+func buildMultiLayerTestPNA(w, h, totalLayers, bgLayer int, bgPNG []byte) []byte {
+	var pna bytes.Buffer
+	pna.WriteString("PNAP")
+	_ = binary.Write(&pna, binary.LittleEndian, uint32(0))
+	_ = binary.Write(&pna, binary.LittleEndian, uint32(w))
+	_ = binary.Write(&pna, binary.LittleEndian, uint32(h))
+	_ = binary.Write(&pna, binary.LittleEndian, uint32(totalLayers))
+	for i := 0; i < totalLayers; i++ {
+		_ = binary.Write(&pna, binary.LittleEndian, int32(0))
+		_ = binary.Write(&pna, binary.LittleEndian, int32(i))
+		_ = binary.Write(&pna, binary.LittleEndian, int32(0))
+		_ = binary.Write(&pna, binary.LittleEndian, int32(0))
+		if i == bgLayer {
+			_ = binary.Write(&pna, binary.LittleEndian, int32(w))
+			_ = binary.Write(&pna, binary.LittleEndian, int32(h))
+			_ = binary.Write(&pna, binary.LittleEndian, uint32(0))
+			_ = binary.Write(&pna, binary.LittleEndian, float64(1.0))
+			_ = binary.Write(&pna, binary.LittleEndian, uint32(len(bgPNG)))
+		} else {
+			_ = binary.Write(&pna, binary.LittleEndian, int32(0))
+			_ = binary.Write(&pna, binary.LittleEndian, int32(0))
+			_ = binary.Write(&pna, binary.LittleEndian, uint32(0))
+			_ = binary.Write(&pna, binary.LittleEndian, float64(0.0))
+			_ = binary.Write(&pna, binary.LittleEndian, uint32(0))
+		}
+	}
+	pna.Write(bgPNG)
+	return pna.Bytes()
+}
+
+// TestUIProfileIsolationAcrossAdvHDTitles verifies that:
+// 1. 1280x720 Toriko no Kizuna (even with CastOffCall.ws2, sys_config_P2.pna, sys_config_P6.pna,
+//    and SYS_GalleryTHCG1.pna present) is strictly routed to uiProfileKizuna1280 and renders
+//    SYS_Title.pna Layer 85 (never misrouted to Shirabe's Layer 66 -> black screen!).
+// 2. Unported future AdvHD titles with different SYS_Title.pna layer numbering fall back safely
+//    to uiProfileGeneric and auto-render their fullscreen title layer without black-screening.
+func TestUIProfileIsolationAcrossAdvHDTitles(t *testing.T) {
+	// Case 1: 1280x720 Kizuna with real-world overlapping assets (CastOffCall + sys_config_P2/P6).
+	kizunaDir := t.TempDir()
+	kizunaBG := makeSolidPNG(1280, 720, color.RGBA{0xF8, 0xC8, 0xA8, 0xFF})
+	kizunaTitle := buildMultiLayerTestPNA(1280, 720, 86, 85, kizunaBG)
+	dummyPNA := buildMultiLayerTestPNA(1280, 720, 1, 0, makeSolidPNG(8, 8, color.RGBA{1, 2, 3, 255}))
+	emptyWS2 := rol2Bytes(append([]byte{0xFF}, make([]byte, 8)...))
+
+	if err := os.WriteFile(filepath.Join(kizunaDir, "Rio.arc"), buildTestArc(map[string][]byte{
+		"S00_001.ws2":     emptyWS2,
+		"CastOffCall.ws2": emptyWS2,
+	}), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(kizunaDir, "Script.arc"), buildTestArc(map[string][]byte{
+		"GameInfo.lua": []byte("TorikoNoKizuna\x00"),
+	}), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(kizunaDir, "SysGraphic.arc"), buildTestArc(map[string][]byte{
+		"SYS_Title.pna":        kizunaTitle,
+		"sys_config_P2.pna":    dummyPNA,
+		"sys_config_P6.pna":    dummyPNA,
+		"SYS_GalleryTHCG1.pna": dummyPNA,
+	}), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	s := New()
+	defer s.Close()
+	info, err := s.Open(kizunaDir)
+	if err != nil {
+		t.Fatalf("Open Kizuna failed: %v", err)
+	}
+	if info.Width != 1280 || info.Height != 720 {
+		t.Fatalf("Kizuna size = %dx%d, want 1280x720", info.Width, info.Height)
+	}
+	if s.uiProfile != uiProfileKizuna1280 || s.shirabe1024 || s.classic1024 {
+		t.Fatalf("Kizuna misclassified: uiProfile=%d shirabe1024=%v classic1024=%v", s.uiProfile, s.shirabe1024, s.classic1024)
+	}
+	if len(s.TitleMenu()) != 6 {
+		t.Fatalf("Kizuna TitleMenu len = %d, want 6", len(s.TitleMenu()))
+	}
+	buf := make([]byte, 1280*720*4)
+	if dirty, err := s.Compose(unsafe.Pointer(&buf[0]), len(buf)); err != nil || !dirty {
+		t.Fatalf("Compose Kizuna title failed: dirty=%v err=%v", dirty, err)
+	}
+	if buf[0] != 0xF8 || buf[1] != 0xC8 || buf[2] != 0xA8 || buf[3] != 0xFF {
+		t.Fatalf("Kizuna title BG pixel = #%02X%02X%02X%02X, want #F8C8A8FF (Layer 85)", buf[0], buf[1], buf[2], buf[3])
+	}
+
+	// Case 2: Unported future 1280x720 AdvHD title whose SYS_Title.pna BG is on Layer 10 (not 85).
+	futureDir := t.TempDir()
+	futureTitle := buildMultiLayerTestPNA(1280, 720, 20, 10, kizunaBG)
+	if err := os.WriteFile(filepath.Join(futureDir, "Rio.arc"), buildTestArc(map[string][]byte{
+		"start.ws2": emptyWS2,
+	}), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(futureDir, "Script.arc"), buildTestArc(map[string][]byte{
+		"GameInfo.lua": []byte("TorikoNoFutureUnported\x00"),
+	}), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(futureDir, "SysGraphic.arc"), buildTestArc(map[string][]byte{
+		"SYS_Title.pna": futureTitle,
+	}), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	s2 := New()
+	defer s2.Close()
+	if _, err := s2.Open(futureDir); err != nil {
+		t.Fatalf("Open future AdvHD failed: %v", err)
+	}
+	if s2.uiProfile != uiProfileGeneric {
+		t.Fatalf("unported future AdvHD uiProfile = %d, want uiProfileGeneric (%d)", s2.uiProfile, uiProfileGeneric)
+	}
+	clear(buf)
+	if dirty, err := s2.Compose(unsafe.Pointer(&buf[0]), len(buf)); err != nil || !dirty {
+		t.Fatalf("Compose future AdvHD title failed: dirty=%v err=%v", dirty, err)
+	}
+	if buf[0] != 0xF8 || buf[1] != 0xC8 || buf[2] != 0xA8 || buf[3] != 0xFF {
+		t.Fatalf("future AdvHD fallback title pixel = #%02X%02X%02X%02X, want #F8C8A8FF (auto-found Layer 10)", buf[0], buf[1], buf[2], buf[3])
+	}
+}

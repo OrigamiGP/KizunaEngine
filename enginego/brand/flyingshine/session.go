@@ -102,9 +102,19 @@ type callFrameState struct {
 	PC     int    `json:"pc"`
 }
 
+// flyingshineUIProfile explicitly isolates each 1:1 ported FlyingShine DSF title's UI
+// from day one so future DSF titles never misroute into Yumi's hardcoded x0001..x0704 layout.
+type flyingshineUIProfile int
+
+const (
+	uiProfileGeneric flyingshineUIProfile = iota
+	uiProfileYumi640
+)
+
 type Session struct {
-	dir      string
-	cacheDir string
+	dir       string
+	cacheDir  string
+	uiProfile flyingshineUIProfile
 
 	scriptArc *PdArchive
 	defArc    *PdArchive
@@ -281,8 +291,27 @@ func (s *Session) OpenExtras(dir string, extraDirs []string, cacheDir string) (c
 		s.allUnlocked = true
 	}
 
+	s.uiProfile = s.detectUIProfile()
 	s.initNativeButtons()
 	return s.Info(), nil
+}
+
+func (s *Session) detectUIProfile() flyingshineUIProfile {
+	if screenWidth != 640 || screenHeight != 480 {
+		return uiProfileGeneric
+	}
+	if s.cgArc != nil {
+		if _, _, ok := s.cgArc.Read("x0001"); ok {
+			return uiProfileYumi640
+		}
+	}
+	if _, ok := s.scripts["zkaisou"]; ok {
+		return uiProfileYumi640
+	}
+	if strings.EqualFold(filepath.Base(s.dir), "yumi") {
+		return uiProfileYumi640
+	}
+	return uiProfileGeneric
 }
 
 // buildCGGroups groups CG variants (e.g. cy0001 + cy0001a) under their base
@@ -1318,8 +1347,20 @@ func (s *Session) Compose(dst unsafe.Pointer, n int) (bool, error) {
 		}
 	case uiTitle:
 		s.drawStage()
-		for _, b := range s.titleButtons {
-			s.drawNativeButton(b, b.r.contains(s.hoverX, s.hoverY))
+		if s.uiProfile == uiProfileYumi640 {
+			for _, b := range s.titleButtons {
+				s.drawNativeButton(b, b.r.contains(s.hoverX, s.hoverY))
+			}
+		} else {
+			for _, b := range s.titleButtons {
+				hov := b.r.contains(s.hoverX, s.hoverY)
+				bg := color.RGBA{22, 24, 40, 215}
+				if hov {
+					bg = color.RGBA{64, 72, 118, 240}
+				}
+				s.drawPanel(b.r, bg)
+				s.addText(b.label, b.r.x+16, b.r.y+22, 16, 0xFFFFFFFF, hov)
+			}
 		}
 	case uiSystem:
 		s.drawFullBG("x0500")

@@ -379,3 +379,20 @@ func TestEndToEndTitleDialogueSaveColorAndAudio(t *testing.T) {
 		t.Fatalf("Close should emit audioKindStopAll(9), got %+v", evs)
 	}
 }
+
+func TestUIProfileIsolation(t *testing.T) {
+	s := New()
+	s.assets = &assetStore{}
+	s.dir = "/games/majutai"
+	if got := s.detectUIProfile(); got != uiProfileMajutai640 {
+		t.Fatalf("majutai detectUIProfile() = %d, want uiProfileMajutai640", got)
+	}
+	s.dir = "/games/other_ail_title"
+	if got := s.detectUIProfile(); got != uiProfileGeneric {
+		t.Fatalf("unknown AIL title detectUIProfile() = %d, want uiProfileGeneric", got)
+	}
+	s.uiProfile = uiProfileGeneric
+	if got := s.Info().Title; got != "other_ail_title" {
+		t.Fatalf("unknown AIL title Info().Title = %q, want other_ail_title", got)
+	}
+}

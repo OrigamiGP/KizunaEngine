@@ -127,9 +127,19 @@ type globalPersist struct {
 	CGFlags     map[int]bool  `json:"cg_flags,omitempty"`
 }
 
+// tacticsUIProfile explicitly isolates each 1:1 ported Tactics title's native UI
+// (from the very first title) so future titles never misroute into Inraku's layout.
+type tacticsUIProfile int
+
+const (
+	uiProfileGeneric tacticsUIProfile = iota
+	uiProfileInraku800
+)
+
 type Session struct {
-	dir      string
-	cacheDir string
+	dir       string
+	cacheDir  string
+	uiProfile tacticsUIProfile
 
 	binArc  *TacticsArchive
 	resArc  *TacticsArchive
@@ -221,6 +231,7 @@ type Session struct {
 
 func New() *Session {
 	return &Session{
+		uiProfile:        uiProfileInraku800,
 		scripts:          make(map[string][]byte),
 		localFlags:       make(map[int]bool),
 		globalFlags:      make(map[int]bool),
@@ -279,11 +290,26 @@ func (s *Session) OpenExtras(dir string, _ []string, cacheDir string) (core.Info
 		s.spriteTable, s.seTable = parseInitSystem(initData)
 	}
 
+	// Identify explicit UI profile by resolution + title-specific archives/assets.
+	s.uiProfile = s.detectUIProfile()
+
 	// Build CG groups from CG_*.bin, replays from Rec_*.bin, and BGM list
 	s.buildCatalogs()
 
 	s.enterTitle()
 	return s.Info(), nil
+}
+
+func (s *Session) detectUIProfile() tacticsUIProfile {
+	if screenWidth != 800 || screenHeight != 600 {
+		return uiProfileGeneric
+	}
+	if (s.resArc != nil && s.resArc.Has("png\\title_back.png") && s.resArc.Has("dds\\title_chip.dds")) ||
+		(s.binArc != nil && s.binArc.Has("CGModeMenu.bin") && s.binArc.Has("RecollectionMenu.bin")) ||
+		strings.EqualFold(filepath.Base(s.dir), "inraku") {
+		return uiProfileInraku800
+	}
+	return uiProfileGeneric
 }
 
 func (s *Session) Close() error {
@@ -311,7 +337,7 @@ func (s *Session) Close() error {
 
 func (s *Session) Info() core.Info {
 	title := filepath.Base(s.dir)
-	if title == "" || title == "." || strings.EqualFold(title, "inraku") {
+	if s.uiProfile == uiProfileInraku800 && (title == "" || title == "." || strings.EqualFold(title, "inraku")) {
 		title = "淫烙の巫女"
 	}
 	return core.Info{
@@ -2328,14 +2354,33 @@ func (s *Session) renderTitle() {
 		{image.Rect(0, 88, 228, 132), image.Rect(228, 88, 456, 132)},   // 終了
 	}
 	rects := titleButtonRects()
-	for i, r := range rects {
-		if chip != nil {
-			src := pairs[i].norm
+	if s.uiProfile != uiProfileInraku800 || chip == nil {
+		labels := [6]string{"开始游戏", "读取存档", "CG 鉴赏", "场景回想", "音乐鉴赏", "退出游戏"}
+		for i, r := range rects {
+			bgCol := color.RGBA{22, 18, 30, 200}
 			if s.hoverIdx == i {
-				src = pairs[i].hov
+				bgCol = color.RGBA{72, 46, 84, 225}
 			}
-			blitAlpha(s.frame, chip, src, r.x, r.y, 255)
+			fillRectAlpha(s.frame, r, bgCol)
+			s.textRuns = append(s.textRuns, core.TextRun{
+				Text:    labels[i],
+				X:       int32(r.x + 28),
+				Y:       int32(r.y + 30),
+				Size:    22,
+				Color:   0xFFFFFFFF,
+				Outline: 0xEB000000,
+				Shadow:  1,
+				Bold:    s.hoverIdx == i,
+			})
 		}
+		return
+	}
+	for i, r := range rects {
+		src := pairs[i].norm
+		if s.hoverIdx == i {
+			src = pairs[i].hov
+		}
+		blitAlpha(s.frame, chip, src, r.x, r.y, 255)
 	}
 }
 

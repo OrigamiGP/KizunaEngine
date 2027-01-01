@@ -52,6 +52,7 @@ type Session struct {
 	screenW     int
 	screenH     int
 	ws2V13       bool
+	uiProfile    advhdUIProfile
 	classic1024  bool
 	shirabe1024  bool
 	gameTitle    string
@@ -226,8 +227,9 @@ func (s *Session) OpenExtras(dir string, _ []string, cacheDir string) (core.Info
 		s.frame = image.NewRGBA(image.Rect(0, 0, s.screenW, s.screenH))
 	}
 	s.ws2V13 = st.detectWS2V13()
-	s.shirabe1024 = st.detectShirabe1024()
-	s.classic1024 = s.screenW == 1024 && s.screenH == 768 && !s.shirabe1024
+	s.uiProfile = st.detectUIProfile(s.screenW, s.screenH)
+	s.shirabe1024 = s.uiProfile == uiProfileShirabe1024
+	s.classic1024 = s.uiProfile == uiProfileChigiri1024
 	s.gameTitle = st.detectGameTitle()
 	s.titleBGM = st.detectTitleBGM()
 	s.sysOkSE, s.sysCancelSE, s.sysCursorSE, s.sysQuickSE, s.sysTitleVoices, s.sysConfigVoices = st.detectSystemAudio()
