@@ -194,6 +194,65 @@ def patch_gloval_savedir(root: pathlib.Path) -> None:
     p.write_text(src, encoding="utf-8")
 
 
+def patch_linepage_standalone_tag(root: pathlib.Path) -> None:
+    """Do not append linepage click-wait ('\\'/ '@') to standalone [tag] lines.
+
+    In original NScripter, a line containing only a speaker/voice tag such as
+    `[ヴァルナディス/valn0020]` triggers pretextgosub and immediately continues into
+    the dialogue on the next line without inserting a blank click-wait page break.
+    Upstream OnscripterYuri unconditionally appends '\\' in ScriptParser::readToken()
+    when `linepage` is enabled, causing an empty textbox with the speaker name
+    followed by the dialogue on the next page with no speaker name.
+    """
+    p = root / "src/onsyuri/ScriptParser.cpp"
+    src = p.read_text(encoding="utf-8")
+    src = replace_once(
+        src,
+        "    if (script_h.isText() && linepage_mode > 0){\n"
+        "        char ch = '@'; // click wait\n"
+        "        if (linepage_mode == 1 || sentence_font.getRemainingLine() <= clickstr_line)\n"
+        "            ch = '\\\\'; // newline\n\n"
+        "        // ugly work around\n"
+        "        unsigned int len = strlen(script_h.getStringBuffer());\n"
+        "        if (script_h.getStringBuffer()[len-1] == 0x0a){\n"
+        "            script_h.getStringBuffer()[len-1] = ch;\n"
+        "            script_h.addStringBuffer(0x0a);\n"
+        "        }\n"
+        "        else{\n"
+        "            script_h.addStringBuffer(ch);\n"
+        "        }\n"
+        "    }",
+        "    if (script_h.isText() && linepage_mode > 0){\n"
+        "        const char *sbuf = script_h.getStringBuffer();\n"
+        "        unsigned int len = strlen(sbuf);\n"
+        "        unsigned int trimmed = len;\n"
+        "        while (trimmed > 0 && (sbuf[trimmed - 1] == '\\n' || sbuf[trimmed - 1] == '\\r' || sbuf[trimmed - 1] == ' ' || sbuf[trimmed - 1] == '\\t'))\n"
+        "            trimmed--;\n"
+        "        bool standalone_tag = false;\n"
+        "        if (trimmed >= 2 && sbuf[0] == '['){\n"
+        "            const char *close = (const char *)memchr(sbuf + 1, ']', trimmed - 1);\n"
+        "            if (close == sbuf + trimmed - 1)\n"
+        "                standalone_tag = true;\n"
+        "        }\n"
+        "        if (!standalone_tag && len > 0){\n"
+        "            char ch = '@'; // click wait\n"
+        "            if (linepage_mode == 1 || sentence_font.getRemainingLine() <= clickstr_line)\n"
+        "                ch = '\\\\'; // newline\n\n"
+        "            // ugly work around\n"
+        "            if (script_h.getStringBuffer()[len-1] == 0x0a){\n"
+        "                script_h.getStringBuffer()[len-1] = ch;\n"
+        "                script_h.addStringBuffer(0x0a);\n"
+        "            }\n"
+        "            else{\n"
+        "                script_h.addStringBuffer(ch);\n"
+        "            }\n"
+        "        }\n"
+        "    }",
+        "ScriptParser.cpp readToken skip linepage wait on standalone [tag]",
+    )
+    p.write_text(src, encoding="utf-8")
+
+
 def patch_sdl2_ndk27(root: pathlib.Path) -> None:
     p = root / "thirdparty/port/SDL2-2.26.3/src/sensor/android/SDL_androidsensor.c"
     if not p.is_file():
@@ -215,6 +274,7 @@ def main() -> int:
     patch_event_audio_lifecycle(root)
     patch_sound_video_audio(root)
     patch_gloval_savedir(root)
+    patch_linepage_standalone_tag(root)
     patch_sdl2_ndk27(root)
     print(f"Successfully applied KizunaEngine patches to {root}")
     return 0
