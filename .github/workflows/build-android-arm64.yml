@@ -252,7 +252,24 @@ jobs:
             rm -rf /tmp/yuris-src/third_party/ffmpeg/android
             ln -sfn /tmp/yuris-ffmpeg-android /tmp/yuris-src/third_party/ffmpeg/android
             if [ ! -f /tmp/yuris-ffmpeg-android/arm64-v8a/lib/libavcodec.a ]; then
-              ANDROID_NDK_HOME="$NDK" ANDROID_NDK_ROOT="$NDK" \
+              mkdir -p /tmp/yuris-src/third_party/ffmpeg/src
+              FF_TAR="/tmp/yuris-src/third_party/ffmpeg/src/ffmpeg-7.1.1.tar.xz"
+              FF_SHA="733984395e0dbbe5c046abda2dc49a5544e7e0e1e2366bba849222ae9e3a03b1"
+              for url in \
+                "https://deb.debian.org/debian/pool/main/f/ffmpeg/ffmpeg_7.1.1.orig.tar.xz" \
+                "https://ffmpeg.org/releases/ffmpeg-7.1.1.tar.xz" \
+                "https://fossies.org/linux/misc/ffmpeg-7.1.1.tar.xz"; do
+                echo "Fetching FFmpeg 7.1.1 from $url ..."
+                if curl -fL --http1.1 --retry 4 --retry-all-errors --retry-delay 3 -o "$FF_TAR.part" "$url"; then
+                  if echo "$FF_SHA  $FF_TAR.part" | sha256sum -c -; then
+                    mv "$FF_TAR.part" "$FF_TAR"
+                    break
+                  fi
+                fi
+                rm -f "$FF_TAR.part"
+              done
+              test -f "$FF_TAR" || { echo "ERROR: failed to download verified ffmpeg-7.1.1.tar.xz" >&2; exit 1; }
+              ANDROID_NDK_HOME="$NDK" ANDROID_NDK_ROOT="$NDK" YURIS_FFMPEG_SRC="$FF_TAR" \
                 bash /tmp/yuris-src/tools/android/build-ffmpeg.sh arm64-v8a
             fi
             ANDROID_HOME="$ANDROID_HOME" \
