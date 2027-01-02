@@ -533,18 +533,18 @@ jobs:
         uses: actions/cache@v4
         with:
           path: /tmp/krkrwgpu3-android-arm64
-          key: krkrwgpu3-native-arm64-0569f04-3-v1
+          key: krkrwgpu3-native-arm64-7bdd2d5-4-v1
 
       - name: Fetch & verify krkrwgpu3 native runtime (libkrkrwgpu3.so, 16KB ELF)
         run: |
           set -e
           mkdir -p /tmp/krkrwgpu3-android-arm64
           SO="/tmp/krkrwgpu3-android-arm64/libkrkrwgpu3.so"
-          EXPECTED_SHA="ef5c1c90dfe69ebe789eac563de48a3024762fba07cb5142b3edee12049bd35b"
+          EXPECTED_SHA="9750180b8c670e03e7ecee5b8b62dfab8253a4c9c2b5524e91ff3fe15ca3092e"
           if [ ! -f "$SO" ]; then
             curl -fL --retry 3 --retry-delay 2 \
               -o "$SO" \
-              https://github.com/OrigamiGP/krkrwgpu3-android/releases/download/native-arm64-0569f04-3/libkrkrwgpu3.so
+              https://github.com/OrigamiGP/krkrwgpu3-android/releases/download/native-arm64-7bdd2d5-4/libkrkrwgpu3.so
           fi
           ACTUAL_SHA="$(sha256sum "$SO" | awk '{print $1}')"
           test "$ACTUAL_SHA" = "$EXPECTED_SHA" || { echo "SHA256 mismatch: $ACTUAL_SHA != $EXPECTED_SHA" >&2; exit 1; }
