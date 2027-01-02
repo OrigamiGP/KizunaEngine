@@ -432,7 +432,7 @@ func (s *Session) theftPageInfo() (mode, page, group, bit, candRow int, ok bool)
 		} else {
 			group = 2
 		}
-		group = group // within 仍取 ptn[page/2]
+		// within 仍取 ptn[page/2]
 	case mode == 1:
 		group = 1
 	case mode == 2:
