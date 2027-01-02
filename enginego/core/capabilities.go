@@ -165,3 +165,7 @@ type TextRunSink interface {
 	ResetTextRuns()
 	AppendTextRun(run TextRun)
 }
+
+type SerialAudioNotifier interface {
+	NotifyAudioInstanceCompleted(file string, voice bool, channel, serial uint32)
+}

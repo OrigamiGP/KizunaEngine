@@ -7,6 +7,7 @@ import (
 
 	_ "kizuna/enginego/brand/advhd"
 	_ "kizuna/enginego/brand/ail"
+	_ "kizuna/enginego/brand/kaguya/session"
 	"kizuna/enginego/core"
 )
 
@@ -262,5 +263,31 @@ func TestScanYurisFakeYpfNotMatched(t *testing.T) {
 	entries := Scan(root)
 	if len(entries) != 0 {
 		t.Fatalf("expected 0 entries for fake .ypf, got %d (%+v)", len(entries), entries)
+	}
+}
+
+func TestScanKaguyaDiscovered(t *testing.T) {
+	root := t.TempDir()
+	gameDir := filepath.Join(root, "namaiki")
+	if err := os.MkdirAll(gameDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	_ = os.WriteFile(filepath.Join(gameDir, "params.dat"), []byte("[SCR-PARAMS]v05.5\x00\x00\x00"), 0o644)
+	_ = os.WriteFile(filepath.Join(gameDir, "scr.arc"), []byte("LINK6\x00\x00\x03scr\x00\x00\x00\x00"), 0o644)
+	_ = os.WriteFile(filepath.Join(gameDir, "vrm.arc"), []byte("LINK6\x00\x00\x03vrm\x00\x00\x00\x00"), 0o644)
+	_ = os.WriteFile(filepath.Join(gameDir, "cover.png"), []byte("png"), 0o644)
+
+	entries := Scan(root)
+	if len(entries) != 1 {
+		t.Fatalf("expected 1 entry, got %d", len(entries))
+	}
+	if entries[0].BrandID != "kaguya" {
+		t.Fatalf("BrandID = %q, want kaguya", entries[0].BrandID)
+	}
+	if entries[0].CoverPath == "" {
+		t.Fatal("expected cover.png to be detected for Kaguya")
+	}
+	if !HasPlayableData(gameDir) {
+		t.Fatal("HasPlayableData should return true for Kaguya")
 	}
 }

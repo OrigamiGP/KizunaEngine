@@ -776,7 +776,16 @@ func writeTextRuns(w *wire.Writer, e core.Engine) {
 				item.I32(106, runs[i].Size)
 				item.U32(107, runs[i].Color)
 				item.U32(108, runs[i].Outline)
-				item.I32(109, runs[i].Shadow)
+				sh := runs[i].Shadow
+				if sh == 0 {
+					if runs[i].ShadowX > sh {
+						sh = runs[i].ShadowX
+					}
+					if runs[i].ShadowY > sh {
+						sh = runs[i].ShadowY
+					}
+				}
+				item.I32(109, sh)
 				item.U32(110, runs[i].Align)
 				item.I32(111, runs[i].Width)
 				item.Bool(112, runs[i].Bold)
@@ -945,19 +954,28 @@ func opOpen(h *handle, seq uint32, r *wire.Reader) []byte {
 		}
 		installLogger(filepath.Join(logDir, "engine.log"))
 	}
+	type directoryOpener interface {
+		NewForDirectory(dir string) core.Engine
+	}
+	newEngine := func(b core.Brand) core.Engine {
+		if d, ok := b.(directoryOpener); ok {
+			return d.NewForDirectory(dir)
+		}
+		return b.New()
+	}
 	var e core.Engine
 	if id != "" {
 		b, ok := core.Find(id)
 		if !ok {
 			return respondError(seq, wire.StatusError, "engine: unknown brand: "+id)
 		}
-		e = b.New()
+		e = newEngine(b)
 	} else {
 		b, ok := core.Detect(dir)
 		if !ok {
 			return respondError(seq, wire.StatusNotFound, "engine: no brand matches directory: "+dir)
 		}
-		e = b.New()
+		e = newEngine(b)
 	}
 	h.engine = e
 	var (

@@ -61,6 +61,7 @@ type AudioEvent struct {
 	Group   uint32
 	Names   []string
 	Frames  uint32
+	Serial  uint32
 }
 
 type TextState struct {
@@ -70,9 +71,15 @@ type TextState struct {
 }
 
 type Choice struct {
-	Name  string
-	Value int32
+	Name     string
+	Value    int32
+	Disabled bool
 }
+
+const (
+	PlaybackModeAuto uint32 = 1 << iota
+	PlaybackModeSkip
+)
 
 type State struct {
 	Bgm                  string
@@ -117,7 +124,9 @@ type State struct {
 	AutoWait int
 	// BgMovie 是当前处于激活状态的循环背景影片绝对路径（如 AdvHD 的 MovieLayer 动态 CG）。
 	// 非空时宿主在帧位图下方挂载静音循环硬解视频层，并令帧位图跳过黑底填充以透明叠加。
-	BgMovie string
+	BgMovie         string
+	PlaybackModes   uint32
+	PromptMaxLength int
 }
 
 type TextUnit struct {
@@ -133,6 +142,13 @@ type TextUnit struct {
 //
 // 坐标是引擎坐标系（与帧位图同尺寸）。Y 是文字基线，不是顶边：
 // Flutter 的字体 ascent 与旧内嵌字体不同，按顶边对齐会让整行上下漂移。
+const (
+	// TextRunTopAligned marks Y as the top of the glyph cell in Align.
+	TextRunTopAligned uint32 = 1 << 31
+	// TextRunNoAntialias requests hard glyph edges in Align.
+	TextRunNoAntialias uint32 = 1 << 29
+)
+
 type TextRun struct {
 	Text string
 	X    int32
@@ -142,7 +158,11 @@ type TextRun struct {
 	Color   uint32
 	Outline uint32
 	// Shadow 是阴影偏移（像素，0 表示不画阴影）。
-	Shadow int32
+	Shadow      int32
+	ShadowX     int32
+	ShadowY     int32
+	ShadowColor uint32
+	FontFamily  string
 	// Align 保留给宿主：0=左，1=居中，2=右。引擎已把 X 算成行的实际起点，
 	// 宿主按左对齐绘制即可；字段保留是为了未来支持逐字重排。
 	Align uint32
@@ -198,6 +218,8 @@ func TextRunSignature(runs []TextRun) uint64 {
 		mix(uint64(run.Color))
 		mix(uint64(run.Outline))
 		mix(uint64(uint32(run.Shadow)))
+		mix(uint64(uint32(run.ShadowX)))
+		mix(uint64(uint32(run.ShadowY)))
 		mix(uint64(uint32(run.Width)))
 		if run.Bold {
 			mix(1)
