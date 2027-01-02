@@ -79,7 +79,9 @@ func (s *Session) Compose(dst unsafe.Pointer, n int) (bool, error) {
 	if !s.warmStarted {
 		s.warmStarted = true
 		core.Logf("kaguya: first frame composed in %s", time.Since(s.openedAt))
-		go s.vfs.WarmAll()
+		if s.vfs != nil {
+			go s.vfs.WarmAll()
+		}
 	}
 	return true, nil
 }
